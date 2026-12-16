@@ -54,6 +54,23 @@
 //   queue prechecks; media is only cleaned on 彻底删除 (purge), and
 //   nothing auto-empties the trash. Whole-canvas deletion stays
 //   immediate and irreversible, outside the trash.
+// - 一镜到底： the third split/continuation mode beside 智能分镜
+//   (shot-cut) and mechanical split. planSmartStoryboard mode
+//   "one-take" rewrites a long brief as one continuous shot cut only at
+//   continuable moments (time jumps/scene changes are warned about in
+//   the preview, never silently cut), each later segment opening on the
+//   exact state the previous one ended in. Segments carry
+//   meta.oneTake; before a later segment generates — in a one-take
+//   queue run, or manually via 取上一段尾帧并生成 — the server extracts
+//   the previous segment's current-version tail frame (host ffmpeg,
+//   privileged.ts), puts it on a visible reference node titled with its
+//   source segment and version, and links it in front （图1). A failed
+//   previous segment leaves later queue items "waiting" （等待上一段）
+//   instead of starting them shot-cut; retrying the failure carries
+//   the waiting segments along. A tail frame taken from an older
+//   version than the previous segment's current one is flagged stale
+//   and can be re-extracted in one click; already-generated later
+//   segments are never rewritten.
 // - 分段拼接导出： from any segment, the 接上一段 chain is resolved
 //   (forks/merges need an explicit path choice, cycles and missing or
 //   still-generating segments block the export), then the host ffmpeg
@@ -100,6 +117,18 @@ const metaSchema = z
     imageModelPresetId: z.number().int().nullable().optional(),
     frameOf: z.number().int().optional(), // 取帧来源：视频节点 id
     frameAtSec: z.number().min(0).optional(), // 取帧时间点（秒）
+    // 取帧时来源段的当前版（尾帧新鲜度判定：与来源段现在当前版不一致
+    // 就是旧尾帧，面板警告并可一键按当前版重取）。按版本号比对，复制
+    // 画布后版本 id 变了、版本号不变，判定仍然成立。
+    frameVersionId: z.number().int().optional(),
+    frameVersionNumber: z.number().int().optional(),
+    // 一镜到底自动取的尾帧参考图：重取时原地更新这一张（换图、换标题
+    // 里的版本号），不堆新节点；手动取的尾帧没有这个标记，永不被覆盖。
+    autoTailFrame: z.boolean().optional(),
+    // 一镜到底链标记（视频段）：后段生成前自动用上一段当前版的尾帧
+    // 作图1首帧、不切镜连续；没有尾帧时是「等待上一段尾帧」状态，
+    // 绝不偷偷按镜头切换生成。拆段建链或队列开关开启时写入整条链。
+    oneTake: z.boolean().optional(),
     // 预设模型生成时伴随图片返回的纯文字（如「这是为您生成的图片：」）：
     // 只作展示，绝不覆盖节点自己的提示词正文。
     modelResponseText: z.string().max(2000).optional(),
@@ -1132,10 +1161,287 @@ async function createReferenceGroupRow(
  * shot-cut continuation （镜头切换承接， as in the hologram split) — a new
  * shot/composition carrying narrative, character, scene anchors, light,
  * style and sound across the cut, not a pretend-continuous frame.
+ * A segment marked 一镜到底 (meta.oneTake) is its own seam: its first
+ * frame must be the previous segment's tail frame （图1), taken
+ * automatically from the previous segment's current version before
+ * generation; until that frame is linked it is 等待上一段尾帧 and must
+ * never quietly generate as a shot-cut instead.
  */
-function seamModeOf(refs: IncomingRef[]): "first-frame" | "shot-cut" | null {
+type SeamMode = "one-take" | "first-frame" | "shot-cut";
+
+function seamModeOf(node: NodeRow, refs: IncomingRef[]): SeamMode | null {
   if (!refs.some((r) => r.node.kind === "video")) return null;
+  if (parseMeta(node.meta).oneTake === true) return "one-take";
   return refs.some(isFirstFrameRef) ? "first-frame" : "shot-cut";
+}
+
+function isOneTakeSegment(node: NodeRow): boolean {
+  return node.kind === "video" && parseMeta(node.meta).oneTake === true;
+}
+
+/** The 接上一段 predecessor among incoming refs, if any. */
+function prevSegmentRef(refs: IncomingRef[]): IncomingRef | undefined {
+  return refs.find((r) => r.node.kind === "video" && !isStitchedOutputNode(r.node));
+}
+
+/**
+ * Linked references that are the previous segment's tail frame (taken
+ * from it, role 尾帧）, in link order. A hand-linked 首帧 picture from
+ * elsewhere is not the previous segment's tail and does not satisfy
+ * 一镜到底.
+ */
+function linkedTailRefs(refs: IncomingRef[], prevSegmentId: number): IncomingRef[] {
+  return refs.filter((r) => {
+    if (r.node.kind !== "reference" && r.node.kind !== "image") return false;
+    const m = parseMeta(r.node.meta);
+    return m.frameOf === prevSegmentId && (m.role === "尾帧" || r.edge.label === "首帧");
+  });
+}
+
+interface TailFrameState {
+  prevSegment: NodeRow;
+  /** The linked previous-segment tail frame with a picture, if any. */
+  tail: IncomingRef | null;
+  /** Version the linked tail was taken from (null = never recorded). */
+  tailVersionNumber: number | null;
+  /** Previous segment's current version number (null = no version rows). */
+  prevVersionNumber: number | null;
+  prevHasResult: boolean;
+  /** Linked tail exists but was taken from another version than current. */
+  stale: boolean;
+  /** No usable tail linked yet: 等待上一段尾帧. */
+  waiting: boolean;
+}
+
+/**
+ * Where a one-take segment stands with its tail frame. Staleness is by
+ * version number: the previous segment regenerated or restored another
+ * version after the frame was taken. A tail with no recorded version
+ * (taken before version recording) is treated as usable, not stale —
+ * re-extracting is offered, never forced on a guess.
+ */
+async function tailFrameState(
+  ctx: Ctx,
+  node: NodeRow,
+  refs?: IncomingRef[],
+): Promise<TailFrameState | null> {
+  const incoming = refs ?? (await incomingRefs(ctx, node.id));
+  const prev = prevSegmentRef(incoming)?.node;
+  if (!prev) return null;
+  const prevResult = await currentVideoResult(ctx, prev);
+  const prevHasResult =
+    !!prevResult.blobKey && !!prevResult.contentType?.startsWith("video/");
+  const tail =
+    linkedTailRefs(incoming, prev.id).find(
+      (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
+    ) ?? null;
+  const tailVersionNumber = tail
+    ? (parseMeta(tail.node.meta).frameVersionNumber ?? null)
+    : null;
+  const stale =
+    !!tail &&
+    tailVersionNumber != null &&
+    prevResult.versionNumber != null &&
+    tailVersionNumber !== prevResult.versionNumber;
+  return {
+    prevSegment: prev,
+    tail,
+    tailVersionNumber,
+    prevVersionNumber: prevResult.versionNumber,
+    prevHasResult,
+    stale,
+    waiting: !tail,
+  };
+}
+
+/**
+ * Make the next segment's 图1 the previous segment's current-version
+ * tail frame, extracting it on the host when needed. Reuse rules: an
+ * up-to-date linked tail (auto or manual) is kept and moved to the
+ * front; a stale auto tail node is refreshed in place (same node, new
+ * picture/title/version) so repeated queue runs never stack nodes; a
+ * stale manual tail is never overwritten — a new auto node takes its
+ * place in front and the manual node's link into this segment is
+ * removed (the node itself stays on the canvas). Throws with a
+ * plain-language reason when the previous segment has no result yet
+ * （等待上一段） or extraction fails; creates nothing half-finished.
+ * Callers must declare privileged.extractTailFrame on their action.
+ */
+async function ensureOneTakeTailFrame(
+  ctx: Ctx,
+  prevSegment: NodeRow,
+  nextSegment: NodeRow,
+): Promise<{
+  tailNodeId: number;
+  versionNumber: number | null;
+  action: "reused" | "created" | "refreshed";
+  message: string;
+}> {
+  const db = ctx.db<typeof schema>();
+  const prevResult = await currentVideoResult(ctx, prevSegment);
+  if (!prevResult.blobKey || !prevResult.contentType?.startsWith("video/")) {
+    throw new Error(
+      `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底要等它生成完、自动取它的尾帧作本段首帧，不能先按镜头切换生成。先生成上一段，或整链排队生成。`,
+    );
+  }
+  const versionText =
+    prevResult.versionNumber != null ? `第${prevResult.versionNumber}版` : "当前版";
+  const refs = await incomingRefs(ctx, nextSegment.id);
+  const mediaRefs = refs.filter(
+    (r) => r.node.kind === "reference" || r.node.kind === "image",
+  );
+  const moveToFront = async (edgeId: number) => {
+    const ordered = [
+      edgeId,
+      ...mediaRefs.filter((r) => r.edge.id !== edgeId).map((r) => r.edge.id),
+    ];
+    await assignReferenceOrder(ctx, nextSegment.id, ordered);
+  };
+
+  const state = await tailFrameState(ctx, nextSegment, refs);
+  if (state?.tail && !state.stale) {
+    await moveToFront(state.tail.edge.id);
+    return {
+      tailNodeId: state.tail.node.id,
+      versionNumber: prevResult.versionNumber,
+      action: "reused",
+      message: `图1已是上一段「${prevSegment.title || "上一段"}」${versionText}的尾帧`,
+    };
+  }
+
+  // Extract before writing anything, so a failure leaves the canvas as-is.
+  let frame: PrivilegedResponse<typeof privileged.extractTailFrame>;
+  try {
+    frame = await ctx.executePrivileged(privileged.extractTailFrame, {
+      spaceDir: ctx.spaceDir,
+      blobKey: prevResult.blobKey,
+      title: (prevSegment.title || "上一段").slice(0, 200),
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "抽帧服务没有返回结果";
+    throw new Error(
+      detail.includes("手动取尾帧")
+        ? detail
+        : `自动取上一段尾帧失败：${detail}。没有建半成品参考图；可以回上一段手动取尾帧、连到本段作首帧。`,
+    );
+  }
+  const blobKey = `media/frame-${prevSegment.id}-${Date.now()}.jpg`;
+  await ctx.blobs.put(blobKey, Buffer.from(frame.dataBase64, "base64"), {
+    contentType: "image/jpeg",
+  });
+  const title =
+    `${prevSegment.title || "上一段"} · 尾帧（${versionText}）`.slice(0, 200);
+  const body =
+    `一镜到底自动取自上一段「${prevSegment.title || "上一段"}」${versionText}第 ${frame.atSec.toFixed(1)} 秒（尾帧）。` +
+    `连到「${nextSegment.title || "下一段"}」作图1首帧：本段第一帧与这一帧完全一致，不切镜，镜头运动连续。` +
+    `上一段重新生成或恢复别的版本后，这张尾帧会标为与当前版不一致，可一键按当前版重新取。`;
+  const frameMeta: Meta = {
+    role: "尾帧",
+    frameOf: prevSegment.id,
+    frameAtSec: frame.atSec,
+    frameVersionId: prevSegment.currentVersionId ?? undefined,
+    frameVersionNumber: prevResult.versionNumber ?? undefined,
+    autoTailFrame: true,
+  };
+
+  const staleTail = state?.tail ?? null;
+  if (staleTail && parseMeta(staleTail.node.meta).autoTailFrame === true) {
+    // Refresh the auto node in place: same card, new picture/version.
+    const oldBlobKey = staleTail.node.blobKey;
+    const w = staleTail.node.w;
+    const h = Math.round(
+      Math.min(520, Math.max(230, 125 + (w * frame.height) / frame.width)),
+    );
+    await db
+      .update(schema.nodes)
+      .set({
+        title,
+        body,
+        h,
+        status: "done",
+        blobKey,
+        contentType: "image/jpeg",
+        meta: JSON.stringify(frameMeta),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.nodes.id, staleTail.node.id));
+    if (oldBlobKey && oldBlobKey !== blobKey) {
+      await deleteBlobIfUnreferenced(ctx, oldBlobKey);
+    }
+    await moveToFront(staleTail.edge.id);
+    await touchCanvas(ctx, nextSegment.canvasId);
+    ctx.invalidateQueries();
+    return {
+      tailNodeId: staleTail.node.id,
+      versionNumber: prevResult.versionNumber,
+      action: "refreshed",
+      message: `已按上一段「${prevSegment.title || "上一段"}」${versionText}重新取尾帧，更新为本段图1`,
+    };
+  }
+
+  // New auto tail node beside the seam (between the two segments,
+  // below them), visible and deletable like any reference node.
+  const canvasNodes = (
+    await db
+      .select()
+      .from(schema.nodes)
+      .where(eq(schema.nodes.canvasId, nextSegment.canvasId))
+  ).filter((n) => !n.deletedAt);
+  const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+  const w = 300;
+  const h = Math.round(
+    Math.min(520, Math.max(230, 125 + (w * frame.height) / frame.width)),
+  );
+  const siblings = canvasNodes.filter(
+    (n) => parseMeta(n.meta).frameOf === prevSegment.id,
+  ).length;
+  const [inserted] = await db
+    .insert(schema.nodes)
+    .values({
+      canvasId: nextSegment.canvasId,
+      kind: "reference",
+      title,
+      body,
+      x: Math.round((prevSegment.x + nextSegment.x) / 2),
+      y:
+        Math.max(prevSegment.y + prevSegment.h, nextSegment.y + nextSegment.h) +
+        50 +
+        siblings * 40,
+      w,
+      h,
+      z: maxZ + 1,
+      status: "done",
+      blobKey,
+      contentType: "image/jpeg",
+      meta: JSON.stringify(frameMeta),
+    })
+    .returning({ id: schema.nodes.id });
+  if (!inserted) {
+    await deleteBlobIfUnreferenced(ctx, blobKey);
+    throw new Error("自动取尾帧保存失败，没有连到下一段");
+  }
+  const edgeId = await insertEdge(ctx, inserted.id, nextSegment.id, "首帧");
+  if (staleTail) {
+    // The stale manual tail keeps its node on the canvas; only its link
+    // into this segment gives way to the current version's frame.
+    await db.delete(schema.edges).where(eq(schema.edges.id, staleTail.edge.id));
+  }
+  const freshRefs = await incomingRefs(ctx, nextSegment.id);
+  const freshMedia = freshRefs.filter(
+    (r) => r.node.kind === "reference" || r.node.kind === "image",
+  );
+  await assignReferenceOrder(ctx, nextSegment.id, [
+    edgeId,
+    ...freshMedia.filter((r) => r.edge.id !== edgeId).map((r) => r.edge.id),
+  ]);
+  await touchCanvas(ctx, nextSegment.canvasId);
+  ctx.invalidateQueries();
+  return {
+    tailNodeId: inserted.id,
+    versionNumber: prevResult.versionNumber,
+    action: "created",
+    message: `已自动取上一段「${prevSegment.title || "上一段"}」${versionText}的尾帧，连到本段作图1首帧`,
+  };
 }
 
 /** Prompt nodes linked into a node supply its generation brief, in link order. */
@@ -1227,10 +1533,21 @@ async function composePrompt(
             (mediaRefMode === "all" ||
               (!!r.node.blobKey && !!r.node.contentType?.startsWith("image/"))),
         );
+  const prevSegment = prevSegmentRef(refs);
+  const seam = node.kind === "video" ? seamModeOf(node, refs) : null;
   mediaRefs.forEach((r, i) => {
     const role = refRole(r);
     const name = r.node.title || `参考图${i + 1}`;
-    if (role === "首帧" || (role !== "尾帧" && r.edge.label === "首帧")) {
+    if (
+      seam === "one-take" &&
+      prevSegment &&
+      parseMeta(r.node.meta).frameOf === prevSegment.node.id &&
+      (role === "尾帧" || r.edge.label === "首帧")
+    ) {
+      lines.push(
+        `图${i + 1}（${name}）是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。`,
+      );
+    } else if (role === "首帧" || (role !== "尾帧" && r.edge.label === "首帧")) {
       lines.push(
         `图${i + 1}（${name}）是首帧，画面从这一帧开始，不切镜，不要把后面的状态提前带进来。`,
       );
@@ -1244,12 +1561,19 @@ async function composePrompt(
       lines.push(`图${i + 1}（${name}）只锁${role.replace(/^锁/, "")}，不要把图${i + 1}里其余内容带进来。`);
     }
   });
-  const prevSegment = refs.find((r) => r.node.kind === "video");
-  const seam = node.kind === "video" ? seamModeOf(refs) : null;
-  // Smart-storyboard segments carry their seam line at the top of their
-  // own rewritten prompt; don't state it twice in the composed prompt.
+  // Smart-storyboard / one-take segments carry their seam line at the
+  // top of their own rewritten prompt; don't state it twice.
   const bodyStatesSeam = node.body.trim().startsWith("承接方式：");
-  if (prevSegment && seam === "first-frame" && !bodyStatesSeam) {
+  if (prevSegment && seam === "one-take" && !bodyStatesSeam) {
+    const tailLinked = linkedTailRefs(refs, prevSegment.node.id).some(
+      (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
+    );
+    lines.push(
+      tailLinked
+        ? `承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。紧接上一段「${prevSegment.node.title || "上一段"}」，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续；参考图顺序与分工、提示词骨架（风格、视角、声音、禁止项）本段照样重复。`
+        : `承接方式：一镜到底（等待上一段尾帧）。紧接上一段「${prevSegment.node.title || "上一段"}」，生成前会自动取上一段当前版的尾帧连作图1首帧，本段第一帧与该图完全一致，不切镜，镜头运动连续；尾帧还没连入前，不要把这一段理解成镜头切换承接。`,
+    );
+  } else if (prevSegment && seam === "first-frame" && !bodyStatesSeam) {
     lines.push(
       `承接方式：首帧锁定。紧接上一段「${prevSegment.node.title || "上一段"}」，已指定首帧画面，本段不切镜，开头与首帧/上一段尾帧的状态一致，从那里继续。参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。`,
     );
@@ -1261,16 +1585,19 @@ async function composePrompt(
   // The auto-written shot-cut opening note is stale once a first frame is
   // specified; never let it contradict first-frame lock in the prompt.
   const openingState =
-    seam === "first-frame" && meta.openingState?.startsWith("镜头切换承接")
+    (seam === "first-frame" || seam === "one-take") &&
+    meta.openingState?.startsWith("镜头切换承接")
       ? ""
       : (meta.openingState ?? "").replace(/^镜头切换承接：/, "");
   if (openingState) {
     lines.push(
       seam === "shot-cut"
         ? `上一段结尾与本段切入（镜头切换承接，保留锚点即可，不必与上一段最后一帧逐帧一致）：${openingState}`
-        : seam === "first-frame"
-          ? `开头状态（与首帧/上一段结尾一致，不切镜）：${openingState}`
-          : `开头状态：${openingState}`,
+        : seam === "one-take"
+          ? `开头状态（与上一段结尾/尾帧完全一致，不切镜）：${openingState}`
+          : seam === "first-frame"
+            ? `开头状态（与首帧/上一段结尾一致，不切镜）：${openingState}`
+            : `开头状态：${openingState}`,
     );
   }
   if (lines.length) lines.push("");
@@ -1342,7 +1669,13 @@ async function builtInTextPrompt(ctx: Ctx, node: NodeRow): Promise<string> {
 // recorded with its reason and the queue moves on; it never stalls the
 // rest. Cancelling cancels every not-yet-started item; the segment
 // already generating cannot truly be cancelled, so the queue sits in
-// "cancelling" until it returns, then settles as cancelled.
+// "cancelling" until it returns, then settles as cancelled. The one
+// exception is a 一镜到底 queue: before a later segment starts, the
+// previous segment's current-version tail frame is extracted and
+// linked in as 图1; if the previous segment failed (or has no result),
+// later segments settle as "waiting" （等待上一段） instead of starting
+// shot-cut, and 只重试失败段 re-queues failed + waiting together so a
+// successful retry automatically continues the tail-frame hand-off.
 //
 // Every chain segment gets an item, including precheck-excluded and
 // default-skipped ones (status "skipped" + reason), so the panel can
@@ -1357,7 +1690,15 @@ const queueItemOut = z.object({
   nodeId: z.number(),
   position: z.number(),
   title: z.string(),
-  status: z.enum(["queued", "running", "done", "failed", "skipped", "cancelled"]),
+  status: z.enum([
+    "queued",
+    "running",
+    "done",
+    "failed",
+    "skipped",
+    "cancelled",
+    "waiting",
+  ]),
   reason: z.string(),
   versionNumber: z.number().nullable(),
   updatedAt: z.string(),
@@ -1371,6 +1712,7 @@ const queueCountsOut = z.object({
   failed: z.number(),
   skipped: z.number(),
   cancelled: z.number(),
+  waiting: z.number(),
 });
 
 const queueOut = z.object({
@@ -1379,6 +1721,8 @@ const queueOut = z.object({
   chainKey: z.string(),
   mode: z.enum(["missing", "all", "retry"]),
   status: z.enum(["running", "cancelling", "done", "cancelled"]),
+  /** 一镜到底 run: auto tail-frame hand-off between segments. */
+  oneTake: z.boolean(),
   items: z.array(queueItemOut),
   counts: queueCountsOut,
   createdAt: z.string(),
@@ -1397,6 +1741,7 @@ function queueCounts(items: QueueItemRow[]): z.infer<typeof queueCountsOut> {
     failed: 0,
     skipped: 0,
     cancelled: 0,
+    waiting: 0,
   };
   for (const item of items) counts[item.status] += 1;
   return counts;
@@ -1422,6 +1767,7 @@ async function toQueueOut(ctx: Ctx, queue: QueueRow): Promise<QueueOut> {
     chainKey: queue.chainKey,
     mode: queue.mode,
     status: queue.status,
+    oneTake: queue.oneTake,
     items: items.map((item) => ({
       id: item.id,
       nodeId: item.nodeId,
@@ -1667,6 +2013,10 @@ interface QueuePrecheckResult {
  * generating standalone, or already holding a place in another queue.
  * In default mode a segment that already has a result is skipped, not
  * blocked — its blockers do not matter because it will not run.
+ * In a 一镜到底 run a missing tail frame is not a blocker (it is taken
+ * automatically from the previous segment's current version right
+ * before this segment starts); the blocker is a previous segment that
+ * will not generate and has no result to take a frame from.
  */
 async function precheckQueueSegment(
   ctx: Ctx,
@@ -1675,6 +2025,9 @@ async function precheckQueueSegment(
     includeCompleted: boolean;
     prevWillQueue: boolean;
     excludeItemId?: number;
+    oneTake?: boolean;
+    /** Previous segment was precheck-blocked and has no result. */
+    prevBlockedNoResult?: boolean;
   },
 ): Promise<QueuePrecheckResult> {
   const { segment, position, prevSegment } = entry;
@@ -1759,7 +2112,9 @@ async function precheckQueueSegment(
     const role = refRole(r);
     reasons.push(
       isFirstFrameRef(r)
-        ? `首帧参考图「${r.node.title || "参考图"}」还没有图：先去上一段取尾帧（或给这张参考图上传图片）再排队，这一段的首帧锁定没有图可锁`
+        ? opts.oneTake
+          ? `首帧参考图「${r.node.title || "参考图"}」还没有图：一镜到底启动前会自动取上一段尾帧作图1，但这张空参考图还连着会占图号、让编号对不上；先删掉它的连线（或给它上传图片）再排队`
+          : `首帧参考图「${r.node.title || "参考图"}」还没有图：先去上一段取尾帧（或给这张参考图上传图片）再排队，这一段的首帧锁定没有图可锁`
         : `连入的参考图「${r.node.title || "参考图"}」（${role}）还没有图，先给它上传图片再排队，不然生成时带不上`,
     );
   }
@@ -1769,11 +2124,36 @@ async function precheckQueueSegment(
   // no first frame simply means the shot-cut default — a note, not a
   // blocker. With the declaration and no picture, queueing would
   // pretend an automatic hand-off that cannot happen, so it blocks.
+  // 一镜到底 is the deliberate exception: the hand-off really is
+  // automatic (tail frame extracted at launch), so a missing frame is
+  // a note; only a previous segment that cannot supply one blocks.
   const frameRefs = mediaRefs.filter(isFirstFrameRef);
   const frameWithImage = frameRefs.some(
     (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
   );
-  if (position > 1 && prevSegment) {
+  if (opts.oneTake && position > 1) {
+    if (!prevSegment) {
+      reasons.push(
+        "等待上一段：一镜到底需要上一段的尾帧作首帧，但上一段节点已删除或不在画布上，本段已排除；恢复上一段或取消一镜到底后再排队",
+      );
+    } else if (opts.prevBlockedNoResult) {
+      reasons.push(
+        `等待上一段：上一段「${prevSegment.title || "上一段"}」预检未通过被排除、还没有生成结果，一镜到底没有尾帧可取，本段已排除、不会按镜头切换偷偷生成；修好上一段后整链重新排队`,
+      );
+    } else if (opts.prevWillQueue) {
+      notes.push(
+        "一镜到底：上一段生成完成后，自动取它当前版的尾帧建参考图、连到本段作图1首帧，再启动本段；现在没有尾帧不用先取，上一段失败时本段会停在「等待上一段」不启动",
+      );
+    } else {
+      const prevHasResult =
+        !!prevSegment.blobKey && !!prevSegment.contentType?.startsWith("video/");
+      notes.push(
+        prevHasResult
+          ? "一镜到底：启动本段前自动取上一段当前版的尾帧连作图1首帧（已有尾帧若来自旧版，会按当前版更新；其余参考图顺延编号）"
+          : "一镜到底：等待上一段生成结果，好了自动取尾帧连作图1首帧再启动本段；上一段没结果前本段不启动",
+      );
+    }
+  } else if (position > 1 && prevSegment) {
     const declaredLock = declaresFirstFrameLock(meta, segment.body);
     // An extracted tail frame of the previous segment that exists on
     // the canvas but was never linked into this segment.
@@ -1827,16 +2207,26 @@ async function precheckQueueEntries(
   ctx: Ctx,
   entries: QueuePrecheckEntry[],
   includeCompleted: boolean,
+  oneTake = false,
 ): Promise<QueuePrecheckResult[]> {
   const results: QueuePrecheckResult[] = [];
-  let prevWillQueue = false;
+  let prev: { entry: QueuePrecheckEntry; result: QueuePrecheckResult } | null =
+    null;
   for (const entry of entries) {
+    // Only the immediate predecessor counts (retry queues hold a subset
+    // of the chain, so list neighbours are not always chain neighbours).
+    const adjacent = prev != null && entry.position === prev.entry.position + 1;
     const result = await precheckQueueSegment(ctx, entry, {
       includeCompleted,
-      prevWillQueue,
+      prevWillQueue: adjacent && prev?.result.disposition === "queue",
+      oneTake,
+      prevBlockedNoResult:
+        adjacent &&
+        prev?.result.disposition === "blocked" &&
+        !prev.result.hasResult,
     });
     results.push(result);
-    prevWillQueue = result.disposition === "queue";
+    prev = { entry, result };
   }
   return results;
 }
@@ -1861,24 +2251,31 @@ function chainEntries(segments: NodeRow[]): QueuePrecheckEntry[] {
 async function backgroundGenerationPayload(
   ctx: Ctx,
   node: NodeRow,
-  opts?: { queuePosition: number; queueTotal: number },
+  opts?: { queuePosition: number; queueTotal: number; oneTake?: boolean },
 ): Promise<{
   prompt: string;
   mediaRefs: IncomingRef[];
-  seam: "first-frame" | "shot-cut" | null;
+  seam: SeamMode | null;
   message: string;
 }> {
   const meta = parseMeta(node.meta);
   const prompt = await composePrompt(ctx, node);
   const refs = await incomingRefs(ctx, node.id);
+  const seam = node.kind === "video" ? seamModeOf(node, refs) : null;
+  const prevSegment = prevSegmentRef(refs);
   const mediaRefs = refs.filter(
     (r) => (r.node.kind === "reference" || r.node.kind === "image") && r.node.blobKey,
   );
   const refLines = mediaRefs.map((r, i) => {
     const role = refRole(r);
     const job =
-      role === "尾帧"
-        ? "是上一段的尾帧，本段以它为首帧、不切镜接续"
+      seam === "one-take" &&
+      prevSegment &&
+      parseMeta(r.node.meta).frameOf === prevSegment.node.id &&
+      (role === "尾帧" || r.edge.label === "首帧")
+        ? "是上一段的尾帧（一镜到底），本段第一帧与该图完全一致，不切镜，镜头运动连续"
+        : role === "尾帧"
+          ? "是上一段的尾帧，本段以它为首帧、不切镜接续"
         : role === "首帧" || r.edge.label === "首帧"
           ? "是首帧，画面从这一帧开始、不切镜"
           : role === "自由参考"
@@ -1886,13 +2283,12 @@ async function backgroundGenerationPayload(
             : `只锁${role.replace(/^锁/, "")}`;
     return `- 图${i + 1}「${r.node.title || "参考图"}」${job}，文件在画布空间的 blobs 存储中，blobKey=${r.node.blobKey}（空间目录 ${ctx.spaceDir} 下的 blobs/objects 里按 key 查找，或先用 getCanvas 动作确认）。`;
   });
-  const seam = node.kind === "video" ? seamModeOf(refs) : null;
   const isVideo = node.kind === "video";
   const message = [
     `为「图片视频无限画布」空间（slug: ${ctx.slug}）的节点 #${node.id}「${node.title || (isVideo ? "视频段" : "图片")}」生成${isVideo ? `一段约${Math.min(meta.durationSec ?? 10, 10)}秒的视频` : "一张图片"}。`,
     ...(opts
       ? [
-          `这是批量生成队列中的第${opts.queuePosition}/${opts.queueTotal}段：只生成这一段，完成后按下面方式回传，队列会自动启动下一段，不要自己生成其他段。`,
+          `这是批量生成队列中的第${opts.queuePosition}/${opts.queueTotal}段${opts.oneTake ? "（一镜到底整链：段与段之间自动用上一段尾帧承接）" : ""}：只生成这一段，完成后按下面方式回传，队列会自动${opts.oneTake ? "取本段尾帧连到下一段作首帧、再" : ""}启动下一段，不要自己生成其他段，也不要自己取帧或改连线。`,
         ]
       : []),
     "",
@@ -1902,12 +2298,17 @@ async function backgroundGenerationPayload(
     ...(refLines.length
       ? ["参考图（按顺序传入生成工具，每张只承担标注的锁定职责）：", ...refLines, ""]
       : []),
-    ...(seam === "shot-cut"
+    ...(seam === "one-take"
       ? [
-          "注意承接方式：这一段没有指定首帧画面，默认镜头切换承接——切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不要把它生成成与上一段同一连续画面。",
+          "注意承接方式：一镜到底。图1是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续，不要切到新构图。",
           "",
         ]
-      : seam === "first-frame"
+      : seam === "shot-cut"
+        ? [
+            "注意承接方式：这一段没有指定首帧画面，默认镜头切换承接——切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不要把它生成成与上一段同一连续画面。",
+            "",
+          ]
+        : seam === "first-frame"
         ? [
             "注意承接方式：这一段已指定首帧/上一段尾帧，首帧锁定、不切镜，开头与那一帧状态一致。",
             "",
@@ -1934,7 +2335,7 @@ async function backgroundGenerationPayload(
 async function startBackgroundGeneration(
   ctx: Ctx,
   node: NodeRow,
-  opts?: { queuePosition: number; queueTotal: number },
+  opts?: { queuePosition: number; queueTotal: number; oneTake?: boolean },
 ): Promise<{ ok: boolean; error: string | null }> {
   const meta = parseMeta(node.meta);
   const briefError = await generationBriefError(ctx, node);
@@ -1992,7 +2393,12 @@ async function touchQueue(ctx: Ctx, queueId: number) {
  * segment that fails its launch-time re-precheck (the canvas changed
  * while it waited) or whose background task cannot start is marked
  * failed with the reason and the queue moves to the following segment
- * in the same pass — one failure never stalls the rest.
+ * in the same pass — one failure never stalls the rest. In a 一镜到底
+ * queue the hand-off happens here, before launch: the previous
+ * segment's current-version tail frame is extracted and linked as 图1;
+ * when the previous segment failed/waited/was cancelled (or has no
+ * result), this segment settles as "waiting" （等待上一段） and is never
+ * started shot-cut — retrying the failure carries it along.
  */
 async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
   const db = ctx.db<typeof schema>();
@@ -2071,10 +2477,79 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
       prevSegment =
         prevRows[0] && !prevRows[0].deletedAt ? prevRows[0] : null;
     }
+    // 一镜到底 hand-off, strictly in chain order: this segment starts
+    // only with the previous segment's current-version tail frame
+    // linked in front （图1). No previous result, no start.
+    if (queue.oneTake && next.position > 1) {
+      const prevItem = items.find((i) => i.position === next.position - 1);
+      const prevHasResult =
+        !!prevSegment?.blobKey &&
+        !!prevSegment.contentType?.startsWith("video/");
+      let waitingReason: string | null = null;
+      if (!prevSegment) {
+        waitingReason =
+          "等待上一段：上一段节点已删除或不在画布上，一镜到底没有尾帧可取，本段没有启动，也不会按镜头切换生成。恢复上一段后整链重新排队，或取消一镜到底再排。";
+      } else if (
+        prevItem &&
+        (prevItem.status === "failed" ||
+          prevItem.status === "waiting" ||
+          prevItem.status === "cancelled")
+      ) {
+        waitingReason = `等待上一段：上一段「${prevItem.titleSnapshot}」${
+          prevItem.status === "failed"
+            ? "生成失败"
+            : prevItem.status === "waiting"
+              ? "也在等待它的上一段"
+              : "已取消"
+        }，一镜到底没有尾帧可取，本段没有启动，也不会按镜头切换生成。只重试失败段成功后，会自动取尾帧并继续本段。`;
+      } else if (!prevHasResult) {
+        waitingReason = `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底没有尾帧可取，本段没有启动，也不会按镜头切换生成。先生成上一段，或只重试失败段，成功后会自动取尾帧并继续本段。`;
+      }
+      if (waitingReason) {
+        await updateQueueItem(ctx, next.id, {
+          status: "waiting",
+          reason: waitingReason,
+          finishedAt: new Date(),
+        });
+        await touchQueue(ctx, queueId);
+        ctx.invalidateQueries();
+        continue;
+      }
+      try {
+        await ensureOneTakeTailFrame(ctx, prevSegment as NodeRow, segment);
+      } catch (error) {
+        const reason =
+          error instanceof Error ? error.message : "自动取上一段尾帧失败";
+        await updateQueueItem(ctx, next.id, {
+          status: "failed",
+          reason: `一镜到底尾帧承接失败，本段没有启动：${reason}`,
+          finishedAt: new Date(),
+        });
+        if (segment.status !== "generating") {
+          const meta = parseMeta(segment.meta);
+          await db
+            .update(schema.nodes)
+            .set({
+              status: "failed",
+              meta: JSON.stringify({ ...meta, error: reason }),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.nodes.id, segment.id));
+        }
+        ctx.invalidateQueries();
+        continue;
+      }
+    }
+
     const check = await precheckQueueSegment(
       ctx,
       { segment, position: next.position, prevSegment },
-      { includeCompleted: true, prevWillQueue: false, excludeItemId: next.id },
+      {
+        includeCompleted: true,
+        prevWillQueue: false,
+        excludeItemId: next.id,
+        oneTake: queue.oneTake,
+      },
     );
     if (check.disposition === "blocked") {
       const reason = `预检未通过：${check.reasons.join("；")}`;
@@ -2101,6 +2576,7 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
     const started = await startBackgroundGeneration(ctx, segment, {
       queuePosition: next.position,
       queueTotal: items.length,
+      oneTake: queue.oneTake,
     });
     if (started.ok) {
       ctx.invalidateQueries();
@@ -2126,6 +2602,7 @@ async function createAndStartQueue(
     canvasId: number;
     chainKey: string;
     mode: QueueMode;
+    oneTake?: boolean;
     entries: QueuePrecheckEntry[];
     results: QueuePrecheckResult[];
   },
@@ -2133,7 +2610,12 @@ async function createAndStartQueue(
   const db = ctx.db<typeof schema>();
   const [inserted] = await db
     .insert(schema.generationQueues)
-    .values({ canvasId: input.canvasId, chainKey: input.chainKey, mode: input.mode })
+    .values({
+      canvasId: input.canvasId,
+      chainKey: input.chainKey,
+      mode: input.mode,
+      oneTake: input.oneTake === true,
+    })
     .returning();
   if (!inserted) throw new Error("创建生成队列失败");
   for (const [i, entry] of input.entries.entries()) {
@@ -2156,6 +2638,36 @@ async function createAndStartQueue(
   }
   ctx.invalidateQueries();
   return advanceQueue(ctx, inserted.id);
+}
+
+/**
+ * Write (or clear) the 一镜到底 marking on every segment of a chain, so
+ * the panel, preview, card chips and manual generation all read the
+ * same seam the queue run uses. The queue switch is the control: start
+ * with it on and the chain is marked; start with it off and the
+ * marking is removed (segments return to 首帧锁定/镜头切换 by their
+ * links). Only meta.oneTake changes — prompts and results untouched.
+ */
+async function markChainOneTake(
+  ctx: Ctx,
+  segments: NodeRow[],
+  oneTake: boolean,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  for (const segment of segments) {
+    const meta = parseMeta(segment.meta);
+    if ((meta.oneTake === true) === oneTake) continue;
+    await db
+      .update(schema.nodes)
+      .set({
+        meta: JSON.stringify({
+          ...meta,
+          oneTake: oneTake ? true : undefined,
+        }),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.nodes.id, segment.id));
+  }
 }
 
 const queuePreviewSegmentOut = z.object({
@@ -3113,7 +3625,7 @@ const generationPreviewOut = z.object({
     complete: z.boolean(),
     missingFields: z.array(z.string()),
   }),
-  seam: z.enum(["first-frame", "shot-cut"]).nullable(),
+  seam: z.enum(["one-take", "first-frame", "shot-cut"]).nullable(),
   prevSegmentTitle: z.string().nullable(),
   durationSec: z.number().nullable(),
   orientation: z.enum(["square", "landscape", "portrait"]).nullable(),
@@ -3160,8 +3672,8 @@ async function buildGenerationPreview(
   );
   const linkedPromptNodes = refs.filter((r) => r.node.kind === "prompt");
   const reversed = await outgoingPromptNodes(ctx, effective.id);
-  const seam = effective.kind === "video" ? seamModeOf(refs) : null;
-  const prevSegment = refs.find((r) => r.node.kind === "video")?.node ?? null;
+  const seam = effective.kind === "video" ? seamModeOf(effective, refs) : null;
+  const prevSegment = prevSegmentRef(refs)?.node ?? null;
 
   // Which briefs composePrompt actually includes: linked prompt nodes
   // with text, identical briefs only once, then the node's own body
@@ -3277,12 +3789,38 @@ async function buildGenerationPreview(
       "preview",
     );
     if (overlong) commonWarnings.push({ code: "over-10s", message: overlong });
+    // 一镜到底 tail-frame state: waiting for the previous segment,
+    // waiting for its frame to be linked, or a stale frame from an
+    // older version. Generation itself resolves the first two (auto
+    // extract) and refreshes the third; the preview names them so the
+    // prompt below — which already speaks of 图1 as the tail frame —
+    // is never mistaken for what would send right this second.
+    if (seam === "one-take" && prevSegment) {
+      const state = await tailFrameState(ctx, effective, refs);
+      if (state?.stale) {
+        commonWarnings.push({
+          code: "one-take-tail-stale",
+          message: `尾帧与上一段当前版不一致：图1尾帧取自上一段「${prevSegment.title || "上一段"}」第${state.tailVersionNumber}版，上一段当前是第${state.prevVersionNumber}版。点生成会先按当前版重新取尾帧再生成；也可以在面板一镜到底区一键按当前版重新取。已生成的本段结果不会被改动。`,
+        });
+      } else if (state?.waiting) {
+        commonWarnings.push({
+          code: "one-take-waiting-tail",
+          message: state.prevHasResult
+            ? `等待上一段尾帧：上一段「${prevSegment.title || "上一段"}」已有结果，但尾帧还没连到本段。点「取上一段尾帧并生成」会自动取它当前版的尾帧连作图1再生成；整链排队时也会自动承接。`
+            : `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底要等它生成完、自动取尾帧作本段首帧；现在点生成会被拦下，不会按镜头切换偷偷生成。先生成上一段，或整链排队生成。`,
+        });
+      }
+    }
     // Declared first-frame lock with no tail-frame picture to lock to.
     const frameRefs = mediaLinked.filter(isFirstFrameRef);
     const frameWithImage = frameRefs.some(
       (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
     );
-    if (!frameWithImage && (seam === "first-frame" || declaresFirstFrameLock(meta, effective.body))) {
+    if (
+      seam !== "one-take" &&
+      !frameWithImage &&
+      (seam === "first-frame" || declaresFirstFrameLock(meta, effective.body))
+    ) {
       let message: string;
       if (frameRefs.length > 0) {
         const names = frameRefs.map((r) => `「${r.node.title || "首帧"}」`).join("、");
@@ -3523,8 +4061,25 @@ async function buildGenerationPreview(
 // applySmartStoryboard writes nodes, leaving the source node and any
 // linked prompt node untouched. New segments do not link back to the
 // original prompt node, so generation never re-joins the full brief.
+//
+// Mode "one-take" （一镜到底拆段） reuses the same planning pipeline with
+// the opposite seam: one continuous shot, cut points only where the
+// action can continue seamlessly, each later segment opening on the
+// exact state the previous ended in and stating 图1是上一段尾帧 (the
+// frame itself is extracted and linked automatically at generation
+// time). Time jumps / scene changes in the brief are surfaced as
+// preview warnings — that spot cannot truly be one take and 智能分镜
+// is suggested instead — never silently cut over.
 
-const storyboardSeamSchema = z.enum(["opening", "shot-cut", "first-frame"]);
+const storyboardModeSchema = z.enum(["smart", "one-take"]);
+type StoryboardMode = z.infer<typeof storyboardModeSchema>;
+
+const storyboardSeamSchema = z.enum([
+  "opening",
+  "shot-cut",
+  "first-frame",
+  "one-take",
+]);
 type StoryboardSeam = z.infer<typeof storyboardSeamSchema>;
 
 const storyboardSegmentSchema = z.object({
@@ -3543,8 +4098,11 @@ const storyboardSegmentSchema = z.object({
 type StoryboardSegment = z.infer<typeof storyboardSegmentSchema>;
 
 const storyboardPlanSchema = z.object({
+  mode: storyboardModeSchema,
   sourceTitle: z.string(),
   totalDurationSec: z.number(),
+  /** 一镜到底不适合处（时间跳跃/场景转换）等预览警告；智能分镜为空。 */
+  warnings: z.array(z.string().max(1000)).max(12),
   segments: z.array(storyboardSegmentSchema).min(2).max(12),
 });
 
@@ -3565,6 +4123,9 @@ const inferenceStoryboardSchema = z.object({
     )
     .min(2)
     .max(12),
+  // 一镜到底规划时模型指出原稿里不适合连续镜头的地方（时间跳跃、场景
+  // 转换、转场、平行时空）；智能分镜不要求，缺省为空。
+  continuityWarnings: z.array(z.string().max(1000)).max(12).optional(),
 });
 type InferenceSegment = z.infer<typeof inferenceStoryboardSchema>["segments"][number];
 
@@ -3576,7 +4137,9 @@ function storyboardSeamFor(
   index: number,
   hasFirstFrame: boolean,
   hasPrevSegment: boolean,
+  mode: StoryboardMode = "smart",
 ): StoryboardSeam {
+  if (mode === "one-take") return "one-take";
   if (index === 0) {
     if (hasFirstFrame) return "first-frame";
     return hasPrevSegment ? "shot-cut" : "opening";
@@ -3586,12 +4149,55 @@ function storyboardSeamFor(
   return "shot-cut";
 }
 
-function storyboardSeamLabel(seam: StoryboardSeam): string {
+function storyboardSeamLabel(
+  seam: StoryboardSeam,
+  index = 0,
+  hasFirstFrame = false,
+  hasPrevSegment = false,
+): string {
+  if (seam === "one-take") {
+    if (index === 0 && !hasPrevSegment)
+      return hasFirstFrame ? "一镜到底 · 首帧锁定开场" : "一镜到底 · 首段开场";
+    return "一镜到底 · 自动尾帧承接";
+  }
   return seam === "first-frame"
     ? "首帧锁定 · 不切镜"
     : seam === "shot-cut"
       ? "镜头切换承接"
       : "首段开场";
+}
+
+/**
+ * Deterministic scan for brief spots a continuous shot cannot cross:
+ * stated time jumps, scene changes, transitions, parallel timelines.
+ * The one-take preview warns about each (suggesting 智能分镜） instead
+ * of letting the split pretend the tail frame can carry over a jump.
+ * Quoted dialogue is ignored — a character saying 「第二天见」 is not a
+ * time jump in the shot.
+ */
+function continuityJumpWarnings(texts: string[]): string[] {
+  const pattern =
+    /(数小时后|几小时后|数日后|几天后|翌日|次日|第二天|一夜之后|天亮后|多年后|几年后|数年后|转场|场景转换|换个场景|切到|镜头切|时间跳跃|与此同时|另一边|平行时空)/g;
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of texts) {
+    const text = raw.replace(/「[^」]*」/g, "").replace(/“[^”]*”/g, "");
+    for (const m of text.matchAll(pattern)) {
+      const token = m[1] ?? "";
+      if (!token || seen.has(token)) continue;
+      seen.add(token);
+      const at = m.index ?? 0;
+      const context = text
+        .slice(Math.max(0, at - 14), at + token.length + 14)
+        .replace(/\s+/g, " ")
+        .trim();
+      warnings.push(
+        `原稿里有「${token}」（…${context}…）这类时间跳跃/场景转换，这一处不适合一镜到底：尾帧承接只能连续同一时空，跳跃处接缝画面会对不上。建议改用智能分镜（镜头切换承接），或只对跳跃前后的连续部分用一镜到底。仍确认建段也可以，但这一处接缝会明显跳变。`,
+      );
+      if (warnings.length >= 5) return warnings;
+    }
+  }
+  return warnings;
 }
 
 /** Dialogue lines that must survive the rewrite verbatim, in one segment. */
@@ -3688,6 +4294,7 @@ function validateStoryboardSegments(
   >[],
   expectedSeconds: number,
   requiredDialogue: string[],
+  mode: StoryboardMode = "smart",
 ): string[] {
   const errors: string[] = [];
   if (segments.length < 2) errors.push("至少要拆成2段");
@@ -3717,6 +4324,14 @@ function validateStoryboardSegments(
         break;
       }
     }
+    if (
+      mode === "one-take" &&
+      /镜头切换承接|切到新镜头|新构图继续|不要假装与上一段是同一连续画面/.test(seg.prompt)
+    ) {
+      errors.push(
+        `${label}提示词写了镜头切换，与一镜到底矛盾；一镜到底全程不切镜，后段第一帧与上一段尾帧完全一致`,
+      );
+    }
     const dialogue = seg.dialogue.trim().replace(/^「|」$|^“|”$/g, "");
     if (dialogue && !seg.prompt.includes(dialogue)) {
       errors.push(`${label}的台词没有逐字写进本段提示词`);
@@ -3738,7 +4353,7 @@ function validateStoryboardSegments(
   return errors;
 }
 
-function storyboardRefLines(refs: IncomingRef[]): string[] {
+function storyboardRefLines(refs: IncomingRef[], offset = 0): string[] {
   return refs.map((r, i) => {
     const role = refRole(r);
     const job =
@@ -3749,108 +4364,177 @@ function storyboardRefLines(refs: IncomingRef[]): string[] {
           : role === "自由参考"
             ? "自由参考，只参考整体感觉"
             : `只锁${role.replace(/^锁/, "")}，不要带入它其余内容`;
-    return `图${i + 1}「${r.node.title || "参考图"}」：${job}`;
+    return `图${i + 1 + offset}「${r.node.title || "参考图"}」：${job}`;
   });
 }
 
 function buildStoryboardPrompt(
-  node: NodeRow,
-  source: StoryboardSource,
+node: NodeRow,
+source: StoryboardSource,
+mode: StoryboardMode = "smart",
 ): string {
-  const meta = parseMeta(node.meta);
-  const minSegments = Math.ceil(source.expectedSeconds / 10);
-  const firstSegRefs = storyboardRefLines(source.mediaRefs);
-  const laterSegRefs = storyboardRefLines(source.carryRefs);
-  const metaLines = [
-    meta.dialogue ? `节点台词字段：${meta.dialogue}` : "",
-    meta.sound ? `节点声音字段：${meta.sound}` : "",
-    meta.negative ? `节点禁止项字段：${meta.negative}` : "",
-    meta.openingState ? `节点开头状态字段：${meta.openingState}` : "",
-    meta.endingState ? `节点结尾状态字段：${meta.endingState}` : "",
-    meta.orientation
-      ? `画幅方向：${meta.orientation === "landscape" ? "横幅" : meta.orientation === "portrait" ? "竖幅" : "方幅"}`
-      : "",
-  ].filter(Boolean);
-  const promptMetaLines = source.promptRefs.flatMap((r) => {
-    const pm = parseMeta(r.node.meta);
-    return [
-      pm.dialogue ? `提示词节点「${r.node.title || "提示词"}」台词字段：${pm.dialogue}` : "",
-      pm.sound ? `提示词节点「${r.node.title || "提示词"}」声音字段：${pm.sound}` : "",
-      pm.negative ? `提示词节点「${r.node.title || "提示词"}」禁止项字段：${pm.negative}` : "",
-    ].filter(Boolean);
-  });
-  return [
-    `把下面这条超过10秒的视频原稿做智能分镜拆段。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，一次生成只有约10秒，至少拆成${minSegments}段；段数按总时长和叙事节拍决定，每段不超过10秒，各段时长之和与原稿总时长大致相符。`,
-    "",
-    "拆分规则（长镜头手动拆段的承接方法）：",
-    "1. 切点落在动作停顿、叙事转折、时间跳跃或一句台词说完处，不切在动作中间；每段 cutReason 写清为什么切在这里（第1段写开场安排）。",
-    "2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
-    "3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。",
-    "4. 每段写明 openingState 和 endingState，停在动作停顿处；后段开头承接前段结尾的叙事状态（人物位置、场景状态、情绪、声音），但构图可以切新镜头。",
-    source.firstFrameRefs.length
-      ? "5. 已指定首帧/尾帧参考，只属于第1段：第1段首帧锁定、不切镜，开头与那一帧状态一致；第2段起没有指定首帧，默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧，也不要在后段 prompt 里提首帧图。"
-      : "5. 没有指定首帧画面：第2段起默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图，不要假装与上一段是同一连续画面。",
-    "6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
-    "7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
-    "8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
-    "",
-    `视频节点标题：${node.title || "未命名"}`,
-    `时长设置：${meta.durationSec ?? 10}秒`,
-    ...(source.prevSegment
-      ? [
-          `上一段：「${source.prevSegment.node.title || "上一段"}」${parseMeta(source.prevSegment.node.meta).endingState ? `，结尾状态：${parseMeta(source.prevSegment.node.meta).endingState}` : ""}`,
-        ]
-      : []),
-    ...(firstSegRefs.length
-      ? [
-          "",
-          "参考图顺序与分工（第1段按这个编号写进 prompt）：",
-          ...firstSegRefs,
-          ...(source.firstFrameRefs.length
-            ? [
-                "第2段起首帧/尾帧图不再带入，编号顺延，按下面这个编号写进后段 prompt：",
-                ...(laterSegRefs.length ? laterSegRefs : ["（后段没有参考图）"]),
-              ]
-            : ["每一段都按上面同一顺序、同一分工写进 prompt。"]),
-        ]
-      : ["", "没有连入参考图。"]),
-    ...(metaLines.length || promptMetaLines.length
-      ? ["", "节点字段（骨架的一部分，每段都要遵守）：", ...promptMetaLines, ...metaLines]
-      : []),
-    "",
-    "原稿（连入的提示词节点全文在前，视频节点正文为补充）：",
-    ...source.promptRefs.map(
-      (r) => `【提示词节点「${r.node.title || "提示词"}」】\n${r.node.body.trim()}`,
-    ),
-    ...(node.body.trim() ? [`【视频节点正文】\n${node.body.trim()}`] : []),
-  ].join("\n");
+const meta = parseMeta(node.meta);
+const minSegments = Math.ceil(source.expectedSeconds / 10);
+const firstSegRefs = storyboardRefLines(source.mediaRefs);
+const laterSegRefs =
+mode === "one-take"
+? [
+"图1「上一段尾帧（生成时自动取连入）」：上一段的尾帧，本段第一帧与该图完全一致、不切镜、镜头运动连续",
+...storyboardRefLines(source.carryRefs, 1),
+]
+: storyboardRefLines(source.carryRefs);
+const metaLines = [
+meta.dialogue? `节点台词字段：${meta.dialogue}`: "",
+meta.sound? `节点声音字段：${meta.sound}`: "",
+meta.negative? `节点禁止项字段：${meta.negative}`: "",
+meta.openingState? `节点开头状态字段：${meta.openingState}`: "",
+meta.endingState? `节点结尾状态字段：${meta.endingState}`: "",
+meta.orientation
+? `画幅方向：${meta.orientation === "landscape"? "横幅": meta.orientation === "portrait"? "竖幅": "方幅"}`
+: "",
+].filter(Boolean);
+const promptMetaLines = source.promptRefs.flatMap((r) => {
+const pm = parseMeta(r.node.meta);
+return [
+pm.dialogue? `提示词节点「${r.node.title || "提示词"}」台词字段：${pm.dialogue}`: "",
+pm.sound? `提示词节点「${r.node.title || "提示词"}」声音字段：${pm.sound}`: "",
+pm.negative? `提示词节点「${r.node.title || "提示词"}」禁止项字段：${pm.negative}`: "",
+].filter(Boolean);
+});
+const sharedTail = [
+`视频节点标题：${node.title || "未命名"}`,
+`时长设置：${meta.durationSec?? 10}秒`,
+...(source.prevSegment
+? [
+`上一段：「${source.prevSegment.node.title || "上一段"}」${parseMeta(source.prevSegment.node.meta).endingState? `，结尾状态：${parseMeta(source.prevSegment.node.meta).endingState}`: ""}`,
+]
+: []),
+...(firstSegRefs.length || mode === "one-take"
+? [
+"",
+"参考图顺序与分工（第1段按这个编号写进 prompt）：",
+...(firstSegRefs.length? firstSegRefs: ["（第1段没有连入参考图）"]),
+...(mode === "one-take"
+? [
+"第2段起图1固定是上一段尾帧（生成前自动取上一段当前版尾帧连入），其余参考图顺延编号，按下面这个编号写进后段 prompt；第1段的首帧/尾帧图不再带入后段：",
+...laterSegRefs,
+]
+: source.firstFrameRefs.length
+? [
+"第2段起首帧/尾帧图不再带入，编号顺延，按下面这个编号写进后段 prompt：",
+...(laterSegRefs.length? laterSegRefs: ["（后段没有参考图）"]),
+]
+: ["每一段都按上面同一顺序、同一分工写进 prompt。"]),
+]
+: ["", "没有连入参考图。"]),
+...(metaLines.length || promptMetaLines.length
+? ["", "节点字段（骨架的一部分，每段都要遵守）：",...promptMetaLines,...metaLines]
+: []),
+"",
+"原稿（连入的提示词节点全文在前，视频节点正文为补充）：",
+...source.promptRefs.map(
+(r) => `\n${r.node.body.trim()}`,
+),
+...(node.body.trim()? [`\n${node.body.trim()}`]: []),
+];
+if (mode === "one-take") {
+return [
+`把下面这条超过10秒的视频原稿做一镜到底拆段：整条原稿是一个连续镜头、不切镜，但一次生成只有约10秒，所以要拆成多段逐段生成，段与段之间自动用上一段的尾帧作下一段首帧承接。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，至少拆成${minSegments}段；段数按总时长和动作节拍决定，每段不超过10秒，各段时长之和与原稿总时长大致相符。`,
+"",
+"拆分规则（一镜到底，与智能分镜的镜头切换承接相反）：",
+"1. 切点选在动作可以连续的时刻：动作进行中能冻结再延续的瞬间、镜头运动中途、呼吸或台词间隙；不选时间跳跃、场景转换、转场处。每段 cutReason 写清为什么切在这里、这一刻画面停在什么状态（第1段写开场安排）。如果原稿里有「数小时后」这类时间跳跃、场景转换或平行时空，把每一处写进 continuityWarnings，说明该处不适合一镜到底、建议改用智能分镜；拆分仍按连续镜头进行，切点理由里注明该处无法真正一镜到底。没有这类地方 continuityWarnings 留空数组。",
+"2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
+"3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。参考图编号按下面给的顺序：第2段起图1固定是上一段尾帧，其余参考图从图2起顺延，prompt 里提到参考图时必须用这个编号，不要把锁脸/锁服装等写成图1。",
+"4. 每段写明 openingState 和 endingState。endingState 写清结尾冻结状态：人物位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度、道具状态、光线与声音停在哪。第2段起 openingState 必须与上一段 endingState 完全一致（逐字相同），prompt 开头从那个状态继续动作，不重置姿势、不跳时间、不换构图。第1段 openingState 写开场状态。",
+source.firstFrameRefs.length
+? "5. 已指定首帧/尾帧参考，只属于第1段：第1段从那一帧开始、不切镜；第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」不要在任何一段写镜头切换、新镜头、新构图。"
+: "5. 第1段是连续镜头的开场，prompt 第一行写：「承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。」第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」不要在任何一段写镜头切换、新镜头、新构图。",
+"6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
+"7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
+"8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
+"",
+...sharedTail,
+].join("\n");
+}
+return [
+`把下面这条超过10秒的视频原稿做智能分镜拆段。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，一次生成只有约10秒，至少拆成${minSegments}段；段数按总时长和叙事节拍决定，每段不超过10秒，各段时长之和与原稿总时长大致相符。`,
+"",
+"拆分规则（长镜头手动拆段的承接方法）：",
+"1. 切点落在动作停顿、叙事转折、时间跳跃或一句台词说完处，不切在动作中间；每段 cutReason 写清为什么切在这里（第1段写开场安排）。",
+"2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
+"3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。",
+"4. 每段写明 openingState 和 endingState，停在动作停顿处；后段开头承接前段结尾的叙事状态（人物位置、场景状态、情绪、声音），但构图可以切新镜头。",
+source.firstFrameRefs.length
+? "5. 已指定首帧/尾帧参考，只属于第1段：第1段首帧锁定、不切镜，开头与那一帧状态一致；第2段起没有指定首帧，默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧，也不要在后段 prompt 里提首帧图。"
+: "5. 没有指定首帧画面：第2段起默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图，不要假装与上一段是同一连续画面。",
+"6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
+"7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
+"8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
+"",
+...sharedTail,
+].join("\n");
 }
 
 function finalizeStoryboardSegments(
   raw: InferenceSegment[],
   node: NodeRow,
   source: StoryboardSource,
+  mode: StoryboardMode = "smart",
 ): StoryboardSegment[] {
   const baseTitle = node.title.trim() || "视频段";
   let cursor = 0;
+  let prevEndingState = "";
   return raw.map((seg, i) => {
     const seam = storyboardSeamFor(
       i,
       source.firstFrameRefs.length > 0,
       !!source.prevSegment,
+      mode,
     );
-    const seamLabel = storyboardSeamLabel(seam);
+    const seamLabel = storyboardSeamLabel(
+      seam,
+      i,
+      source.firstFrameRefs.length > 0,
+      !!source.prevSegment,
+    );
     const startSec = cursor;
     cursor += seg.durationSec;
     let prompt = seg.prompt.trim();
     // The seam is stated in the prompt itself, not only in panel chrome;
     // composePrompt skips its own seam line when the body already has one.
-    if (seam === "shot-cut" && !prompt.includes("镜头切换承接")) {
+    if (seam === "one-take") {
+      const firstFrameIndex = source.mediaRefs.findIndex(isFirstFrameRef);
+      const seamLine =
+        i === 0 && !source.prevSegment
+          ? firstFrameIndex >= 0
+            ? `承接方式：一镜到底，图${firstFrameIndex + 1}是首帧，画面从这一帧开始，不切镜，镜头运动连续；后段自动用本段尾帧承接。`
+            : "承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。"
+          : "承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。";
+      if (prompt.startsWith("承接方式：")) {
+        // Replace whatever seam sentence the model wrote with the exact
+        // one, keeping any content that shared its line.
+        prompt = prompt.replace(/^承接方式：[^。\n]*。?/, seamLine);
+      } else {
+        prompt = `${seamLine}\n${prompt}`;
+      }
+    } else if (seam === "shot-cut" && !prompt.includes("镜头切换承接")) {
       prompt = `承接方式：镜头切换承接。切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图。\n${prompt}`;
     } else if (seam === "first-frame" && !prompt.includes("首帧锁定")) {
       prompt = `承接方式：首帧锁定、不切镜。开头与指定首帧/上一段尾帧的状态一致，从那里继续。\n${prompt}`;
     }
     const short = seg.shortTitle.trim().replace(/第\d+段/g, "").trim();
+    // 一镜到底： a later segment opens on the exact state the previous
+    // one ended in — enforced here, not left to the model's wording.
+    const openingState =
+      mode === "one-take" && i > 0
+        ? prevEndingState
+        : mode === "one-take" &&
+            i === 0 &&
+            source.prevSegment &&
+            parseMeta(source.prevSegment.node.meta).endingState
+          ? (parseMeta(source.prevSegment.node.meta).endingState as string)
+          : seg.openingState.trim();
+    prevEndingState = seg.endingState.trim();
     return {
       title: `${baseTitle} · 第${i + 1}段${short ? ` · ${short}` : ""}`.slice(0, 200),
       durationSec: seg.durationSec,
@@ -3858,7 +4542,7 @@ function finalizeStoryboardSegments(
       endSec: cursor,
       cutReason: seg.cutReason.trim(),
       prompt,
-      openingState: seg.openingState.trim(),
+      openingState,
       endingState: seg.endingState.trim(),
       dialogue: seg.dialogue.trim(),
       seamMode: seam,
@@ -4212,6 +4896,14 @@ async function settleQueueItemsForNode(
         finishedAt: new Date(),
       });
       affectedQueueIds.add(item.queueId);
+    } else if (item.status === "waiting") {
+      // 一镜到底 waiting segment deleted: it can no longer be carried
+      // along by a retry, so settle it instead of leaving a ghost.
+      await updateQueueItem(ctx, item.id, {
+        status: "cancelled",
+        reason: "等待上一段的这一段节点已删除，没有启动",
+        finishedAt: new Date(),
+      });
     }
   }
   return affectedQueueIds;
@@ -4855,6 +5547,9 @@ const generationResponse = z.object({
   // The version this result was saved as on the generating node.
   versionNumber: z.number().int().optional(),
   versionCount: z.number().int().optional(),
+  // 一镜到底 manual start: what happened to the previous segment's
+  // tail frame before this segment started （已自动取…连作图1 / 已按当前版更新）.
+  tailFrameNote: z.string().optional(),
 });
 
 const uploadResponse = z.object({
@@ -5337,6 +6032,9 @@ export const Actions = {
     description: "删除节点（可撤销）： soft-deletes a node into the trash with its then-active edges, keeping geometry, body/meta, media, current version and full version history for exact restore via the undo toast or 回收站； reference groups keep the member as missing until restored. A segment deleted while queued/running in a batch queue is settled in that queue （排队取消/生成中记失败） and restoring never re-queues it. Media is only cleaned when the trash entry is purged.",
     request: z.object({ id: z.number().int() }),
     response: deletionResultResponse,
+    // Settling a deleted segment can advance a 一镜到底 queue, which
+    // extracts the next segment's tail frame.
+    privileged: [privileged.extractTailFrame],
     async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
       return withQueueLock(async () => {
         const db = ctx.db<typeof schema>();
@@ -6029,7 +6727,7 @@ export const Actions = {
 
   extractFrame: defineAction({
     description:
-      "Stores a frame captured from a video node (first / current / last frame) as a new reference node beside it; a last frame is auto-linked to the next segment as its first frame when one exists.",
+      "Stores a frame captured from a video node (first / current / last frame) as a new reference node beside it, recording which result version it was taken from; a last frame is auto-linked to the next segment as its first frame when one exists (in front, as 图1, when that segment is 一镜到底）.",
     request: z.object({
       nodeId: z.number().int(),
       frameKind: z.enum(["first", "current", "last"]),
@@ -6085,7 +6783,14 @@ export const Actions = {
           status: "done",
           blobKey: key,
           contentType: args.mimeType,
-          meta: JSON.stringify({ role, frameOf: source.id, frameAtSec: args.atSec }),
+          meta: JSON.stringify({
+            role,
+            frameOf: source.id,
+            frameAtSec: args.atSec,
+            frameVersionId: source.currentVersionId ?? undefined,
+            frameVersionNumber:
+              (await currentVideoResult(ctx, source)).versionNumber ?? undefined,
+          } satisfies Meta),
         })
         .returning({ id: schema.nodes.id });
       if (!inserted) throw new Error("取帧保存失败");
@@ -6105,7 +6810,18 @@ export const Actions = {
           if (edge.label !== "接上一段") continue;
           const target = await getNode(ctx, edge.toId).catch(() => null);
           if (target?.kind === "video") {
-            await insertEdge(ctx, inserted.id, target.id, "首帧");
+            const tailEdgeId = await insertEdge(ctx, inserted.id, target.id, "首帧");
+            if (isOneTakeSegment(target)) {
+              // 一镜到底： the tail frame is 图1, everything else shifts.
+              const targetRefs = await incomingRefs(ctx, target.id);
+              const media = targetRefs.filter(
+                (r) => r.node.kind === "reference" || r.node.kind === "image",
+              );
+              await assignReferenceOrder(ctx, target.id, [
+                tailEdgeId,
+                ...media.filter((r) => r.edge.id !== tailEdgeId).map((r) => r.edge.id),
+              ]);
+            }
             // The tail frame turns the next segment from the default
             // shot-cut continuation into first-frame lock; drop the
             // auto-written shot-cut opening note (never user-edited text).
@@ -6380,7 +7096,7 @@ export const Actions = {
 
   requestGeneration: defineAction({
     description:
-      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version.",
+      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A 一镜到底 segment (meta.oneTake with a previous segment) first extracts/links the previous segment's current-version tail frame as 图1 （取上一段尾帧并生成， refreshing a stale frame); when the previous segment has no result yet it is refused with a 等待上一段 message and never starts shot-cut instead. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version.",
     request: z.object({
       nodeId: z.number().int(),
       referenceImages: z
@@ -6395,6 +7111,7 @@ export const Actions = {
         .optional(),
     }),
     response: generationResponse,
+    privileged: [privileged.extractTailFrame],
     async handler(ctx, args) {
       const node = await getNode(ctx, args.nodeId);
       const meta = parseMeta(node.meta);
@@ -6414,13 +7131,94 @@ export const Actions = {
       if (node.status === "generating") {
         return { ok: false, error: "这一段正在生成中，等它完成后再重新生成" };
       }
+      // 一镜到底 manual start （取上一段尾帧并生成）: the tail frame is
+      // ensured first — extracted from the previous segment's current
+      // version and linked as 图1, refreshing a stale one — and only
+      // then does generation start. No previous result means no start:
+      // never a quiet shot-cut. Serialized with queue operations so a
+      // queue advance cannot race the hand-off.
+      if (isOneTakeSegment(node)) {
+        const refs = await incomingRefs(ctx, node.id);
+        const prev = prevSegmentRef(refs)?.node;
+        if (prev) {
+          return withQueueLock(async () => {
+            const fresh = await getNode(ctx, node.id);
+            const queuedNow = await activeQueueItemForNode(ctx, node.id);
+            if (queuedNow) {
+              return {
+                ok: false,
+                error: `这一段已在批量生成队列中（${queuedNow.status === "running" ? "生成中" : "排队中"}），等队列轮到它或先取消队列，再单独生成，避免双开`,
+              };
+            }
+            if (fresh.status === "generating") {
+              return { ok: false, error: "这一段正在生成中，等它完成后再重新生成" };
+            }
+            const freshPrev = await getNode(ctx, prev.id).catch(() => null);
+            if (!freshPrev) {
+              return {
+                ok: false,
+                error:
+                  "等待上一段：一镜到底需要上一段的尾帧作首帧，但上一段节点已删除或不在画布上，这一段没有启动，也不会按镜头切换生成。恢复上一段，或在面板取消一镜到底标记后再生成。",
+              };
+            }
+            let tailNote: string;
+            try {
+              const ensured = await ensureOneTakeTailFrame(ctx, freshPrev, fresh);
+              tailNote = ensured.message;
+            } catch (error) {
+              return {
+                ok: false,
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : "自动取上一段尾帧失败，这一段没有启动",
+              };
+            }
+            const started = await startBackgroundGeneration(ctx, fresh);
+            return { ...started, tailFrameNote: tailNote };
+          });
+        }
+      }
       return startBackgroundGeneration(ctx, node);
+    },
+  }),
+
+  refreshOneTakeTailFrame: defineAction({
+    description:
+      "一键按上一段当前版重新取尾帧： for a 一镜到底 segment, extracts the previous segment's current-version tail frame on the host and links it in front as 图1 (creating the visible auto tail-frame reference node, refreshing it in place when it already exists, or replacing a stale manual tail's link while keeping that node on the canvas). Does not start generation and never changes an already-generated result of this segment. Errors plainly when the previous segment has no result yet （等待上一段）.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: z.object({
+      ok: z.literal(true),
+      tailNodeId: z.number(),
+      versionNumber: z.number().nullable(),
+      action: z.enum(["reused", "created", "refreshed"]),
+      message: z.string(),
+    }),
+    privileged: [privileged.extractTailFrame],
+    async handler(ctx, args) {
+      return withQueueLock(async () => {
+        const node = await getNode(ctx, args.nodeId);
+        if (node.kind !== "video" || isStitchedOutputNode(node)) {
+          throw new Error("只有视频段能取上一段尾帧");
+        }
+        await assertNotQueued(ctx, node.id, "重新取尾帧");
+        if (node.status === "generating") {
+          throw new Error("这一段正在生成中，等它完成后再重新取尾帧，避免和生成中的参考图冲突");
+        }
+        const refs = await incomingRefs(ctx, node.id);
+        const prev = prevSegmentRef(refs)?.node;
+        if (!prev) {
+          throw new Error("这一段没有上一段（没有「接上一段」连线），没有尾帧可取");
+        }
+        const ensured = await ensureOneTakeTailFrame(ctx, prev, node);
+        return { ok: true as const, ...ensured };
+      });
     },
   }),
 
   completeGeneration: defineAction({
     description:
-      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (or settles the queue as cancelled when the user cancelled while it was generating).",
+      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (in a 一镜到底 queue that first extracts this segment's tail frame and links it to the next segment as 图1; on failure later one-take segments settle as waiting instead of starting), or settles the queue as cancelled when the user cancelled while it was generating.",
     request: z.object({
       nodeId: z.number().int(),
       media: z
@@ -6436,6 +7234,7 @@ export const Actions = {
       error: z.string().max(2000).optional(),
     }),
     response: okResponse,
+    privileged: [privileged.extractTailFrame],
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       return withQueueLock(async () => {
         // A node deleted while generating keeps its result in the trash:
@@ -6489,8 +7288,10 @@ export const Actions = {
               finishedAt: new Date(),
             });
             await touchQueue(ctx, runningItem.queueId);
-            // Failure does not stall the queue: advance starts the
-            // next segment (or settles a cancelling queue).
+            // Failure does not stall a plain queue: advance starts the
+            // next segment (or settles a cancelling queue). In a
+            // 一镜到底 queue advance instead settles later segments as
+            // waiting （等待上一段） — they never start shot-cut.
             await advanceQueue(ctx, runningItem.queueId);
           }
           ctx.invalidateQueries();
@@ -6523,14 +7324,16 @@ export const Actions = {
 
   previewGenerationQueue: defineAction({
     description:
-      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-10-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons and seam notes, plus queue/skip/blocked counts. Creates nothing and starts no generation.",
+      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-10-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons and seam notes, plus queue/skip/blocked counts. With oneTake=true the seam notes describe the automatic tail-frame hand-off instead (a missing tail frame is not a blocker; a previous segment that cannot supply one is). Creates nothing and starts no generation.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
       includeCompleted: z.boolean().default(false),
+      oneTake: z.boolean().default(false),
     }),
     response: z.object({
       chainKey: z.string(),
+      oneTake: z.boolean(),
       segments: z.array(queuePreviewSegmentOut),
       queueCount: z.number(),
       skipCount: z.number(),
@@ -6542,9 +7345,11 @@ export const Actions = {
         ctx,
         chainEntries(chain.segments),
         args.includeCompleted,
+        args.oneTake,
       );
       return {
         chainKey: chain.chainKey,
+        oneTake: args.oneTake,
         segments: results,
         queueCount: results.filter((r) => r.disposition === "queue").length,
         skipCount: results.filter((r) => r.disposition === "skip").length,
@@ -6555,13 +7360,15 @@ export const Actions = {
 
   startGenerationQueue: defineAction({
     description:
-      "整链排队生成： queues a whole 接上一段 video chain for generation in chain order, one segment at a time through the same background generation as single segments (same prompt assembly, reference order/roles and seam rule; each result appends a version). Default mode queues only segments without a result plus failed ones and records existing-result segments as skipped; includeCompleted=true （全部重新生成， explicit opt-in) also re-runs segments that already have a result, appending new versions without overwriting. The precheck excludes blocked segments with reasons recorded instead of failing mid-queue. Queue state is persisted server-side and survives refresh; a segment already queued/running cannot be queued again, and a chain with an active queue cannot start another. A failed segment is recorded and the rest continue.",
+      "整链排队生成： queues a whole 接上一段 video chain for generation in chain order, one segment at a time through the same background generation as single segments (same prompt assembly, reference order/roles and seam rule; each result appends a version). Default mode queues only segments without a result plus failed ones and records existing-result segments as skipped; includeCompleted=true （全部重新生成， explicit opt-in) also re-runs segments that already have a result, appending new versions without overwriting. The precheck excludes blocked segments with reasons recorded instead of failing mid-queue. Queue state is persisted server-side and survives refresh; a segment already queued/running cannot be queued again, and a chain with an active queue cannot start another. A failed segment is recorded and the rest continue. With oneTake=true （一镜到底开关） the whole chain is marked meta.oneTake and each later segment starts only after the previous segment's current-version tail frame has been extracted and linked in as 图1; a failed previous segment leaves later segments waiting （等待上一段） instead of starting them shot-cut. Starting with oneTake=false clears the chain's one-take marking.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
       includeCompleted: z.boolean().default(false),
+      oneTake: z.boolean().default(false),
     }),
     response: z.object({ queue: queueOut }),
+    privileged: [privileged.extractTailFrame],
     async handler(ctx, args) {
       return withQueueLock(async () => {
         const chain = await resolveStitchChain(ctx, args.nodeId, args.pathNodeIds, "queue");
@@ -6582,11 +7389,22 @@ export const Actions = {
           );
         }
         const entries = chainEntries(chain.segments);
-        const results = await precheckQueueEntries(ctx, entries, args.includeCompleted);
+        const results = await precheckQueueEntries(
+          ctx,
+          entries,
+          args.includeCompleted,
+          args.oneTake,
+        );
+        // The switch is the chain's seam control: mark/unmark the whole
+        // chain so panel, preview and manual generation agree with the
+        // queue run. (A one-take split chain starts marked; the panel
+        // switch reflects that and defaults on for it.)
+        await markChainOneTake(ctx, chain.segments, args.oneTake);
         const queue = await createAndStartQueue(ctx, {
           canvasId: chain.canvasId,
           chainKey: chain.chainKey,
           mode: args.includeCompleted ? "all" : "missing",
+          oneTake: args.oneTake,
           entries,
           results,
         });
@@ -6597,7 +7415,7 @@ export const Actions = {
 
   cancelGenerationQueue: defineAction({
     description:
-      "取消队列： cancels every not-yet-started segment of a batch generation queue so nothing further starts. A segment already generating cannot truly be cancelled — it finishes and saves its version, the queue shows as cancelling until it returns, then settles as cancelled. Already done/failed/skipped items keep their recorded state, and the chain can be queued again afterwards.",
+      "取消队列： cancels every not-yet-started segment of a batch generation queue so nothing further starts. A segment already generating cannot truly be cancelled — it finishes and saves its version, the queue shows as cancelling until it returns, then settles as cancelled. Already done/failed/skipped/waiting items keep their recorded state, and the chain can be queued again afterwards; in a 一镜到底 queue cancelling likewise stops at the current segment and later segments never start.",
     request: z.object({ queueId: z.number().int() }),
     response: z.object({ queue: queueOut }),
     async handler(ctx, args) {
@@ -6632,9 +7450,10 @@ export const Actions = {
 
   retryFailedQueue: defineAction({
     description:
-      "只重试失败段： creates a new batch queue containing only the failed segments of an earlier queue, in their original chain order, re-running the precheck first (a segment that is now blocked is recorded as skipped with the reason instead of starting). Segments that already succeeded are not re-run. Execution is sequential like any queue, and results append versions.",
+      "只重试失败段： creates a new batch queue containing only the failed segments of an earlier queue — plus, in a 一镜到底 queue, the segments left waiting （等待上一段） behind a failure, so a successful retry automatically extracts the tail frame and continues them — in their original chain order, re-running the precheck first (a segment that is now blocked is recorded as skipped with the reason instead of starting). Segments that already succeeded are not re-run. Execution is sequential like any queue, the one-take hand-off is inherited from the source queue, and results append versions.",
     request: z.object({ queueId: z.number().int() }),
     response: z.object({ queue: queueOut }),
+    privileged: [privileged.extractTailFrame],
     async handler(ctx, args) {
       return withQueueLock(async () => {
         const source = await getQueue(ctx, args.queueId);
@@ -6642,9 +7461,11 @@ export const Actions = {
           throw new Error("这个队列还在进行，等它结束后再只重试失败段");
         }
         const sourceItems = await queueItemsOf(ctx, source.id);
-        const failed = sourceItems.filter((i) => i.status === "failed");
+        const failed = sourceItems.filter(
+          (i) => i.status === "failed" || i.status === "waiting",
+        );
         if (failed.length === 0) {
-          throw new Error("这个队列没有失败的段，不需要重试");
+          throw new Error("这个队列没有失败或等待上一段的段，不需要重试");
         }
         const db = ctx.db<typeof schema>();
         const chainIds = source.chainKey.split("-").map(Number);
@@ -6663,7 +7484,7 @@ export const Actions = {
             isStitchedOutputNode(segment)
           ) {
             throw new Error(
-              `失败段「${item.titleSnapshot}」的节点已删除或不再是视频段，不能重试这一段；先恢复或整理画布，再整链重新排队`,
+              `${item.status === "waiting" ? "等待上一段的段" : "失败段"}「${item.titleSnapshot}」的节点已删除或不再是视频段，不能重试这一段；先恢复或整理画布，再整链重新排队`,
             );
           }
           const prevId = chainIds[item.position - 2];
@@ -6679,11 +7500,17 @@ export const Actions = {
           }
           entries.push({ segment, position: item.position, prevSegment });
         }
-        const results = await precheckQueueEntries(ctx, entries, true);
+        const results = await precheckQueueEntries(
+          ctx,
+          entries,
+          true,
+          source.oneTake,
+        );
         const queue = await createAndStartQueue(ctx, {
           canvasId: source.canvasId,
           chainKey: source.chainKey,
           mode: "retry",
+          oneTake: source.oneTake,
           entries,
           results,
         });
@@ -6942,6 +7769,7 @@ export const Actions = {
       canvasId: z.number().nullable(),
       message: z.string(),
     }),
+    privileged: [privileged.extractTailFrame],
     async handler(ctx, args) {
       return withQueueLock(async () => {
         const record = await getDeletionRecord(ctx, args.trashId);
@@ -7114,7 +7942,7 @@ export const Actions = {
 
   createNextSegment: defineAction({
     description:
-      "Creates the next video segment after this one, copying the prompt skeleton and reference links. If this segment's tail frame was extracted it becomes the next segment's first frame (no cut); otherwise the next segment defaults to shot-cut continuation （镜头切换承接）. With splitOverlong, an over-10-second brief is split: this segment is scoped to the first 10 seconds and the new segment carries the remainder.",
+      "Creates the next video segment after this one, copying the prompt skeleton and reference links. If this segment's tail frame was extracted it becomes the next segment's first frame (no cut); otherwise the next segment defaults to shot-cut continuation （镜头切换承接）. From a 一镜到底 segment the new segment inherits the one-take marking and waits for this segment's tail frame (auto-extracted at generation) instead of shot-cutting. With splitOverlong, an over-10-second brief is split: this segment is scoped to the first 10 seconds and the new segment carries the remainder.",
     request: z.object({
       nodeId: z.number().int(),
       splitOverlong: z.boolean().optional(),
@@ -7122,7 +7950,7 @@ export const Actions = {
     }),
     response: z.object({
       id: z.number(),
-      seamMode: z.enum(["first-frame", "shot-cut"]),
+      seamMode: z.enum(["one-take", "first-frame", "shot-cut"]),
       splitOverlong: z.boolean(),
       nextDurationSec: z.number(),
     }),
@@ -7143,9 +7971,14 @@ export const Actions = {
           return !n.deletedAt && m.frameOf === node.id && m.role === "尾帧";
         })
         .at(-1);
-      const seamMode: "first-frame" | "shot-cut" = tailFrame ? "first-frame" : "shot-cut";
+      const seamMode: SeamMode =
+        meta.oneTake === true
+          ? "one-take"
+          : tailFrame
+            ? "first-frame"
+            : "shot-cut";
       const openingState =
-        seamMode === "first-frame"
+        seamMode === "first-frame" || seamMode === "one-take"
           ? (meta.endingState ?? "")
           : meta.endingState
             ? `镜头切换承接：上一段结尾是「${meta.endingState}」。切到新镜头、新构图继续，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。`
@@ -7233,7 +8066,17 @@ export const Actions = {
       }
       await insertEdge(ctx, node.id, inserted.id, "接上一段");
       if (tailFrame) {
-        await insertEdge(ctx, tailFrame.id, inserted.id, "首帧");
+        const tailEdgeId = await insertEdge(ctx, tailFrame.id, inserted.id, "首帧");
+        if (seamMode === "one-take") {
+          const insertedRefs = await incomingRefs(ctx, inserted.id);
+          const media = insertedRefs.filter(
+            (r) => r.node.kind === "reference" || r.node.kind === "image",
+          );
+          await assignReferenceOrder(ctx, inserted.id, [
+            tailEdgeId,
+            ...media.filter((r) => r.edge.id !== tailEdgeId).map((r) => r.edge.id),
+          ]);
+        }
       }
       await touchCanvas(ctx, node.canvasId);
       ctx.invalidateQueries();
@@ -7243,10 +8086,11 @@ export const Actions = {
 
   planSmartStoryboard: defineAction({
     description:
-      "智能分镜拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-10-second video brief — node body plus linked prompt nodes, meta dialogue/sound/prohibitions, reference order and lock roles — into standalone segment prompts of at most about 10 seconds each, hologram-style: cuts on action pauses, full skeleton and shared anchors repeated every segment, shot-cut continuation （镜头切换承接） by default and first-frame lock only where a first/tail frame is specified. Returns a preview plan for the user to confirm, or an error with no nodes created; never uses preset image models.",
+      "智能分镜/一镜到底拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-10-second video brief — node body plus linked prompt nodes, meta dialogue/sound/prohibitions, reference order and lock roles — into standalone segment prompts of at most about 10 seconds each. Mode smart （智能分镜， default): hologram-style cuts on action pauses, full skeleton and shared anchors repeated every segment, shot-cut continuation （镜头切换承接） by default and first-frame lock only where a first/tail frame is specified. Mode one-take （一镜到底）: one continuous shot cut only where the action can continue, each later segment opening on the exact state the previous ended in and stating 图1是上一段尾帧 (the frame is extracted and linked automatically at generation time); time jumps/scene changes in the brief come back as plan warnings saying that spot does not suit one-take and suggesting 智能分镜. Returns a preview plan for the user to confirm, or an error with no nodes created; never uses preset image models.",
     request: z.object({
       nodeId: z.number().int(),
       detectedSeconds: z.number().min(10).max(3600).optional(),
+      mode: storyboardModeSchema.default("smart"),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -7254,9 +8098,11 @@ export const Actions = {
       plan: storyboardPlanSchema.nullable(),
     }),
     async handler(ctx, args) {
+      const mode = args.mode;
+      const modeLabel = mode === "one-take" ? "一镜到底拆段" : "智能分镜";
       const node = await getNode(ctx, args.nodeId);
       if (node.kind !== "video") {
-        return { ok: false, error: "智能分镜只能用在视频段节点上。", plan: null };
+        return { ok: false, error: `${modeLabel}只能用在视频段节点上。`, plan: null };
       }
       const briefError = await generationBriefError(ctx, node);
       if (briefError) return { ok: false, error: briefError, plan: null };
@@ -7265,16 +8111,19 @@ export const Actions = {
         return {
           ok: false,
           error:
-            "没检测到超过10秒的原稿时长。把总时长写进标题、提示词或时长设置（如20秒）再智能分镜，或直接生成这一段。",
+            `没检测到超过10秒的原稿时长。把总时长写进标题、提示词或时长设置（如20秒）再${modeLabel}，或直接生成这一段。`,
           plan: null,
         };
       }
-      const prompt = buildStoryboardPrompt(node, source);
+      const prompt = buildStoryboardPrompt(node, source, mode);
       const system =
-        "你是一位视频分镜导演，专门把长视频原稿拆成每段约10秒、能独立生成的分镜提示词。你只按原稿拆分改写：切点落在动作停顿、叙事转折、时间跳跃或台词说完处；每段重复完整骨架与共享视觉锚点；没指定首帧时后段用镜头切换承接。台词逐字保留，不新增剧情、人物或元素。";
+        mode === "one-take"
+          ? "你是一位视频导演，专门把长视频原稿拆成一镜到底的连续镜头段落：每段约10秒、能独立生成，段与段之间用上一段尾帧作下一段首帧无切镜承接。你只按原稿拆分改写：切点选在动作可连续的时刻，不选时间跳跃或场景转换处（原稿有这类地方就在 continuityWarnings 里指出不适合一镜到底）；每段重复完整骨架与共享视觉锚点；后段开头状态与前段结尾状态完全一致。台词逐字保留，不新增剧情、人物或元素。"
+          : "你是一位视频分镜导演，专门把长视频原稿拆成每段约10秒、能独立生成的分镜提示词。你只按原稿拆分改写：切点落在动作停顿、叙事转折、时间跳跃或台词说完处；每段重复完整骨架与共享视觉锚点；没指定首帧时后段用镜头切换承接。台词逐字保留，不新增剧情、人物或元素。";
       let lastErrors: string[] = [];
       for (let attempt = 0; attempt < 2; attempt++) {
         let raw: InferenceSegment[];
+        let modelWarnings: string[] = [];
         try {
           const result = await ctx.inference.complete(
             attempt === 0
@@ -7287,11 +8136,14 @@ export const Actions = {
             { schema: inferenceStoryboardSchema, system, timeout_secs: 240 },
           );
           raw = result.segments;
+          modelWarnings = (result.continuityWarnings ?? [])
+            .map((w) => w.trim())
+            .filter(Boolean);
         } catch (e) {
           const detail = e instanceof Error ? e.message : "文本模型没有返回结果";
           return {
             ok: false,
-            error: `智能分镜没成功：${detail.slice(0, 400)}。没有建任何节点，可以重试，或改用机械一键拆段。`,
+            error: `${modeLabel}没成功：${detail.slice(0, 400)}。没有建任何节点，可以重试，或改用机械一键拆段。`,
             plan: null,
           };
         }
@@ -7299,15 +8151,27 @@ export const Actions = {
           raw,
           source.expectedSeconds,
           source.requiredDialogue,
+          mode,
         );
         if (lastErrors.length === 0) {
-          const segments = finalizeStoryboardSegments(raw, node, source);
+          const segments = finalizeStoryboardSegments(raw, node, source, mode);
+          const warnings =
+            mode === "one-take"
+              ? [
+                  ...new Set([
+                    ...continuityJumpWarnings(source.briefTexts),
+                    ...modelWarnings,
+                  ]),
+                ].slice(0, 12)
+              : [];
           return {
             ok: true,
             error: null,
             plan: {
+              mode,
               sourceTitle: node.title,
               totalDurationSec: segments.reduce((sum, s) => sum + s.durationSec, 0),
+              warnings,
               segments,
             },
           };
@@ -7315,7 +8179,7 @@ export const Actions = {
       }
       return {
         ok: false,
-        error: `智能分镜的拆分结果没通过校验：${lastErrors.join("；")}。没有建任何节点，可以重试，或改用机械一键拆段。`,
+        error: `${modeLabel}的拆分结果没通过校验：${lastErrors.join("；")}。没有建任何节点，可以重试，或改用机械一键拆段。`,
         plan: null,
       };
     },
@@ -7323,24 +8187,28 @@ export const Actions = {
 
   applySmartStoryboard: defineAction({
     description:
-      "落画布 for a confirmed 智能分镜 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node so generation never re-joins the full brief), chained with 接上一段, reference links copied in original order and roles to every segment except first/tail-frame references which go only to the first segment. Validates the plan again before writing and creates nothing when it fails.",
+      "落画布 for a confirmed 智能分镜/一镜到底 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node so generation never re-joins the full brief), chained with 接上一段, reference links copied in original order and roles to every segment except first/tail-frame references which go only to the first segment. Mode one-take marks every created segment meta.oneTake （一镜到底链）: later segments start as 等待上一段尾帧 and generation extracts/links the previous segment's current-version tail frame as 图1 automatically. Validates the plan again before writing and creates nothing when it fails.",
     request: z.object({
       nodeId: z.number().int(),
       totalDurationSec: z.number().min(1).max(3600),
       segments: z.array(storyboardSegmentSchema).min(2).max(12),
+      mode: storyboardModeSchema.default("smart"),
     }),
     response: z.object({ ids: z.array(z.number()), firstId: z.number() }),
     async handler(ctx, args) {
+      const mode = args.mode;
+      const modeLabel = mode === "one-take" ? "一镜到底" : "智能分镜";
       const node = await getNode(ctx, args.nodeId);
-      if (node.kind !== "video") throw new Error("智能分镜只能用在视频段节点上");
+      if (node.kind !== "video") throw new Error(`${modeLabel}只能用在视频段节点上`);
       const source = await gatherStoryboardSource(ctx, node, args.totalDurationSec);
       const errors = validateStoryboardSegments(
         args.segments,
         args.totalDurationSec,
         source.requiredDialogue,
+        mode,
       );
       if (errors.length) {
-        throw new Error(`智能分镜方案没通过校验：${errors.join("；")}。没有建任何节点。`);
+        throw new Error(`${modeLabel}方案没通过校验：${errors.join("；")}。没有建任何节点。`);
       }
       // Re-derive titles, ranges and seams server-side so what lands on
       // the canvas is exactly the validated plan shape.
@@ -7356,6 +8224,7 @@ export const Actions = {
         })),
         node,
         source,
+        mode,
       );
       const db = ctx.db<typeof schema>();
       const canvasNodes = (
@@ -7409,7 +8278,8 @@ export const Actions = {
                     ? `镜头切换承接：${seg.openingState}`
                     : seg.openingState,
                 endingState: seg.endingState,
-                splitScope: `智能分镜第${i + 1}/${segments.length}段（原稿${fmtStoryboardSec(seg.startSec)}-${fmtStoryboardSec(seg.endSec)}秒，${seg.seamLabel}）`,
+                splitScope: `${modeLabel}第${i + 1}/${segments.length}段（原稿${fmtStoryboardSec(seg.startSec)}-${fmtStoryboardSec(seg.endSec)}秒，${seg.seamLabel}）`,
+                ...(mode === "one-take" ? { oneTake: true } : {}),
               } satisfies Meta),
             })
             .returning({ id: schema.nodes.id });
@@ -7422,7 +8292,20 @@ export const Actions = {
         // already standalone.
         for (const [i, segId] of createdIds.entries()) {
           for (const r of source.mediaRefs) {
-            if (i > 0 && isFirstFrameRef(r)) continue;
+            // First/tail-frame refs belong to the opening segment only.
+            // In a one-take chain that itself continues a previous
+            // segment, the opening segment's 图1 is that segment's tail
+            // frame (auto-extracted at generation), so opening refs
+            // shift like later segments — except an already-linked tail
+            // frame of that previous segment, which stays and is reused.
+            const openingContinuesPrev =
+              mode === "one-take" && i === 0 && !!source.prevSegment;
+            if ((i > 0 || openingContinuesPrev) && isFirstFrameRef(r)) {
+              const isPrevTail =
+                openingContinuesPrev &&
+                parseMeta(r.node.meta).frameOf === source.prevSegment?.node.id;
+              if (!isPrevTail) continue;
+            }
             await insertEdge(ctx, r.node.id, segId, r.edge.label);
           }
           const prevId =

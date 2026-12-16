@@ -33,4 +33,19 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 600_000,
   },
+  extractTailFrame: {
+    request: z.object({
+      spaceDir: z.string().min(1),
+      blobKey: z.string().min(1).max(1000),
+      title: z.string().max(200),
+    }),
+    response: z.object({
+      dataBase64: z.string().min(1),
+      width: z.number(),
+      height: z.number(),
+      atSec: z.number(),
+      durationSec: z.number(),
+    }),
+    timeoutMs: 120_000,
+  },
 });

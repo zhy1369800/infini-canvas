@@ -175,7 +175,11 @@ export const referenceGroupMembers = sqliteTable("reference_group_members", {
  * re-queues only the failed items of an earlier queue. Status
  * "cancelling" means the user cancelled while a segment was already
  * generating: that segment finishes (it cannot truly be cancelled),
- * queued items are cancelled and nothing further starts.
+ * queued items are cancelled and nothing further starts. A oneTake
+ * （一镜到底） queue additionally hands each segment's tail frame to the
+ * next segment automatically before it starts; when a segment fails,
+ * later one-take segments settle as "waiting" （等待上一段） instead of
+ * starting, and retrying the failed segment carries them along.
  */
 export const generationQueues = sqliteTable("generation_queues", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -190,6 +194,8 @@ export const generationQueues = sqliteTable("generation_queues", {
   })
     .notNull()
     .default("running"),
+  /** 一镜到底 run: auto tail-frame hand-off between segments. */
+  oneTake: integer("one_take", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -216,7 +222,17 @@ export const generationQueueItems = sqliteTable("generation_queue_items", {
   position: integer("position").notNull().default(1),
   titleSnapshot: text("title_snapshot").notNull().default(""),
   status: text("status", {
-    enum: ["queued", "running", "done", "failed", "skipped", "cancelled"],
+    enum: [
+      "queued",
+      "running",
+      "done",
+      "failed",
+      "skipped",
+      "cancelled",
+      // 一镜到底： never started because the previous segment failed or
+      // has no result to take a tail frame from （等待上一段）.
+      "waiting",
+    ],
   })
     .notNull()
     .default("queued"),

@@ -1,0 +1,1 @@
+ALTER TABLE generation_queues ADD COLUMN one_take INTEGER NOT NULL DEFAULT 0;

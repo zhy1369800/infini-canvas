@@ -1,4 +1,5 @@
-// Host-side video stitching for 分段拼接导出.
+// Host-side video work: stitching for 分段拼接导出 and tail-frame
+// extraction for 一镜到底 auto hand-off between segments.
 //
 // The portable action layer resolves the segment chain and validates that
 // every segment has a current result; this privileged handler does the
@@ -60,6 +61,21 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 600_000,
   },
+  extractTailFrame: {
+    request: z.object({
+      spaceDir: z.string().min(1),
+      blobKey: z.string().min(1).max(1000),
+      title: z.string().max(200),
+    }),
+    response: z.object({
+      dataBase64: z.string().min(1),
+      width: z.number(),
+      height: z.number(),
+      atSec: z.number(),
+      durationSec: z.number(),
+    }),
+    timeoutMs: 120_000,
+  },
 });
 
 interface Probe {
@@ -114,7 +130,7 @@ function isMissingTool(error: unknown): boolean {
 }
 
 const TOOL_MISSING =
-  "服务端没有可用的 ffmpeg/ffprobe，这次拼接没完成，也没有建半成品节点。可以先在拼接区逐段下载原文件，手动拼接。";
+  "服务端没有可用的 ffmpeg/ffprobe，这次没完成，也没有建半成品节点。拼接可以先在拼接区逐段下载原文件手动拼；一镜到底的尾帧可以回上一段手动取尾帧、连到下一段作首帧。";
 
 /**
  * Resolve a blob key to its file under <spaceDir>/blobs. Current blobs
@@ -396,6 +412,71 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
           fps: p.fps,
           hasAudio: p.hasAudio,
         })),
+      };
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  },
+
+  /**
+   * 一镜到底 tail frame: the previous segment's last frame, captured the
+   * same way the client's 取尾帧 does (duration − 0.1s, long edge capped
+   * at 1920, JPEG) but on the host, so a queue can hand the frame to the
+   * next segment with nobody watching the canvas. Failure throws and
+   * writes nothing; the caller records it on the queue item / segment.
+   */
+  async extractTailFrame(args) {
+    const file = await blobFilePath(args.spaceDir, args.blobKey);
+    const probe = await probeFile(file, args.title || "上一段");
+    const atSec = Math.max(0, probe.durationSec - 0.1);
+    const scale = Math.min(1, 1920 / Math.max(probe.width, probe.height));
+    const width = Math.max(1, Math.round(probe.width * scale));
+    const height = Math.max(1, Math.round(probe.height * scale));
+    const workDir = await mkdtemp(join(tmpdir(), "canvas-tail-"));
+    try {
+      const outputPath = join(workDir, "tail.jpg");
+      try {
+        await run(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            atSec.toFixed(3),
+            "-i",
+            file,
+            "-frames:v",
+            "1",
+            "-vf",
+            `scale=${width}:${height}:flags=lanczos`,
+            "-q:v",
+            "3",
+            outputPath,
+          ],
+          90_000,
+        );
+      } catch (error) {
+        if (isMissingTool(error)) throw new Error(TOOL_MISSING);
+        const detail = error instanceof Error ? error.message : "";
+        throw new Error(
+          `自动取上一段尾帧失败，没有建半成品参考图。可以回上一段手动取尾帧、连到下一段作首帧。${detail ? `（${detail.slice(0, 300)}）` : ""}`,
+        );
+      }
+      const info = await stat(outputPath).catch(() => null);
+      if (!info || info.size === 0) {
+        throw new Error(
+          "自动取上一段尾帧没有产出图片，没有建半成品参考图。可以回上一段手动取尾帧、连到下一段作首帧。",
+        );
+      }
+      const bytes = await readFile(outputPath);
+      return {
+        dataBase64: bytes.toString("base64"),
+        width,
+        height,
+        atSec,
+        durationSec: probe.durationSec,
       };
     } finally {
       await rm(workDir, { recursive: true, force: true }).catch(() => undefined);

@@ -22,6 +22,7 @@ Cpu,
 Download,
 Eye,
 EyeOff,
+Film,
 Frame,
 History,
 ImagePlus,
@@ -352,9 +353,13 @@ function isFrameRef(edge: CanvasEdge, from: CanvasNode): boolean {
 /**
  * Seam rule for chained video segments: a specified first frame (or the
  * previous segment's tail frame) locks the opening with no cut; without
- * one, the default is shot-cut continuation （镜头切换承接）.
+ * one, the default is shot-cut continuation （镜头切换承接）. A segment
+ * marked 一镜到底 (meta.oneTake) is its own seam: 图1 must be the
+ * previous segment's tail frame, auto-extracted at generation time;
+ * until it is linked the segment is 等待上一段尾帧 and never generates
+ * shot-cut instead. Mirrors the server's seamModeOf.
  */
-type SeamMode = "first-frame" | "shot-cut";
+type SeamMode = "one-take" | "first-frame" | "shot-cut";
 
 function isStitchedOutput(node: CanvasNode): boolean {
   return node.kind === "video" && node.meta.isStitchedOutput === true;
@@ -371,12 +376,79 @@ function seamModeFor(
     !incoming.some((r) => r.from.kind === "video" && !isStitchedOutput(r.from))
   )
     return null;
+  if (node.meta.oneTake === true) return "one-take";
   const hasFirstFrame = incoming.some(
     (r) =>
       (r.from.kind === "reference" || r.from.kind === "image") &&
       isFrameRef(r.edge, r.from),
   );
   return hasFirstFrame ? "first-frame" : "shot-cut";
+}
+
+interface OneTakeState {
+  prev: CanvasNode;
+  /** Linked previous-segment tail frame with a picture, if any. */
+  tail: CanvasNode | null;
+  tailVersionNumber: number | null;
+  prevVersionNumber: number | null;
+  prevHasResult: boolean;
+  /** Tail taken from another version than the previous segment's current. */
+  stale: boolean;
+  /** No usable tail linked yet: 等待上一段尾帧. */
+  waiting: boolean;
+}
+
+/**
+ * Where a 一镜到底 segment stands with its tail frame (mirrors the
+ * server's tailFrameState; staleness by version number, unrecorded
+ * versions are treated as usable, never guessed stale).
+ */
+function oneTakeStateFor(
+  node: CanvasNode,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+): OneTakeState | null {
+  if (node.kind !== "video" || node.meta.oneTake !== true) return null;
+  const incoming = incomingFor(node.id, nodes, edges);
+  const prev = incoming.find(
+    (r) => r.from.kind === "video" && !isStitchedOutput(r.from),
+  )?.from;
+  if (!prev) return null;
+  const tail =
+    incoming.find(
+      (r) =>
+        (r.from.kind === "reference" || r.from.kind === "image") &&
+        r.from.meta.frameOf === prev.id &&
+        (r.from.meta.role === "尾帧" || r.edge.label === "首帧") &&
+        !!r.from.mediaUrl &&
+        !!r.from.contentType?.startsWith("image/"),
+    )?.from ?? null;
+  const tailVersionNumber = tail?.meta.frameVersionNumber ?? null;
+  const prevVersionNumber = prev.currentVersionNumber;
+  return {
+    prev,
+    tail,
+    tailVersionNumber,
+    prevVersionNumber,
+    prevHasResult: !!prev.mediaUrl && !!prev.contentType?.startsWith("video/"),
+    stale:
+      !!tail &&
+      tailVersionNumber != null &&
+      prevVersionNumber != null &&
+      tailVersionNumber !== prevVersionNumber,
+    waiting: !tail,
+  };
+}
+
+/** Card chip for a one-take segment's seam state. */
+function oneTakeChipText(state: OneTakeState | null): string | null {
+  if (!state) return null;
+  if (state.stale) return "一镜到底 · 尾帧待更新";
+  if (state.waiting)
+    return state.prevHasResult
+      ? "一镜到底 · 等待尾帧连入"
+      : "一镜到底 · 等待上一段";
+  return "一镜到底 · 尾帧承接";
 }
 
 /**
@@ -1745,7 +1817,7 @@ export function App() {
       ) {
         const c = q.counts;
         showNotice(
-          `批量生成队列${q.status === "cancelled" ? "已取消并结束" : "结束了"}：成功 ${c.done} 段，失败 ${c.failed} 段，跳过 ${c.skipped} 段${c.cancelled > 0 ? `，取消 ${c.cancelled} 段` : ""}。${c.failed > 0 ? "失败段可以在详情面板的队列区「只重试失败段」。" : ""}`,
+          `批量生成队列${q.oneTake ? "（一镜到底）" : ""}${q.status === "cancelled" ? "已取消并结束" : "结束了"}：成功 ${c.done} 段，失败 ${c.failed} 段，跳过 ${c.skipped} 段${c.waiting > 0 ? `，等待上一段 ${c.waiting} 段（一镜到底：上一段没成功，后段没有启动）` : ""}${c.cancelled > 0 ? `，取消 ${c.cancelled} 段` : ""}。${c.failed > 0 ? "失败段可以在详情面板的队列区「只重试失败段」。" : ""}`,
         );
       }
       prev.set(q.id, q.status);
@@ -2405,6 +2477,7 @@ export function App() {
               durationWarning={durationWarning}
               linkedPromptTitles={linkedPromptNodes.map((n) => n.title || "提示词")}
               seamMode={seamModeFor(node, nodes, edges)}
+              oneTakeChip={oneTakeChipText(oneTakeStateFor(node, nodes, edges))}
               geom={nodeGeom(node, overrides)}
               selected={node.id === selectedId}
               highlighted={highlight?.id === node.id}
@@ -3905,7 +3978,7 @@ function ImageModelPresetManager({
     id: null,
     name: "我的生图模型",
     endpoint: "",
-    model: "",
+    model: "gemini-2.5-flash-image-preview",
     apiKey: "",
     clearApiKey: false,
   });
@@ -4048,7 +4121,7 @@ function ImageModelPresetManager({
               {...FIELDS.createImageModelPreset.name}
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              placeholder="如：我的生图接口"
+              placeholder="如：我的 Gemini 生图"
               className={inputClass}
             />
             <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-endpoint">
@@ -4076,7 +4149,7 @@ function ImageModelPresetManager({
               {...FIELDS.createImageModelPreset.model}
               value={draft.model}
               onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-              placeholder="如：your-image-model"
+              placeholder="如：gemini-2.5-flash-image-preview"
               autoCapitalize="off"
               autoCorrect="off"
               className={inputClass}
@@ -5221,6 +5294,7 @@ function NodeCard({
   linkedPromptTitles,
   durationWarning,
   seamMode,
+  oneTakeChip,
   geom,
   selected,
   highlighted,
@@ -5239,6 +5313,8 @@ function NodeCard({
   linkedPromptTitles: string[];
   durationWarning: DurationWarning | null;
   seamMode: SeamMode | null;
+  /** 一镜到底 seam-state chip （等待上一段/尾帧待更新/尾帧承接）, if any. */
+  oneTakeChip: string | null;
   geom: { x: number; y: number; w: number; h: number };
   selected: boolean;
   /** Search-locate flash; nonce restarts the animation per locate. */
@@ -5289,7 +5365,12 @@ function NodeCard({
   }
   if (seamMode === "shot-cut") chips.push("镜头切换承接");
   if (seamMode === "first-frame") chips.push("首帧锁定 · 不切镜");
-  const smartChip = node.meta.splitScope?.match(/智能分镜第\d+\/\d+段/);
+  if (seamMode === "one-take" && oneTakeChip) chips.push(oneTakeChip);
+  else if (node.meta.oneTake === true && node.kind === "video")
+    chips.push("一镜到底");
+  const smartChip = node.meta.splitScope?.match(
+    /(?:智能分镜|一镜到底)第\d+\/\d+段/,
+  );
   if (smartChip) chips.push(smartChip[0]);
   if (
     smartChip &&
@@ -5644,6 +5725,39 @@ function SmartStoryboardButton({
   );
 }
 
+function OneTakeButton({
+  pending,
+  disabled,
+  onClick,
+  large,
+}: {
+  pending: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  large?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled || pending}
+      onClick={onClick}
+      aria-label="一镜到底拆段（自动尾帧承接）"
+      className={
+        large
+          ? "flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[var(--cyan)] disabled:opacity-60"
+          : "flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-2 text-xs font-semibold text-[var(--cyan)] disabled:opacity-60"
+      }
+    >
+      {pending ? (
+        <Loader2 size={large ? 16 : 13} className="animate-spin" />
+      ) : (
+        <Film size={large ? 16 : 13} />
+      )}
+      {pending ? "正在一镜到底拆段…" : "一镜到底拆段（自动尾帧承接）"}
+    </button>
+  );
+}
+
 /** Wiring every generation surface (card buttons, panel, split dialog) shares. */
 type GenerationWiring = {
   node: CanvasNode;
@@ -5739,11 +5853,14 @@ function useNodeGeneration(
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [showTextIgnoreConfirm]);
-  // 智能分镜： plan first (preview, nothing created), apply only on confirm.
+  // 智能分镜 / 一镜到底拆段： plan first (preview, nothing created),
+  // apply only on confirm. One flow, two seam modes.
   const [smartPlan, setSmartPlan] = useState<
     ApiResponse<typeof api, "planSmartStoryboard">["plan"]
   >(null);
   const [smartError, setSmartError] = useState<string | null>(null);
+  const [planMode, setPlanMode] = useState<"smart" | "one-take">("smart");
+  const planModeLabel = planMode === "one-take" ? "一镜到底拆段" : "智能分镜";
 
   const incoming = incomingFor(node.id, nodes, edges);
   // References linked INTO this node (reference → image, link order is
@@ -5787,6 +5904,9 @@ function useNodeGeneration(
     warningFor(draft ?? { title: node.title, body: node.body, meta: node.meta }) ??
     initialWarning ??
     null;
+  // 一镜到底 tail-frame state for this segment (null unless marked and
+  // chained): drives the generate-button label and the waiting guard.
+  const oneTakeState = oneTakeStateFor(node, nodes, edges);
   const nextSegmentNode = edges
     .filter((e) => e.fromId === node.id)
     .sort((a, b) => a.id - b.id)
@@ -5922,7 +6042,7 @@ function useNodeGeneration(
         return;
       }
       onNotice(
-        r.ok
+        (r.ok
           ? node.kind === "video"
             ? node.mediaUrl
               ? "已开始重新生成这一段，好了会保存为新版本，旧版保留在版本历史里"
@@ -5930,7 +6050,8 @@ function useNodeGeneration(
             : node.mediaUrl
               ? "已开始重新图生图（带参考图），好了会保存为新版本，旧版保留在版本历史里"
               : "已开始图生图（带参考图），好了会自动出现在节点里并保存为第1版"
-          : `没能开始生成：${r.error ?? "再试一次"}${node.mediaUrl ? "，当前版不变" : ""}`,
+          : `没能开始生成：${r.error ?? "再试一次"}${node.mediaUrl ? "，当前版不变" : ""}`) +
+          (r.ok && r.tailFrameNote ? `。${r.tailFrameNote}` : ""),
       );
     },
     onError: (e) => {
@@ -5949,9 +6070,11 @@ function useNodeGeneration(
       onSelectNode(r.id);
       if (vars?.splitOverlong) {
         const seamText =
-          r.seamMode === "first-frame"
-            ? "尾帧作首帧、无切镜接续"
-            : "没指定首帧，默认镜头切换承接";
+          r.seamMode === "one-take"
+            ? "一镜到底：生成时自动取上一段尾帧作图1首帧"
+            : r.seamMode === "first-frame"
+              ? "尾帧作首帧、无切镜接续"
+              : "没指定首帧，默认镜头切换承接";
         onNotice(
           (vars.detectedSeconds ?? 0) > 20
             ? `已拆段：上一段按前10秒，这一段约${formatSec(r.nextDurationSec)}秒（${seamText}）。原稿还超过两段，这一段会继续提醒拆段`
@@ -5959,24 +6082,28 @@ function useNodeGeneration(
         );
       } else {
         onNotice(
-          r.seamMode === "first-frame"
-            ? "下一段已建好：骨架和参考图都带过去了，尾帧作首帧、无切镜接续"
-            : "下一段已建好：骨架和参考图都带过去了，没指定首帧，默认镜头切换承接",
+          r.seamMode === "one-take"
+            ? "下一段已建好（一镜到底）：骨架和参考图都带过去了，生成时自动取上一段尾帧作图1首帧，不切镜"
+            : r.seamMode === "first-frame"
+              ? "下一段已建好：骨架和参考图都带过去了，尾帧作首帧、无切镜接续"
+              : "下一段已建好：骨架和参考图都带过去了，没指定首帧，默认镜头切换承接",
         );
       }
     },
     onError,
   });
   const planSmart = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (mode: "smart" | "one-take") => {
       // Flush unsaved edits first so the model reads the latest brief.
       await flushDraft();
       return api.planSmartStoryboard({
         nodeId: node.id,
         detectedSeconds: durationWarning?.seconds,
+        mode,
       });
     },
-    onSuccess: (r) => {
+    onSuccess: (r, mode) => {
+      const label = mode === "one-take" ? "一镜到底拆段" : "智能分镜";
       if (r.ok && r.plan) {
         setSmartError(null);
         setShowSplitConfirm(false);
@@ -5984,24 +6111,26 @@ function useNodeGeneration(
       } else {
         // No nodes were created; keep the split dialog open with the
         // reason so the user can retry or fall back to 一键拆段.
-        setSmartError(r.error ?? "智能分镜没成功，可以重试，或改用机械一键拆段。");
+        setSmartError(r.error ?? `${label}没成功，可以重试，或改用机械一键拆段。`);
         setShowSplitConfirm(true);
       }
     },
-    onError: (e) => {
+    onError: (e, mode) => {
+      const label = mode === "one-take" ? "一镜到底拆段" : "智能分镜";
       setSmartError(
-        `智能分镜没成功：${e instanceof Error ? e.message : "再试一次"}。没有建任何节点，可以重试，或改用机械一键拆段。`,
+        `${label}没成功：${e instanceof Error ? e.message : "再试一次"}。没有建任何节点，可以重试，或改用机械一键拆段。`,
       );
       setShowSplitConfirm(true);
     },
   });
   const applySmart = useMutation({
     mutationFn: async () => {
-      if (!smartPlan) throw new Error("还没有智能分镜方案");
+      if (!smartPlan) throw new Error(`还没有${planModeLabel}方案`);
       return api.applySmartStoryboard({
         nodeId: node.id,
         totalDurationSec: smartPlan.totalDurationSec,
         segments: smartPlan.segments,
+        mode: smartPlan.mode,
       });
     },
     onSuccess: (r) => {
@@ -6010,7 +6139,9 @@ function useNodeGeneration(
       setSmartError(null);
       onSelectNode(r.firstId);
       onNotice(
-        `智能分镜已建好${r.ids.length}段：每段提示词已独立改写、骨架和锚点都重复带上，后段默认镜头切换承接。原节点保留没动，逐段点「生成这一段」即可`,
+        smartPlan?.mode === "one-take"
+          ? `一镜到底已建好${r.ids.length}段：每段提示词已按连续镜头改写，后段标了「等待上一段尾帧」。整链排队生成会自动取尾帧承接，单段生成也会先取上一段尾帧。原节点保留没动`
+          : `智能分镜已建好${r.ids.length}段：每段提示词已独立改写、骨架和锚点都重复带上，后段默认镜头切换承接。原节点保留没动，逐段点「生成这一段」即可`,
       );
     },
     onError: (e) => {
@@ -6112,6 +6243,21 @@ function useNodeGeneration(
     }
     if (generating) return;
     if (!guardBriefReady()) return;
+    // 一镜到底： without a previous result there is no tail frame, so
+    // this segment cannot start — say so plainly instead of quietly
+    // generating shot-cut. (An overlong brief still gets the split
+    // dialog below; the server enforces the same guard.)
+    if (
+      oneTakeState &&
+      oneTakeState.waiting &&
+      !oneTakeState.prevHasResult &&
+      !warningFor(draftNow())
+    ) {
+      onNotice(
+        `等待上一段：这一段是一镜到底，需要上一段「${oneTakeState.prev.title || "上一段"}」的尾帧作首帧，上一段还没有生成结果。先生成上一段，或用整链排队生成（一镜到底开关打开时会自动取尾帧承接）。这一段不会按镜头切换偷偷生成。`,
+      );
+      return;
+    }
     // Over-10-second briefs get one explicit reminder before generating,
     // instead of silently compressing into ~10s. Recomputed at click
     // time so an unsaved panel draft counts from the card too.
@@ -6131,12 +6277,14 @@ function useNodeGeneration(
       detectedSeconds: durationWarning.seconds,
     });
   };
-  const startSmartStoryboard = () => {
+  const startSmartStoryboard = (mode: "smart" | "one-take" = "smart") => {
     if (!durationWarning || planSmart.isPending) return;
     if (!guardBriefReady()) return;
+    setPlanMode(mode);
     setSmartError(null);
-    planSmart.mutate();
+    planSmart.mutate(mode);
   };
+  const startOneTakeStoryboard = () => startSmartStoryboard("one-take");
 
   const dialogs = (
     <>
@@ -6233,6 +6381,9 @@ function useNodeGeneration(
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
               智能分镜按长镜头拆段的承接方式：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复，没指定首帧时后段镜头切换承接。先预览，确认后才建节点，不会直接生成视频。
             </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              一镜到底拆段按一个连续镜头改写：切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜。原稿里有「数小时后」这类时间跳跃或场景转换时，预览会警告不适合一镜到底、建议改用智能分镜。
+            </p>
             {smartError && (
               <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
                 {smartError}
@@ -6241,9 +6392,21 @@ function useNodeGeneration(
             <div className="mt-4 space-y-2 pb-safe">
               <SmartStoryboardButton
                 large
-                pending={planSmart.isPending}
-                disabled={nextSegment.isPending}
-                onClick={startSmartStoryboard}
+                pending={planSmart.isPending && planMode === "smart"}
+                disabled={
+                  nextSegment.isPending ||
+                  (planSmart.isPending && planMode !== "smart")
+                }
+                onClick={() => startSmartStoryboard("smart")}
+              />
+              <OneTakeButton
+                large
+                pending={planSmart.isPending && planMode === "one-take"}
+                disabled={
+                  nextSegment.isPending ||
+                  (planSmart.isPending && planMode !== "one-take")
+                }
+                onClick={startOneTakeStoryboard}
               />
               {nextSegmentNode ? (
                 <button
@@ -6310,27 +6473,53 @@ function useNodeGeneration(
           <section
             role="dialog"
             aria-modal="true"
-            aria-label="智能分镜预览"
+            aria-label={smartPlan.mode === "one-take" ? "一镜到底预览" : "智能分镜预览"}
             className="flex max-h-[92%] w-full max-w-2xl flex-col rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl sm:rounded-3xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 pb-3 pt-5">
               <p className="flex items-center gap-2 text-base font-semibold">
-                <Clapperboard size={18} className="shrink-0 text-[var(--cyan)]" />
-                智能分镜预览：共{smartPlan.segments.length}段，约
+                {smartPlan.mode === "one-take" ? (
+                  <Film size={18} className="shrink-0 text-[var(--cyan)]" />
+                ) : (
+                  <Clapperboard size={18} className="shrink-0 text-[var(--cyan)]" />
+                )}
+                {smartPlan.mode === "one-take" ? "一镜到底预览" : "智能分镜预览"}：共
+                {smartPlan.segments.length}段，约
                 {formatSec(smartPlan.totalDurationSec)}秒
               </p>
               <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
                 原节点「{smartPlan.sourceTitle || node.title || "这一段"}」和连入的提示词节点都保留原样、不覆盖。
                 新段提示词已独立改写，不连原提示词节点，生成时不会再拼入完整原稿。确认后才在原节点旁建新节点，不会直接生成视频；取消则什么都不建。
+                {smartPlan.mode === "one-take"
+                  ? "后段会标「等待上一段尾帧」：整链排队生成或单段生成时，自动取上一段当前版尾帧建参考节点、连作图1首帧再启动，不切镜。"
+                  : ""}
               </p>
+            </div>
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 pb-4">
+              {smartPlan.warnings.length > 0 && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-xl bg-[var(--amber)]/15 px-3 py-2.5 text-sm leading-relaxed text-[var(--amber)]"
+                >
+                  <p className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle size={15} className="shrink-0" />
+                    {smartPlan.mode === "one-take"
+                      ? "一镜到底连续性警告"
+                      : "拆段警告"}
+                  </p>
+                  <ul className="mt-1 list-disc space-y-1 pl-5">
+                    {smartPlan.warnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {smartError && (
                 <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
                   {smartError}
                 </p>
               )}
-            </div>
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 pb-4">
               {smartPlan.segments.map((seg, i) => (
                 <article
                   key={`${seg.title}-${i}`}
@@ -6389,7 +6578,9 @@ function useNodeGeneration(
                 )}
                 {applySmart.isPending
                   ? "正在建分镜节点…"
-                  : `确认建${smartPlan.segments.length}段到画布`}
+                  : smartPlan.mode === "one-take" && smartPlan.warnings.length > 0
+                    ? `仍要一镜到底，确认建${smartPlan.segments.length}段`
+                    : `确认建${smartPlan.segments.length}段到画布`}
               </button>
               <button
                 type="button"
@@ -6433,6 +6624,9 @@ function useNodeGeneration(
     startVideo,
     splitOverlongSegment,
     startSmartStoryboard,
+    startOneTakeStoryboard,
+    oneTakeState,
+    planMode,
     nextSegment,
     planSmart,
     dialogs,
@@ -6512,6 +6706,7 @@ function CardGenerateBar(
         </div>
       );
     }
+    const ot = gen.oneTakeState;
     const label =
       gen.queueItem?.status === "queued"
         ? `排队中 · 第${gen.queueItem.position}段`
@@ -6519,9 +6714,15 @@ function CardGenerateBar(
           ? "队列生成中…"
           : gen.videoGenPending
             ? "正在生成这一段…"
-            : node.mediaUrl
-              ? "重新生成这一段"
-              : "生成这一段";
+            : ot?.waiting && !ot.prevHasResult
+              ? "等待上一段"
+              : ot?.waiting
+                ? "取上一段尾帧并生成"
+                : ot?.stale
+                  ? "重取尾帧并生成"
+                  : node.mediaUrl
+                    ? "重新生成这一段"
+                    : "生成这一段";
     return (
       <div className="shrink-0 px-3.5 pb-3 pt-1">
         <div className="flex gap-1.5">
@@ -6536,7 +6737,13 @@ function CardGenerateBar(
                   : "这一段已在批量队列中排队，单段生成已禁用，避免双开"
                 : gen.durationWarning && !gen.generating
                   ? "超过10秒，点后会先提醒拆段，不会直接生成"
-                  : undefined
+                  : ot?.waiting && !ot.prevHasResult
+                    ? "一镜到底：上一段还没有结果，先生成上一段（点开有说明）"
+                    : ot?.waiting
+                      ? "一镜到底：先自动取上一段当前版尾帧连作图1首帧，再生成这一段"
+                      : ot?.stale
+                        ? "尾帧与上一段当前版不一致：点后先按当前版重新取尾帧，再生成"
+                        : undefined
             }
             onPointerDown={stop}
             onClick={(e) => {
@@ -7240,8 +7447,13 @@ function StitchExportSection({
       <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
         {isStitchedOutput(node)
           ? "这是拼接成片节点，不属于分段链。下面是它来源链的当前状态；重新拼接会用各段现在的当前版更新这个节点为新版本，旧成片保留在版本历史里。"
-          : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版硬切拼接（镜头切换承接的切法，不加转场、不改内容）成一条 MP4，统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。"}
+          : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版硬切拼接（不加转场、不改内容）成一条 MP4，统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。"}
       </p>
+      {displaySegments.some((n) => n.meta.oneTake === true) && (
+        <p className="mt-2 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]">
+          这条是一镜到底链：拼接仍是硬切、不加转场；段间已用上一段尾帧作下一段首帧承接，接缝画面连续。某段尾帧与上一段当前版不一致时，先在那段面板按当前版重新取尾帧并重新生成，接缝才对得上。
+        </p>
+      )}
 
       {isStitchedOutput(node) && (node.meta.stitchedFrom?.length ?? 0) > 0 && (
         <p className="mt-2 rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
@@ -7737,11 +7949,13 @@ function GenerationPreviewSection({
   const seamText =
     data?.kind !== "video"
       ? null
-      : data.seam === "first-frame"
-        ? "首帧锁定 · 不切镜"
-        : data.seam === "shot-cut"
-          ? "镜头切换承接"
-          : "无上一段承接";
+      : data.seam === "one-take"
+        ? "一镜到底 · 自动尾帧承接"
+        : data.seam === "first-frame"
+          ? "首帧锁定 · 不切镜"
+          : data.seam === "shot-cut"
+            ? "镜头切换承接"
+            : "无上一段承接";
   const orientationText =
     data?.orientation === "portrait"
       ? "竖图 9:16"
@@ -8085,12 +8299,14 @@ function queueItemStatusText(item: QueueItem): string {
       return "已跳过";
     case "cancelled":
       return "已取消";
+    case "waiting":
+      return "等待上一段";
   }
 }
 
 function queueSummaryText(queue: GenerationQueue): string {
   const c = queue.counts;
-  return `成功 ${c.done} 段 · 失败 ${c.failed} 段 · 跳过 ${c.skipped} 段${c.cancelled > 0 ? ` · 取消 ${c.cancelled} 段` : ""}${c.queued > 0 ? ` · 排队中 ${c.queued} 段` : ""}${c.running > 0 ? ` · 生成中 ${c.running} 段` : ""}`;
+  return `成功 ${c.done} 段 · 失败 ${c.failed} 段 · 跳过 ${c.skipped} 段${c.waiting > 0 ? ` · 等待上一段 ${c.waiting} 段` : ""}${c.cancelled > 0 ? ` · 取消 ${c.cancelled} 段` : ""}${c.queued > 0 ? ` · 排队中 ${c.queued} 段` : ""}${c.running > 0 ? ` · 生成中 ${c.running} 段` : ""}`;
 }
 
 function GenerationQueueSection({
@@ -8126,6 +8342,15 @@ function GenerationQueueSection({
   const ambiguous = view.paths.length > 1 && !chosenPath;
   const [includeCompleted, setIncludeCompleted] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  // 一镜到底 switch: defaults from the chain's own marking (a one-take
+  // split chain starts on, an ordinary chain off); re-derived when the
+  // chosen path changes, never fighting the user's toggle otherwise.
+  const chainMarkedOneTake = displaySegments.some((n) => n.meta.oneTake === true);
+  const [oneTake, setOneTake] = useState(chainMarkedOneTake);
+  useEffect(() => {
+    setOneTake(chosenPath?.some((n) => n.meta.oneTake === true) ?? false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chosenKey]);
 
   const chainSegmentIds = useMemo(
     () => new Set(view.paths.flatMap((p) => p.map((n) => n.id))),
@@ -8162,12 +8387,13 @@ function GenerationQueueSection({
     [nodes, edges, queues],
   );
   const preview = useQuery({
-    queryKey: ["queuePreview", node.id, chosenKey, includeCompleted, previewSignature],
+    queryKey: ["queuePreview", node.id, chosenKey, includeCompleted, oneTake, previewSignature],
     queryFn: () =>
       api.previewGenerationQueue({
         nodeId: node.id,
         pathNodeIds: chosenPath?.map((n) => n.id),
         includeCompleted,
+        oneTake,
       }),
     enabled: !!chosenPath && !activeQueue && !view.cyclic && !view.sourceMissing,
   });
@@ -8181,6 +8407,7 @@ function GenerationQueueSection({
         nodeId: node.id,
         pathNodeIds: chosenPath?.map((n) => n.id),
         includeCompleted,
+        oneTake,
       });
     },
     onSuccess: (r) => {
@@ -8190,7 +8417,9 @@ function GenerationQueueSection({
       onNotice(
         q.status === "done" || q.status === "cancelled"
           ? `队列已结束：${queueSummaryText(q)}。${q.counts.failed > 0 ? "失败段可以在队列区只重试失败段。" : ""}`
-          : `已开始整链排队生成：${q.counts.queued + q.counts.running} 段将按链顺序逐段生成${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，跳过 ${q.counts.skipped} 段。某段失败不会卡住后面的段，结束后可以只重试失败段。`,
+          : q.oneTake
+            ? `已开始一镜到底整链排队生成：${q.counts.queued + q.counts.running} 段严格按顺序生成，每段完成自动取当前版尾帧、建参考节点连到下一段图1，再启动下一段；某段失败后面的段会停在「等待上一段」，只重试失败段成功后自动继续承接。跳过 ${q.counts.skipped} 段。`
+            : `已开始整链排队生成：${q.counts.queued + q.counts.running} 段将按链顺序逐段生成${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，跳过 ${q.counts.skipped} 段。某段失败不会卡住后面的段，结束后可以只重试失败段。`,
       );
     },
     onError,
@@ -8218,7 +8447,7 @@ function GenerationQueueSection({
       onNotice(
         q.status === "done" || q.status === "cancelled"
           ? `重试队列已结束：${queueSummaryText(q)}。`
-          : `已只重试失败段：${q.counts.queued + q.counts.running} 段按原顺序排队${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，已成功的段不会重跑。`,
+          : `已只重试失败段：${q.counts.queued + q.counts.running} 段按原顺序排队${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，已成功的段不会重跑。${q.oneTake ? "一镜到底承接会继续：失败段成功后自动取尾帧，等待中的后段跟着启动。" : ""}`,
       );
     },
     onError,
@@ -8229,7 +8458,8 @@ function GenerationQueueSection({
     ? activeQueue.counts.done +
       activeQueue.counts.failed +
       activeQueue.counts.skipped +
-      activeQueue.counts.cancelled
+      activeQueue.counts.cancelled +
+      activeQueue.counts.waiting
     : 0;
 
   return (
@@ -8250,7 +8480,7 @@ function GenerationQueueSection({
         </span>
       </p>
       <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-        整链排队生成：按「接上一段」的顺序逐段生成，一段完成再启动下一段，提示词组装、参考图顺序和承接方式与单段生成相同，每段结果照常进版本历史。默认只排未生成和失败的段，已有结果的跳过；某段失败会记录原因并继续后面的段，结束后可以只重试失败段。队列状态保存在服务端，刷新或重开画布还在。
+        整链排队生成：按「接上一段」的顺序逐段生成，一段完成再启动下一段，提示词组装、参考图顺序和承接方式与单段生成相同，每段结果照常进版本历史。默认只排未生成和失败的段，已有结果的跳过；普通队列某段失败会记录原因并继续后面的段，结束后可以只重试失败段。打开下面「一镜到底」开关则段间自动尾帧承接，失败时后段等待上一段。队列状态保存在服务端，刷新或重开画布还在。
       </p>
 
       {view.sourceMissing ? (
@@ -8269,7 +8499,7 @@ function GenerationQueueSection({
           <p className="mt-2.5 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]" role="status">
             {activeQueue.status === "cancelling"
               ? `队列取消中：还没开始的段已取消、不再启动${runningItem ? `；正在生成的第${runningItem.position}段「${runningItem.title}」会生成完并保存，之后队列结束` : ""}。`
-              : `队列进行中：${queueSummaryText(activeQueue)}。${runningItem ? `当前生成第${runningItem.position}段「${runningItem.title}」，好了自动开始下一段。` : ""}排队中/生成中的段，单段生成按钮已禁用，避免双开。`}
+              : `队列进行中${activeQueue.oneTake ? "（一镜到底：每段完成自动取尾帧连到下一段图1再启动下一段）" : ""}：${queueSummaryText(activeQueue)}。${runningItem ? `当前生成第${runningItem.position}段「${runningItem.title}」，好了自动开始下一段。` : ""}排队中/生成中的段，单段生成按钮已禁用，避免双开。`}
           </p>
           <ol className="mt-2.5 space-y-1.5" aria-label="生成队列分段状态">
             {activeQueue.items.map((item) => (
@@ -8298,7 +8528,9 @@ function GenerationQueueSection({
                         ? "bg-[var(--cyan)]/15 text-[var(--cyan)]"
                         : item.status === "failed"
                           ? "bg-[var(--accent)]/12 text-[var(--accent)]"
-                          : "bg-[var(--surface-2)] text-[var(--dim)]"
+                          : item.status === "waiting"
+                            ? "bg-[var(--amber)]/15 text-[var(--amber)]"
+                            : "bg-[var(--surface-2)] text-[var(--dim)]"
                     }`}
                   >
                     {(item.status === "running" || item.status === "queued") && (
@@ -8400,6 +8632,7 @@ function GenerationQueueSection({
             <div className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
               <p className="text-xs leading-relaxed text-[var(--dim)]" role="status">
                 上次队列{latestQueue.status === "cancelled" ? "已取消" : "已结束"}
+                {latestQueue.oneTake ? "（一镜到底）" : ""}
                 {latestQueue.mode === "retry"
                   ? "（只重试失败段）"
                   : latestQueue.mode === "all"
@@ -8410,21 +8643,47 @@ function GenerationQueueSection({
                   .filter((i) => i.status === "failed")
                   .map((i) => `第${i.position}段「${i.title}」失败：${i.reason}`)
                   .join("；")}
+                {latestQueue.items
+                  .filter((i) => i.status === "waiting")
+                  .map((i) => `第${i.position}段「${i.title}」${i.reason}`)
+                  .join("；")}
               </p>
-              {latestQueue.counts.failed > 0 && (
+              {latestQueue.counts.failed + latestQueue.counts.waiting > 0 && (
                 <button
                   type="button"
-                  aria-label={`只重试失败段（${latestQueue.counts.failed}段）`}
+                  aria-label={`只重试失败段（${latestQueue.counts.failed}段${latestQueue.counts.waiting > 0 ? `，含等待上一段${latestQueue.counts.waiting}段` : ""}）`}
                   disabled={retryFailed.isPending || ambiguous}
                   onClick={() => retryFailed.mutate()}
                   className="mt-2 flex w-full items-center justify-center gap-2 rounded-full border border-[var(--cyan)] px-4 py-2.5 text-sm font-semibold text-[var(--cyan)] disabled:opacity-50"
                 >
                   {retryFailed.isPending ? <Loader2 size={15} className="animate-spin" /> : null}
-                  只重试失败段（{latestQueue.counts.failed}段）
+                  只重试失败段（{latestQueue.counts.failed}段
+                  {latestQueue.counts.waiting > 0
+                    ? `，成功后带上等待的${latestQueue.counts.waiting}段`
+                    : ""}
+                  ）
                 </button>
               )}
             </div>
           )}
+
+          <label className="mt-3 flex items-start gap-2.5 rounded-xl border border-[var(--cyan)]/50 px-3 py-2.5">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={oneTake}
+              disabled={startQueue.isPending}
+              onChange={(e) => setOneTake(e.target.checked)}
+              aria-label="一镜到底：段间自动尾帧承接"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--cyan)]"
+            />
+            <span className="text-xs leading-relaxed">
+              <span className="font-semibold">一镜到底</span>
+              <span className="text-[var(--dim)]">
+                （段间自动尾帧承接：每段生成完成自动取当前版尾帧、建参考节点连到下一段图1首帧，再启动下一段，不切镜。某段失败，后面的段停在「等待上一段」不启动，只重试失败段成功后自动继续。开始队列时整条链会按这个开关标记或取消一镜到底；关着就是原来的队列行为。）
+              </span>
+            </span>
+          </label>
 
           <label className="mt-3 flex items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5">
             <input
@@ -8544,7 +8803,7 @@ function GenerationQueueSection({
               ambiguous
                 ? "先选一条路径再整链排队生成"
                 : preview.data
-                  ? `开始整链排队生成（${preview.data.queueCount}段）`
+                  ? `开始整链排队生成（${preview.data.queueCount}段${oneTake ? "，一镜到底" : ""}）`
                   : "开始整链排队生成"
             }
             disabled={
@@ -8567,10 +8826,10 @@ function GenerationQueueSection({
                 ? "先选一条路径再排队"
                 : preview.data && preview.data.queueCount === 0
                   ? "没有可排队的段（见上面预检）"
-                  : `开始整链排队生成${preview.data ? `（${preview.data.queueCount}段）` : ""}`}
+                  : `开始整链排队生成${preview.data ? `（${preview.data.queueCount}段${oneTake ? " · 一镜到底" : ""}）` : ""}`}
           </button>
           <p className="mt-1.5 px-1 text-[11px] leading-relaxed text-[var(--dim)]">
-            开始前预检已排除有阻碍的段；排队期间改了某段的提示词或参考图，它轮到时还会再预检一次，过不了会记为失败并继续后面的段。
+            开始前预检已排除有阻碍的段；排队期间改了某段的提示词或参考图，它轮到时还会再预检一次，过不了会记为失败{oneTake ? "，后面的段停在「等待上一段」" : "并继续后面的段"}。
           </p>
         </>
       )}
@@ -8649,11 +8908,20 @@ function Inspector({
   // model-returned text or resurrect a cleared error.
   useEffect(() => {
     setMeta((m) =>
-      m.modelResponseText === node.meta.modelResponseText && m.error === node.meta.error
+      m.modelResponseText === node.meta.modelResponseText &&
+      m.error === node.meta.error &&
+      m.oneTake === node.meta.oneTake
         ? m
-        : { ...m, modelResponseText: node.meta.modelResponseText, error: node.meta.error },
+        : {
+            ...m,
+            modelResponseText: node.meta.modelResponseText,
+            error: node.meta.error,
+            // Queue start marks/unmarks the whole chain server-side;
+            // fold it in so autosave cannot undo the marking.
+            oneTake: node.meta.oneTake,
+          },
     );
-  }, [node.meta.modelResponseText, node.meta.error]);
+  }, [node.meta.modelResponseText, node.meta.error, node.meta.oneTake]);
   const metaKey = (value: Meta) =>
     JSON.stringify(
       Object.entries(value)
@@ -8783,6 +9051,9 @@ function Inspector({
     unknownGenPending,
     splitOverlongSegment,
     startSmartStoryboard,
+    startOneTakeStoryboard,
+    oneTakeState,
+    planMode,
     nextSegment,
     planSmart,
   } = gen;
@@ -8798,6 +9069,18 @@ function Inspector({
         r.edge.label === "首帧" ||
         r.edge.label === "尾帧"),
   )?.from;
+  // 一键按上一段当前版重新取尾帧 (also links a missing tail as 图1).
+  const refreshTail = useMutation({
+    mutationFn: async () => {
+      await flushDraft();
+      return api.refreshOneTakeTailFrame({ nodeId: node.id });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      onNotice(r.message);
+    },
+    onError,
+  });
   const upload = useMutation({
     mutationFn: async (file: File) => {
       if (file.size > 60 * 1024 * 1024) throw new Error("文件太大了，换一个 60MB 以内的");
@@ -9153,13 +9436,26 @@ function Inspector({
                   检查一下后半段是不是写在那里；本段只演前10秒的话，点下面标记后就不再提醒。
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                  也可以智能分镜：按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接），先预览确认才建新节点，不会直接生成视频，原节点保留不动。
+                  也可以智能分镜：按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接），先预览确认才建新节点，不会直接生成视频，原节点保留不动。一镜到底拆段则按连续镜头改写，生成时自动取上一段尾帧作下一段图1首帧、不切镜；有时间跳跃时预览会警告。
                 </p>
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   <SmartStoryboardButton
-                    pending={planSmart.isPending}
-                    disabled={generating || nextSegment.isPending}
-                    onClick={startSmartStoryboard}
+                    pending={planSmart.isPending && planMode === "smart"}
+                    disabled={
+                      generating ||
+                      nextSegment.isPending ||
+                      (planSmart.isPending && planMode !== "smart")
+                    }
+                    onClick={() => startSmartStoryboard("smart")}
+                  />
+                  <OneTakeButton
+                    pending={planSmart.isPending && planMode === "one-take"}
+                    disabled={
+                      generating ||
+                      nextSegment.isPending ||
+                      (planSmart.isPending && planMode !== "one-take")
+                    }
+                    onClick={startOneTakeStoryboard}
                   />
                   <button
                     type="button"
@@ -9182,13 +9478,26 @@ function Inspector({
             ) : (
               <>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                  智能分镜会按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接，像长镜头拆段那样），先预览确认才建新节点，不会直接生成视频，原节点保留不动。一键拆段是机械拆法：把本段设为只演前10秒，并在旁边建好下一段承接后半（参考图和骨架都带过去）。
+                  智能分镜会按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接，像长镜头拆段那样），先预览确认才建新节点，不会直接生成视频，原节点保留不动。一镜到底拆段按一个连续镜头改写，切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜；原稿有「数小时后」这类跳跃时预览会警告不适合、建议智能分镜。一键拆段是机械拆法：把本段设为只演前10秒，并在旁边建好下一段承接后半（参考图和骨架都带过去）。
                 </p>
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   <SmartStoryboardButton
-                    pending={planSmart.isPending}
-                    disabled={generating || nextSegment.isPending}
-                    onClick={startSmartStoryboard}
+                    pending={planSmart.isPending && planMode === "smart"}
+                    disabled={
+                      generating ||
+                      nextSegment.isPending ||
+                      (planSmart.isPending && planMode !== "smart")
+                    }
+                    onClick={() => startSmartStoryboard("smart")}
+                  />
+                  <OneTakeButton
+                    pending={planSmart.isPending && planMode === "one-take"}
+                    disabled={
+                      generating ||
+                      nextSegment.isPending ||
+                      (planSmart.isPending && planMode !== "one-take")
+                    }
+                    onClick={startOneTakeStoryboard}
                   />
                   <button
                     type="button"
@@ -9223,9 +9532,11 @@ function Inspector({
               拆段范围：本段只生成{meta.splitScope}
             </p>
             <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-              {meta.splitScope.startsWith("智能分镜")
-                ? "这一段的提示词已独立改写，不连原提示词节点，生成时只演本段，不会再拼入完整原稿。"
-                : "完整原稿保留作上下文，生成时只演这一段的范围，不会把后面的动作提前或压缩进来。"}
+              {meta.splitScope.startsWith("一镜到底")
+                ? "这一段的提示词已按连续镜头独立改写，不连原提示词节点，生成时只演本段。后段等待上一段尾帧，整链排队或单段生成时自动取尾帧连作图1首帧、不切镜。"
+                : meta.splitScope.startsWith("智能分镜")
+                  ? "这一段的提示词已独立改写，不连原提示词节点，生成时只演本段，不会再拼入完整原稿。"
+                  : "完整原稿保留作上下文，生成时只演这一段的范围，不会把后面的动作提前或压缩进来。"}
             </p>
             <button
               type="button"
@@ -9237,6 +9548,108 @@ function Inspector({
           </div>
         )}
 
+        {node.kind === "video" && seamMode === "one-take" && oneTakeState && (
+          <div
+            className={`mt-4 rounded-xl border px-3.5 py-3 ${
+              oneTakeState.stale || (oneTakeState.waiting && !oneTakeState.prevHasResult)
+                ? "border-[var(--amber)]/60 bg-[var(--amber)]/10"
+                : "border-[var(--cyan)]/50 bg-[var(--cyan)]/8"
+            }`}
+          >
+            <p
+              className={`flex items-center gap-1.5 text-sm font-semibold ${
+                oneTakeState.stale || (oneTakeState.waiting && !oneTakeState.prevHasResult)
+                  ? "text-[var(--amber)]"
+                  : "text-[var(--cyan)]"
+              }`}
+            >
+              <Film size={15} className="shrink-0" />
+              {oneTakeState.stale
+                ? "承接方式：一镜到底 · 尾帧与上一段当前版不一致"
+                : oneTakeState.waiting
+                  ? oneTakeState.prevHasResult
+                    ? "承接方式：一镜到底 · 等待上一段尾帧"
+                    : "承接方式：一镜到底 · 等待上一段"
+                  : "承接方式：一镜到底 · 自动尾帧承接"}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              {oneTakeState.stale
+                ? `已连的尾帧「${oneTakeState.tail?.title || "尾帧"}」取自上一段第${oneTakeState.tailVersionNumber}版，上一段当前是第${oneTakeState.prevVersionNumber}版（重新生成或恢复了别的版本）。一键按当前版重新取尾帧替换，之后生成才对得上；已经生成的本段结果不会被自动改动。`
+                : oneTakeState.waiting
+                  ? oneTakeState.prevHasResult
+                    ? `上一段「${oneTakeState.prev.title || "上一段"}」已有结果${oneTakeState.prevVersionNumber != null ? `（当前第${oneTakeState.prevVersionNumber}版）` : ""}，尾帧还没连入。点下面「取上一段尾帧并生成」，或整链排队生成打开一镜到底开关，都会自动取当前版尾帧、建参考节点连作图1首帧再启动这一段，不切镜。`
+                    : `上一段「${oneTakeState.prev.title || "上一段"}」还没有生成结果，没有尾帧可取。先生成上一段，或用整链排队生成（一镜到底开关打开时自动承接）。这一段不会按镜头切换偷偷生成。`
+                  : `图1「${oneTakeState.tail?.title || "尾帧"}」是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。尾帧参考图在画布上可见，删掉它这一段会回到等待尾帧状态。`}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {oneTakeState.stale && (
+                <button
+                  type="button"
+                  disabled={refreshTail.isPending || generating}
+                  onClick={() => refreshTail.mutate()}
+                  className="flex items-center gap-1.5 rounded-full bg-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[#241a08] disabled:opacity-60"
+                >
+                  {refreshTail.isPending ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <Film size={13} />
+                  )}
+                  一键按当前版重新取尾帧
+                </button>
+              )}
+              {oneTakeState.waiting && oneTakeState.prevHasResult && (
+                <>
+                  <button
+                    type="button"
+                    disabled={generating}
+                    onClick={gen.startVideo}
+                    className="flex items-center gap-1.5 rounded-full bg-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[#0b2226] disabled:opacity-60"
+                  >
+                    <Play size={13} /> 取上一段尾帧并生成
+                  </button>
+                  <button
+                    type="button"
+                    disabled={refreshTail.isPending || generating}
+                    onClick={() => refreshTail.mutate()}
+                    className="flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)] disabled:opacity-60"
+                  >
+                    {refreshTail.isPending ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Film size={13} />
+                    )}
+                    只取尾帧连入（先不生成）
+                  </button>
+                </>
+              )}
+              {oneTakeState.waiting && !oneTakeState.prevHasResult && (
+                <button
+                  type="button"
+                  onClick={() => onSelectNode(oneTakeState.prev.id)}
+                  className="rounded-full border border-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[var(--amber)]"
+                >
+                  去上一段生成
+                </button>
+              )}
+              {!oneTakeState.waiting && !oneTakeState.stale && oneTakeState.tail && (
+                <button
+                  type="button"
+                  onClick={() => oneTakeState.tail && onSelectNode(oneTakeState.tail.id)}
+                  className="rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
+                >
+                  查看尾帧参考图
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setMetaField({ oneTake: undefined })}
+                className="rounded-full border border-[var(--border)] px-3.5 py-1.5 text-xs font-semibold text-[var(--dim)]"
+              >
+                取消一镜到底标记
+              </button>
+            </div>
+          </div>
+        )}
         {node.kind === "video" && seamMode === "shot-cut" && (
           <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
             <p className="text-sm font-semibold text-[var(--cyan)]">
@@ -9248,15 +9661,24 @@ function Inspector({
               的叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧。
               复制完整提示词和后台生成都会按这个方式写。想无切镜接续，就回上一段取尾帧连过来作首帧。
             </p>
-            {prevSegment && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {prevSegment && (
+                <button
+                  type="button"
+                  onClick={() => onSelectNode(prevSegment.id)}
+                  className="rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
+                >
+                  去上一段取尾帧
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => onSelectNode(prevSegment.id)}
-                className="mt-2 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
+                onClick={() => setMetaField({ oneTake: true })}
+                className="flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
               >
-                去上一段取尾帧
+                <Film size={13} /> 标记为一镜到底（自动尾帧承接）
               </button>
-            )}
+            </div>
           </div>
         )}
         {node.kind === "video" && seamMode === "first-frame" && (
@@ -9271,6 +9693,13 @@ function Inspector({
                 ? "注意：这张首帧图还没上传，生成前先补上。"
                 : ""}
             </p>
+            <button
+              type="button"
+              onClick={() => setMetaField({ oneTake: true })}
+              className="mt-2 flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
+            >
+              <Film size={13} /> 标记为一镜到底（以后自动用上一段尾帧）
+            </button>
           </div>
         )}
 
@@ -9386,34 +9815,36 @@ function Inspector({
             <TextField
               label="对白"
               value={meta.dialogue ?? ""}
-              placeholder="「我们出发吧。」"
+              placeholder="「我们走吧。」"
               onChange={(v) => setMetaField({ dialogue: v })}
             />
             <TextField
               label="声音"
               value={meta.sound ?? ""}
-              placeholder="环境声；不要背景音乐"
+              placeholder="雪的细响；不要背景音乐"
               onChange={(v) => setMetaField({ sound: v })}
             />
             <TextField
               label="不要（禁止项，每段都重复）"
               value={meta.negative ?? ""}
-              placeholder="字幕、水印、logo"
+              placeholder="字幕、水印、瘦脸"
               onChange={(v) => setMetaField({ negative: v })}
             />
             <TextField
               label={
                 seamMode === "shot-cut"
                   ? "上一段结尾与本段切入（镜头切换承接）"
-                  : seamMode === "first-frame"
-                    ? "开头状态（与首帧一致，不切镜）"
-                    : "开头状态"
+                  : seamMode === "one-take"
+                    ? "开头状态（与上一段结尾/尾帧完全一致，一镜到底）"
+                    : seamMode === "first-frame"
+                      ? "开头状态（与首帧一致，不切镜）"
+                      : "开头状态"
               }
               value={meta.openingState ?? ""}
               placeholder={
                 seamMode === "shot-cut"
                   ? "上一段停在…；切到新镜头后保留…锚点（人物/场景/光线/声音）"
-                  : "人物站在画面左侧，离镜头两步，光线稳定"
+                  : "她站在步道上，离镜头两步，雪落在头发上"
               }
               onChange={(v) => setMetaField({ openingState: v })}
               multiline
@@ -9421,7 +9852,7 @@ function Inspector({
             <TextField
               label="结尾状态（供下一段承接，停在动作停顿处）"
               value={meta.endingState ?? ""}
-              placeholder="人物停在画面中央，动作自然收住"
+              placeholder="她停下仰头看雪，裙摆静止"
               onChange={(v) => setMetaField({ endingState: v })}
               multiline
             />
@@ -9644,9 +10075,15 @@ function Inspector({
                     ? "队列生成中…"
                     : gen.videoGenPending
                       ? "正在生成这一段…"
-                      : node.mediaUrl
-                        ? "重新生成这一段"
-                        : "生成这一段"}
+                      : oneTakeState?.waiting && !oneTakeState.prevHasResult
+                        ? "等待上一段（先生成上一段）"
+                        : oneTakeState?.waiting
+                          ? "取上一段尾帧并生成"
+                          : oneTakeState?.stale
+                            ? "按当前版重取尾帧并生成"
+                            : node.mediaUrl
+                              ? "重新生成这一段"
+                              : "生成这一段"}
               </button>
               <button
                 type="button"
@@ -9657,9 +10094,11 @@ function Inspector({
                 <Plus size={16} /> 新建下一段（带骨架和参考图）
               </button>
               <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
-                {tailFrameReady
-                  ? "已取好这一段的尾帧：新建下一段时它会自动作首帧，无切镜接续。"
-                  : "没指定首帧时，下一段默认镜头切换承接（像长镜头拆段那样切新镜头）；想无切镜，先在上面取尾帧再新建下一段。"}
+                {node.meta.oneTake === true
+                  ? "这一段是一镜到底链的一段：新建下一段会继承一镜到底，生成时自动取本段尾帧作下一段图1首帧。"
+                  : tailFrameReady
+                    ? "已取好这一段的尾帧：新建下一段时它会自动作首帧，无切镜接续。"
+                    : "没指定首帧时，下一段默认镜头切换承接（像长镜头拆段那样切新镜头）；想无切镜，先在上面取尾帧再新建下一段。"}
               </p>
               <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
                 生成在后台进行，参考图按上面的顺序和分工传入；好了会自动出现在这个节点里并保存为新版本，
