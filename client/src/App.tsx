@@ -1,0 +1,9828 @@
+import {
+useCallback,
+useEffect,
+useMemo,
+useRef,
+useState,
+type PointerEvent as ReactPointerEvent,
+} from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+AlertTriangle,
+ArrowDown,
+ArrowUp,
+Camera,
+Check,
+ChevronDown,
+ChevronUp,
+Crosshair,
+Clapperboard,
+Copy,
+Cpu,
+Download,
+Eye,
+EyeOff,
+Frame,
+History,
+ImagePlus,
+Images,
+Layers,
+Link2,
+ListVideo,
+Loader2,
+Map as MapIcon,
+Maximize,
+Minus,
+Pencil,
+Play,
+Plus,
+Scissors,
+Search,
+Sparkles,
+SquarePen,
+StickyNote,
+Trash2,
+Type,
+Undo2,
+Upload,
+X,
+} from "lucide-react";
+import { bytesToBase64, fileToBase64 } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type ImageModelPreset = ApiResponse<
+  typeof api,
+  "listImageModelPresets"
+>["presets"][number];
+type CanvasData = ApiResponse<typeof api, "getCanvas">;
+type CanvasInfo = ApiResponse<typeof api, "listCanvases">["canvases"][number];
+type CanvasNode = CanvasData["nodes"][number];
+type CanvasEdge = CanvasData["edges"][number];
+type ReferenceGroup = CanvasData["referenceGroups"][number];
+type GenerationQueue = CanvasData["generationQueues"][number];
+type QueueItem = GenerationQueue["items"][number];
+type NodeVersion = ApiResponse<typeof api, "listNodeVersions">["versions"][number];
+type GenerationPreview = ApiResponse<typeof api, "previewGeneration">;
+type PreviewMode = GenerationPreview["modes"][number];
+type Kind = CanvasNode["kind"];
+type Meta = CanvasNode["meta"];
+type TrashItem = ApiResponse<typeof api, "listTrash">["items"][number];
+
+/** Notice callback; with a trashId it becomes a 10-second undo toast. */
+type NoticeFn = (msg: string, undo?: { trashId: number }) => void;
+
+interface UndoToast {
+  id: number;
+  trashId: number;
+  message: string;
+  needsDependencyRestore?: boolean;
+  busy?: boolean;
+}
+
+/**
+ * Which way an image node is currently generating: 文生图 (text only) or
+ * 图生图 (with reference images). The node's server status only says
+ * "generating", so without this the two buttons shared one spinner and
+ * clicking 图生图 made 文生图 look like it was generating too. This is
+ * display state only — kept client-side (localStorage so a reload during
+ * a background 图生图 still names the right mode), never written to the
+ * node. "starting" = clicked, start request still in flight; "running" =
+ * start request returned (built-in 图生图 continues in the background).
+ * An entry clears once the node is seen generating and then leaves that
+ * status, or after a grace period if it finished before the client ever
+ * observed "generating" — so a fast finish/failure or a reload mid-way
+ * can never leave a stuck 生成中 badge.
+ */
+type ImageGenMode = "text" | "image";
+type ImageGenState = {
+  mode: ImageGenMode;
+  phase: "starting" | "running";
+  at: number;
+  seenGenerating?: boolean;
+};
+const IMAGE_GEN_MODES_KEY = "image-gen-modes-v1";
+
+function loadImageGenModes(): Record<number, ImageGenState> {
+  try {
+    const raw = localStorage.getItem(IMAGE_GEN_MODES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, Partial<ImageGenState>>;
+    const out: Record<number, ImageGenState> = {};
+    for (const [id, entry] of Object.entries(parsed)) {
+      const nodeId = Number(id);
+      if (!Number.isInteger(nodeId) || nodeId <= 0) continue;
+      if (entry.mode !== "text" && entry.mode !== "image") continue;
+      // A generation older than a day is long over; don't resurrect it.
+      if (typeof entry.at !== "number" || Date.now() - entry.at > 24 * 60 * 60 * 1000) continue;
+      out[nodeId] = {
+        mode: entry.mode,
+        // A restored entry has no start request in flight in this
+        // session: treat it as running so it clears if the generation
+        // already finished while the page was away.
+        phase: "running",
+        at: entry.at,
+        seenGenerating: entry.seenGenerating === true,
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Which generation request is currently in flight for a node, started
+ * from either the card buttons or the detail panel. App owns this
+ * registry so both surfaces show the same spinner/disabled state even
+ * before the node's server status flips to "generating" (synchronous
+ * preset calls, background start requests). It clears when the start
+ * request settles; background generation after that is tracked by the
+ * node status + ImageGenState above.
+ */
+type GenInFlightMode = "text" | "image" | "video";
+
+/** Unsaved detail-panel edits for a node, shared with card generation. */
+type NodeDraft = { title: string; body: string; meta: Meta };
+
+const KIND_LABEL: Record<Kind, string> = {
+  prompt: "提示词",
+  reference: "参考图",
+  image: "图片",
+  video: "视频段",
+  note: "便签",
+  frame: "分组框",
+};
+
+const KIND_COLOR: Record<Kind, string> = {
+  prompt: "var(--dim)",
+  reference: "var(--amber)",
+  image: "var(--accent)",
+  video: "var(--cyan)",
+  note: "var(--amber)",
+  frame: "var(--dim)",
+};
+
+const ROLE_OPTIONS = ["锁脸", "锁服装", "锁背景", "首帧", "尾帧", "自由参考"];
+
+/**
+ * Minimap rectangle colors: one distinct hue per kind (the card dot
+ * colors intentionally repeat, which would blur kinds together at
+ * thumbnail size). Frame groups render as a dashed outline instead.
+ */
+const MINIMAP_COLOR: Record<Kind, string> = {
+  prompt: "#8b6cc9",
+  reference: "var(--amber)",
+  image: "var(--accent)",
+  video: "var(--cyan)",
+  note: "#7a9e43",
+  frame: "var(--dim)",
+};
+
+const KIND_ORDER: Kind[] = ["prompt", "reference", "image", "video", "note", "frame"];
+
+/** Human status for search results; queue place wins over node status. */
+function nodeStatusLabel(node: CanvasNode, queueItem?: QueueItem | null): string {
+  if (queueItem) return queueItem.status === "running" ? "队列生成中" : "排队中";
+  if (node.status === "generating") return "生成中";
+  if (node.status === "failed") return "生成失败";
+  if (node.status === "done") return "已有结果";
+  if (node.kind === "image" || node.kind === "video") return "未生成";
+  if (node.kind === "reference") return node.mediaUrl ? "已有图" : "还没图";
+  return "草稿";
+}
+
+/** Status words a search may use, synonyms included （未生成/失败/排队…). */
+function nodeStatusSearchText(node: CanvasNode, queueItem?: QueueItem | null): string {
+  if (queueItem) {
+    return queueItem.status === "running"
+      ? "队列生成中 生成中 排队"
+      : "排队中 排队 等待生成";
+  }
+  if (node.status === "generating") return "生成中 正在生成";
+  if (node.status === "failed") return "生成失败 失败";
+  if (node.status === "done") return "已生成 已有结果 完成";
+  if (node.kind === "image" || node.kind === "video") return "未生成 还没生成 草稿";
+  if (node.kind === "reference") return node.mediaUrl ? "已有图 草稿" : "还没图 没图 草稿";
+  return "草稿";
+}
+
+interface SearchHit {
+  node: CanvasNode;
+  statusLabel: string;
+  snippet: string;
+  /** Lower sorts first: title hit, then body hit, then type/status hit. */
+  rank: number;
+}
+
+/**
+ * Search the current canvas's live nodes (the canvas query already
+ * excludes trash) by title, body keywords, kind label and status.
+ * Whitespace-separated keywords must all match somewhere on the node.
+ */
+function searchNodes(
+  nodes: CanvasNode[],
+  queueItemByNode: Map<number, QueueItem>,
+  query: string,
+  kindFilter: Kind | "all",
+): SearchHit[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const hits: SearchHit[] = [];
+  for (const node of nodes) {
+    if (kindFilter !== "all" && node.kind !== kindFilter) continue;
+    const queueItem = queueItemByNode.get(node.id) ?? null;
+    const kindText = `${KIND_LABEL[node.kind]}${node.meta.isStitchedOutput ? " 拼接成片" : ""}`;
+    const fields = [
+      node.title,
+      node.body,
+      kindText,
+      nodeStatusSearchText(node, queueItem),
+      node.meta.role ?? "",
+      node.meta.dialogue ?? "",
+    ];
+    const haystack = fields.join("\n").toLowerCase();
+    if (!tokens.every((t) => haystack.includes(t))) continue;
+
+    const titleLower = node.title.toLowerCase();
+    const bodyLower = node.body.toLowerCase();
+    const firstToken = tokens[0] ?? "";
+    let rank = 3;
+    if (tokens.length === 0) rank = 4;
+    else if (titleLower.includes(query.trim().toLowerCase())) rank = 0;
+    else if (tokens.some((t) => titleLower.includes(t))) rank = 1;
+    else if (tokens.some((t) => bodyLower.includes(t))) rank = 2;
+
+    // Snippet: context around the first body hit, else the body's
+    // opening, else what matched (type/status/role) spelled out.
+    let snippet = "";
+    const bodyHitAt = firstToken ? bodyLower.indexOf(firstToken) : -1;
+    if (bodyHitAt >= 0) {
+      const start = Math.max(0, bodyHitAt - 26);
+      const end = Math.min(node.body.length, bodyHitAt + firstToken.length + 42);
+      snippet = `${start > 0 ? "…" : ""}${node.body.slice(start, end).replace(/\s+/g, " ")}${end < node.body.length ? "…" : ""}`;
+    } else if (node.body.trim()) {
+      const flat = node.body.trim().replace(/\s+/g, " ");
+      snippet = flat.length > 76 ? `${flat.slice(0, 76)}…` : flat;
+    } else if (node.meta.role) {
+      snippet = `锁定职责：${node.meta.role}`;
+    } else {
+      snippet = "（无正文）";
+    }
+    hits.push({ node, statusLabel: nodeStatusLabel(node, queueItem), snippet, rank });
+  }
+  hits.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (tokens.length === 0) {
+      // Browsing with no keyword: reading order on the canvas.
+      return a.node.y - b.node.y || a.node.x - b.node.x;
+    }
+    return (
+      KIND_ORDER.indexOf(a.node.kind) - KIND_ORDER.indexOf(b.node.kind) ||
+      a.node.title.localeCompare(b.node.title, "zh")
+    );
+  });
+  return hits;
+}
+
+/** Split text around keyword hits so results can <mark> them. */
+function highlightSegments(
+  text: string,
+  query: string,
+): { text: string; hit: boolean }[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || !text) return [{ text, hit: false }];
+  const lower = text.toLowerCase();
+  const segments: { text: string; hit: boolean }[] = [];
+  let at = 0;
+  while (at < text.length) {
+    let nextAt = -1;
+    let nextToken = "";
+    for (const token of tokens) {
+      const found = lower.indexOf(token, at);
+      if (found >= 0 && (nextAt < 0 || found < nextAt)) {
+        nextAt = found;
+        nextToken = token;
+      }
+    }
+    if (nextAt < 0) break;
+    if (nextAt > at) segments.push({ text: text.slice(at, nextAt), hit: false });
+    segments.push({ text: text.slice(nextAt, nextAt + nextToken.length), hit: true });
+    at = nextAt + nextToken.length;
+  }
+  if (at < text.length) segments.push({ text: text.slice(at), hit: false });
+  return segments.length > 0 ? segments : [{ text, hit: false }];
+}
+
+/**
+ * Persisted link order: edges into a node sort by sortOrder (creation
+ * order as tiebreak), and reference/image edges in that order are
+ * 图1、图2、图3… — the same order the server composes prompts and
+ * sends references in, so panel numbering never disagrees with
+ * generation.
+ */
+function compareEdges(a: CanvasEdge, b: CanvasEdge): number {
+  return a.sortOrder - b.sortOrder || a.id - b.id;
+}
+
+function incomingFor(
+  nodeId: number,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+): { edge: CanvasEdge; from: CanvasNode }[] {
+  return edges
+    .filter((e) => e.toId === nodeId)
+    .sort(compareEdges)
+    .map((e) => ({ edge: e, from: nodes.find((n) => n.id === e.fromId) }))
+    .filter((r): r is { edge: CanvasEdge; from: CanvasNode } => !!r.from);
+}
+
+/** Lock role as generation reads it: the reference node's own role first. */
+function refRoleOf(edge: CanvasEdge, from: CanvasNode): string {
+  return from.meta.role || edge.label || "自由参考";
+}
+
+function isFrameRef(edge: CanvasEdge, from: CanvasNode): boolean {
+  const role = refRoleOf(edge, from);
+  return role === "首帧" || role === "尾帧" || edge.label === "首帧" || edge.label === "尾帧";
+}
+
+/**
+ * Seam rule for chained video segments: a specified first frame (or the
+ * previous segment's tail frame) locks the opening with no cut; without
+ * one, the default is shot-cut continuation （镜头切换承接）.
+ */
+type SeamMode = "first-frame" | "shot-cut";
+
+function isStitchedOutput(node: CanvasNode): boolean {
+  return node.kind === "video" && node.meta.isStitchedOutput === true;
+}
+
+function seamModeFor(
+  node: CanvasNode,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+): SeamMode | null {
+  if (node.kind !== "video" || isStitchedOutput(node)) return null;
+  const incoming = incomingFor(node.id, nodes, edges);
+  if (
+    !incoming.some((r) => r.from.kind === "video" && !isStitchedOutput(r.from))
+  )
+    return null;
+  const hasFirstFrame = incoming.some(
+    (r) =>
+      (r.from.kind === "reference" || r.from.kind === "image") &&
+      isFrameRef(r.edge, r.from),
+  );
+  return hasFirstFrame ? "first-frame" : "shot-cut";
+}
+
+/**
+ * 分段拼接导出 chain view, mirroring the server's resolveStitchChain:
+ * 接上一段 edges between video segments (拼接成片 outputs excluded),
+ * resolved head→tail from any segment. Forks/merges yield several
+ * candidate paths and the user must pick one; a cycle yields none and
+ * blocks export until the links are tidied. The server re-validates
+ * everything on export, so this view can never talk it into a bad cut.
+ */
+interface StitchChainView {
+  /** Candidate head→tail paths through this node (empty when cyclic). */
+  paths: CanvasNode[][];
+  /** Human-readable fork/merge/cycle problems, empty when unambiguous. */
+  issues: string[];
+  cyclic: boolean;
+  /** True when opened from a 拼接成片 whose source segments are gone. */
+  sourceMissing: boolean;
+}
+
+function stitchChainView(
+  node: CanvasNode,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+  purpose: "stitch" | "queue" = "stitch",
+): StitchChainView {
+  const segmentById = new Map(
+    nodes
+      .filter((n) => n.kind === "video" && !isStitchedOutput(n))
+      .map((n) => [n.id, n]),
+  );
+  let anchorId = node.id;
+  if (isStitchedOutput(node)) {
+    const first = (node.meta.stitchedFrom ?? [])
+      .map((s) => s.nodeId)
+      .find((id) => segmentById.has(id));
+    if (first == null) {
+      return { paths: [], issues: [], cyclic: false, sourceMissing: true };
+    }
+    anchorId = first;
+  }
+  const nextOf = new Map<number, number[]>();
+  const prevOf = new Map<number, number[]>();
+  for (const edge of [...edges].sort((a, b) => a.id - b.id)) {
+    if (edge.label !== "接上一段") continue;
+    if (!segmentById.has(edge.fromId) || !segmentById.has(edge.toId)) continue;
+    const next = nextOf.get(edge.fromId) ?? [];
+    if (!next.includes(edge.toId)) next.push(edge.toId);
+    nextOf.set(edge.fromId, next);
+    const prev = prevOf.get(edge.toId) ?? [];
+    if (!prev.includes(edge.fromId)) prev.push(edge.fromId);
+    prevOf.set(edge.toId, prev);
+  }
+  const component = new Set<number>([anchorId]);
+  const queue = [anchorId];
+  while (queue.length > 0) {
+    const id = queue.shift() as number;
+    for (const other of [...(nextOf.get(id) ?? []), ...(prevOf.get(id) ?? [])]) {
+      if (!component.has(other)) {
+        component.add(other);
+        queue.push(other);
+      }
+    }
+  }
+  const titleOf = (id: number) => segmentById.get(id)?.title || "未命名视频段";
+
+  const state = new Map<number, "visiting" | "done">();
+  const stack: number[] = [];
+  let cycle: number[] | null = null;
+  const visit = (id: number) => {
+    if (cycle) return;
+    state.set(id, "visiting");
+    stack.push(id);
+    for (const nextId of nextOf.get(id) ?? []) {
+      if (!component.has(nextId) || cycle) continue;
+      if (state.get(nextId) === "visiting") {
+        cycle = [...stack.slice(stack.indexOf(nextId)), nextId];
+        return;
+      }
+      if (!state.has(nextId)) visit(nextId);
+    }
+    stack.pop();
+    state.set(id, "done");
+  };
+  for (const id of component) {
+    if (!state.has(id)) visit(id);
+    if (cycle) break;
+  }
+  if (cycle) {
+    const names = (cycle as number[]).map((id) => `「${titleOf(id)}」`).join(" → ");
+    return {
+      paths: [],
+      issues: [
+        purpose === "queue"
+          ? `这条链成环了：${names}。先删掉多余的「接上一段」连线，把顺序理成一条直线再排队生成。`
+          : `这条链成环了：${names}。先删掉多余的「接上一段」连线，把顺序理成一条直线再拼接。`,
+      ],
+      cyclic: true,
+      sourceMissing: false,
+    };
+  }
+
+  const issues: string[] = [];
+  for (const id of component) {
+    const next = nextOf.get(id) ?? [];
+    if (next.length > 1) {
+      issues.push(
+        `「${titleOf(id)}」后面分叉接了 ${next.map((n) => `「${titleOf(n)}」`).join("、")}`,
+      );
+    }
+    const prev = prevOf.get(id) ?? [];
+    if (prev.length > 1) {
+      issues.push(
+        `「${titleOf(id)}」前面有 ${prev.map((n) => `「${titleOf(n)}」`).join("、")} 一起接进来`,
+      );
+    }
+  }
+
+  // Every head→tail route through the anchor, capped for display.
+  const heads = [...component].filter((id) => (prevOf.get(id)?.length ?? 0) === 0);
+  const paths: CanvasNode[][] = [];
+  const walk = (id: number, trail: number[]) => {
+    if (paths.length >= 24) return;
+    const next = nextOf.get(id) ?? [];
+    if (next.length === 0) {
+      if (trail.includes(anchorId)) {
+        paths.push(
+          trail
+            .map((n) => segmentById.get(n))
+            .filter((n): n is CanvasNode => !!n),
+        );
+      }
+      return;
+    }
+    for (const nextId of next) walk(nextId, [...trail, nextId]);
+  };
+  for (const head of heads) walk(head, [head]);
+
+  return { paths, issues, cyclic: false, sourceMissing: false };
+}
+
+type StitchSegmentState = "ready" | "missing" | "generating" | "failed";
+
+function stitchSegmentState(node: CanvasNode): StitchSegmentState {
+  if (node.status === "generating") return "generating";
+  if (node.mediaUrl && node.contentType?.startsWith("video/")) return "ready";
+  if (node.status === "failed") return "failed";
+  return "missing";
+}
+
+function stitchSegmentStateText(node: CanvasNode): string {
+  switch (stitchSegmentState(node)) {
+    case "ready":
+      return node.status === "failed"
+        ? "已有结果（上次生成失败，拼接用当前版）"
+        : "已有结果";
+    case "generating":
+      return "生成中";
+    case "failed":
+      return "生成失败 · 无当前结果";
+    default:
+      return "未生成";
+  }
+}
+
+function segmentDownloadName(node: CanvasNode): string {
+  const ext =
+    node.contentType === "video/webm"
+      ? "webm"
+      : node.contentType === "video/quicktime"
+        ? "mov"
+        : "mp4";
+  const clean =
+    (node.title || "视频段").replace(/[\\/:*?"<>|]/g, " ").trim() || "视频段";
+  return `${clean}-第${node.currentVersionNumber ?? 1}版.${ext}`;
+}
+
+/**
+ * Over-10-second split reminder. One video node generates one segment of
+ * about 10 seconds; writing 20 seconds into a single node does not split
+ * it (and shot-cut continuation is only how segments join, not a way to
+ * fit 20 seconds into one generation) — the brief just gets compressed
+ * or truncated. So scan the duration setting, the title, the node's own
+ * text and any linked prompt nodes for a stated duration or a timed-beat
+ * timeline running past 10 seconds, and warn before generating.
+ *
+ * A segment already scoped by a split (meta.splitScope, e.g. 本段只演
+ * 完整原稿的0-10秒） keeps the full-length original text for context, so
+ * text mentions no longer warn for it — only a duration setting pushed
+ * back over 10 seconds does.
+ */
+const SEGMENT_LIMIT_SEC = 10;
+
+interface DurationWarning {
+  /** Longest stated duration in seconds (for sizing the next segment). */
+  seconds: number;
+  reasons: string[];
+}
+
+function formatSec(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
+/** Feedback suffix after a result is saved as a new current version. */
+function versionSavedText(
+  versionNumber: number | undefined,
+  versionCount: number | undefined,
+): string {
+  if (versionNumber == null) return "";
+  return versionCount != null && versionCount > 1
+    ? `，已保存为第${versionNumber}版（共${versionCount}版，旧版在详情面板「版本历史」里可恢复）`
+    : `，已保存为第${versionNumber}版`;
+}
+
+const CN_DIGITS: Record<string, number> = {
+  一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5,
+  六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+function parseChineseNumber(s: string): number | null {
+  if (!s) return null;
+  let total = 0;
+  let rest = s;
+  const hundredAt = rest.indexOf("百");
+  if (hundredAt >= 0) {
+    const head = rest.slice(0, hundredAt);
+    total += (head ? (CN_DIGITS[head] ?? NaN) : 1) * 100;
+    rest = rest.slice(hundredAt + 1);
+  }
+  const tenAt = rest.indexOf("十");
+  if (tenAt >= 0) {
+    const head = rest.slice(0, tenAt);
+    total += (head ? (CN_DIGITS[head] ?? NaN) : 1) * 10;
+    rest = rest.slice(tenAt + 1);
+  }
+  if (rest) total += CN_DIGITS[rest] ?? NaN;
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+function parseNumberToken(token: string): number | null {
+  if (/^\d/.test(token)) {
+    const n = Number(token);
+    return Number.isFinite(n) ? n : null;
+  }
+  return parseChineseNumber(token);
+}
+
+const NUM_TOKEN = String.raw`(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)`;
+const UNIT_TOKEN = String.raw`(?:秒钟|秒|分钟|seconds?|secs?|s|minutes?|mins?)`;
+
+function unitMultiplier(unit: string): number {
+  return unit.startsWith("分") || unit.startsWith("min") ? 60 : 1;
+}
+
+/** True when the match sits inside 「…」/“…” quotes on its line (dialogue). */
+function insideQuotes(text: string, start: number, end: number): boolean {
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  const lineEndIdx = text.indexOf("\n", end);
+  const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+  const before = text.slice(lineStart, start);
+  const after = text.slice(end, lineEnd);
+  const open = Math.max(before.lastIndexOf("「"), before.lastIndexOf("“"));
+  if (open === -1) return false;
+  const closeBefore = Math.max(before.lastIndexOf("」"), before.lastIndexOf("”"));
+  return closeBefore < open && /[」”]/.test(after);
+}
+
+function scanTextForOverlong(
+  rawText: string,
+  sourceLabel: string,
+  add: (seconds: number, reason: string) => void,
+) {
+  if (!rawText.trim()) return;
+  // Full-width digits read the same as half-width ones.
+  const text = rawText.replace(/[０-９]/g, (c) =>
+    String.fromCharCode(c.charCodeAt(0) - 0xfee0),
+  );
+  const consumed: [number, number][] = [];
+  const overlapsConsumed = (start: number, end: number) =>
+    consumed.some(([a, b]) => start < b && end > a);
+
+  // Timed-beat ranges: 0-20秒 / 10秒到20秒 / 十到二十秒 / 0:00-0:20.
+  const rangeRe = new RegExp(
+    `(${NUM_TOKEN})\\s*(${UNIT_TOKEN})?\\s*[-–—~～至到]\\s*(${NUM_TOKEN})\\s*(${UNIT_TOKEN})(?![a-z])`,
+    "gi",
+  );
+  for (const m of text.matchAll(rangeRe)) {
+    const start = m.index ?? 0;
+    consumed.push([start, start + m[0].length]);
+    const endVal = parseNumberToken(m[3] ?? "");
+    if (endVal == null) continue;
+    const endSec = endVal * unitMultiplier(m[4] ?? "秒");
+    if (endSec > SEGMENT_LIMIT_SEC && !insideQuotes(text, start, start + m[0].length)) {
+      add(endSec, `${sourceLabel}的分段时间轴排到了${formatSec(endSec)}秒`);
+    }
+  }
+  const stampRangeRe = /(\d{1,2}):([0-5]\d)\s*[-–—~～至到]\s*(\d{1,2}):([0-5]\d)/g;
+  for (const m of text.matchAll(stampRangeRe)) {
+    const start = m.index ?? 0;
+    consumed.push([start, start + m[0].length]);
+    const endSec = Number(m[3]) * 60 + Number(m[4]);
+    if (endSec > SEGMENT_LIMIT_SEC && Number(m[3]) <= 9) {
+      add(endSec, `${sourceLabel}的分段时间轴排到了${formatSec(endSec)}秒`);
+    }
+  }
+  // A lone beat stamp past the limit: 「0:15：她回头」.
+  const stampRe = /(?:^|[\n。；;])\s*(\d{1,2}):([0-5]\d)\s*[:：]/gm;
+  for (const m of text.matchAll(stampRe)) {
+    const sec = Number(m[1]) * 60 + Number(m[2]);
+    if (sec > SEGMENT_LIMIT_SEC && Number(m[1]) <= 9) {
+      add(sec, `${sourceLabel}的时间轴排到了${formatSec(sec)}秒`);
+    }
+  }
+  // 一分半 / 1分30秒 / 半分钟.
+  const minuteHalfRe = new RegExp(`(${NUM_TOKEN})\\s*分半`, "g");
+  for (const m of text.matchAll(minuteHalfRe)) {
+    const v = parseNumberToken(m[1] ?? "");
+    if (v != null) add(v * 60 + 30, `${sourceLabel}写了${formatSec(v * 60 + 30)}秒`);
+  }
+  if (/半分钟/.test(text)) add(30, `${sourceLabel}写了30秒`);
+  const minSecRe = new RegExp(`(${NUM_TOKEN})\\s*分\\s*(${NUM_TOKEN})\\s*秒`, "g");
+  for (const m of text.matchAll(minSecRe)) {
+    const start = m.index ?? 0;
+    consumed.push([start, start + m[0].length]);
+    const mins = parseNumberToken(m[1] ?? "");
+    const secs = parseNumberToken(m[2] ?? "");
+    if (mins != null && secs != null) {
+      const total = mins * 60 + secs;
+      if (total > SEGMENT_LIMIT_SEC) add(total, `${sourceLabel}写了${formatSec(total)}秒`);
+    }
+  }
+
+  // Plain stated durations: 20秒 / 二十秒 / 1分钟 / 15s, plus 超过10秒 /
+  // 10秒以上 style phrasing where the number itself is the limit.
+  const singleRe = new RegExp(
+    `(超过|多于|大于)?\\s*(${NUM_TOKEN})\\s*(${UNIT_TOKEN})(?![a-z])(多|余|以上)?`,
+    "gi",
+  );
+  for (const m of text.matchAll(singleRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (overlapsConsumed(start, end)) continue;
+    const value = parseNumberToken(m[2] ?? "");
+    if (value == null) continue;
+    const seconds = value * unitMultiplier(m[3] ?? "秒");
+    const overLimit =
+      seconds > SEGMENT_LIMIT_SEC ||
+      (seconds >= SEGMENT_LIMIT_SEC && (!!m[1] || !!m[4]));
+    if (!overLimit) continue;
+    if (insideQuotes(text, start, end)) continue;
+    // 「不要生成20秒」「不是20秒」 state what to avoid, not the brief.
+    const before = text.slice(Math.max(0, start - 8), start);
+    if (/(不要|不是|别做|别生成|禁止|避免)\s*$/.test(before)) continue;
+    // 超过10秒 gives no exact total; size the split as a full next segment.
+    const sized = seconds > SEGMENT_LIMIT_SEC ? seconds : SEGMENT_LIMIT_SEC * 2;
+    add(
+      sized,
+      m[1] || m[4]
+        ? `${sourceLabel}写了超过${formatSec(seconds)}秒`
+        : `${sourceLabel}写了${formatSec(seconds)}秒`,
+    );
+  }
+}
+
+function detectDurationWarning(input: {
+  title: string;
+  body: string;
+  durationSec?: number;
+  splitScope?: string;
+  linkedPrompts: { title: string; body: string }[];
+}): DurationWarning | null {
+  let seconds = 0;
+  const reasons: string[] = [];
+  const add = (sec: number, reason: string) => {
+    if (sec > seconds) seconds = sec;
+    if (!reasons.includes(reason) && reasons.length < 3) reasons.push(reason);
+  };
+  if ((input.durationSec ?? SEGMENT_LIMIT_SEC) > SEGMENT_LIMIT_SEC) {
+    add(input.durationSec ?? SEGMENT_LIMIT_SEC, `时长设置是${formatSec(input.durationSec ?? 0)}秒`);
+  }
+  // Already split and scoped to its slice: the original full-length text
+  // stays for context and must not retrigger the reminder.
+  if (!input.splitScope) {
+    scanTextForOverlong(input.title, "标题", add);
+    scanTextForOverlong(input.body, "这一段的提示词", add);
+    for (const p of input.linkedPrompts) {
+      scanTextForOverlong(p.title, `提示词「${p.title || "提示词"}」的标题`, add);
+      scanTextForOverlong(p.body, `提示词「${p.title || "提示词"}」`, add);
+    }
+  }
+  return reasons.length ? { seconds, reasons } : null;
+}
+
+interface Viewport {
+  x: number;
+  y: number;
+  k: number;
+}
+
+interface Override {
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+}
+
+function nodeGeom(n: CanvasNode, overrides: Record<number, Override>) {
+  const o = overrides[n.id];
+  return {
+    x: o?.x ?? n.x,
+    y: o?.y ?? n.y,
+    w: o?.w ?? n.w,
+    h: o?.h ?? n.h,
+  };
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  return bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+}
+
+/**
+ * Pack one linked reference picture for a preset-model 图生图. The canvas
+ * UI hands the pictures to the server action (in link order); the server
+ * checks they match the linked references and makes the external request
+ * itself with the stored key. Oversized pictures are re-encoded smaller
+ * so the data URI stays within what interfaces accept.
+ */
+async function prepareReferenceImage(
+  node: CanvasNode,
+): Promise<{ nodeId: number; dataBase64: string; mimeType: string }> {
+  if (!node.mediaUrl) throw new Error(`参考图「${node.title || "参考图"}」还没有图片`);
+  const res = await fetch(node.mediaUrl);
+  if (!res.ok) throw new Error(`参考图「${node.title || "参考图"}」读不出来，刷新后再试`);
+  const blob = await res.blob();
+  const mimeType = blob.type || node.contentType || "image/png";
+  const keepAsIs =
+    blob.size <= 6 * 1024 * 1024 &&
+    ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType);
+  if (!keepAsIs) {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+      const canvasEl = document.createElement("canvas");
+      canvasEl.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvasEl.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx2d = canvasEl.getContext("2d");
+      if (!ctx2d) throw new Error("canvas unavailable");
+      ctx2d.fillStyle = "#ffffff";
+      ctx2d.fillRect(0, 0, canvasEl.width, canvasEl.height);
+      ctx2d.drawImage(bitmap, 0, 0, canvasEl.width, canvasEl.height);
+      bitmap.close();
+      const jpeg = await new Promise<Blob | null>((resolve) =>
+        canvasEl.toBlob(resolve, "image/jpeg", 0.92),
+      );
+      if (jpeg) {
+        return { nodeId: node.id, dataBase64: await blobToBase64(jpeg), mimeType: "image/jpeg" };
+      }
+    } catch {
+      // Fall through to the original bytes below.
+    }
+  }
+  if (!mimeType.startsWith("image/")) {
+    throw new Error(`参考图「${node.title || "参考图"}」不是图片，带不上图生图`);
+  }
+  return { nodeId: node.id, dataBase64: await blobToBase64(blob), mimeType };
+}
+
+type FrameKind = "first" | "current" | "last";
+
+function waitVideoEvent(video: HTMLVideoElement, event: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("视频加载太慢，稍等再取帧"));
+    }, 15000);
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      video.removeEventListener(event, onEvent);
+      video.removeEventListener("error", onError);
+    };
+    const onEvent = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error("这段视频读不出来，取不了帧"));
+    };
+    video.addEventListener(event, onEvent);
+    video.addEventListener("error", onError);
+  });
+}
+
+/**
+ * Capture one frame from a video URL in the browser. A throwaway video
+ * element does the seeking so the visible player's position never moves.
+ * timeSec = Infinity means the last frame (a hair before the end, where
+ * seeking to the exact duration often lands on black).
+ */
+async function captureFrameAt(
+  src: string,
+  timeSec: number,
+): Promise<{ dataBase64: string; atSec: number; width: number; height: number }> {
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  // Some browsers won't load or seek a detached video element, so park it
+  // invisibly in the page while capturing.
+  video.style.cssText =
+    "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none;";
+  video.setAttribute("aria-hidden", "true");
+  document.body.appendChild(video);
+  video.src = src;
+  try {
+    await waitVideoEvent(video, "loadedmetadata");
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const lastSafe = Math.max(0, duration - 0.1);
+    const target = Number.isFinite(timeSec)
+      ? Math.max(0, Math.min(timeSec, duration > 0 ? lastSafe : timeSec))
+      : lastSafe;
+    if (Math.abs(video.currentTime - target) > 0.01) {
+      const seeked = waitVideoEvent(video, "seeked");
+      video.currentTime = target;
+      await seeked;
+    }
+    if (video.readyState < 2) await waitVideoEvent(video, "loadeddata");
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) throw new Error("这段视频还没加载出画面，稍等再取帧");
+    const scale = Math.min(1, 1920 / Math.max(vw, vh));
+    const canvasEl = document.createElement("canvas");
+    canvasEl.width = Math.max(1, Math.round(vw * scale));
+    canvasEl.height = Math.max(1, Math.round(vh * scale));
+    const ctx2d = canvasEl.getContext("2d");
+    if (!ctx2d) throw new Error("浏览器不支持取帧");
+    ctx2d.drawImage(video, 0, 0, canvasEl.width, canvasEl.height);
+    const dataUrl = canvasEl.toDataURL("image/jpeg", 0.92);
+    const dataBase64 = dataUrl.split(",")[1] ?? "";
+    if (!dataBase64) throw new Error("取帧失败，再试一次");
+    return { dataBase64, atSec: video.currentTime, width: canvasEl.width, height: canvasEl.height };
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+    video.remove();
+  }
+}
+
+function FrameButtons({
+  node,
+  getCurrentTime,
+  onNotice,
+  onExtracted,
+  variant,
+}: {
+  node: CanvasNode;
+  getCurrentTime: () => number;
+  onNotice: NoticeFn;
+  onExtracted?: (id: number) => void;
+  variant: "card" | "panel";
+}) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState<FrameKind | null>(null);
+
+  const extract = async (kind: FrameKind) => {
+    if (!node.mediaUrl || busy) return;
+    setBusy(kind);
+    try {
+      const timeSec =
+        kind === "first" ? 0.05 : kind === "last" ? Number.POSITIVE_INFINITY : getCurrentTime();
+      const frame = await captureFrameAt(node.mediaUrl, timeSec);
+      const result = await api.extractFrame({
+        nodeId: node.id,
+        frameKind: kind,
+        atSec: frame.atSec,
+        width: frame.width,
+        height: frame.height,
+        dataBase64: frame.dataBase64,
+        mimeType: "image/jpeg",
+      });
+      queryClient.invalidateQueries();
+      const label = kind === "first" ? "首帧" : kind === "last" ? "尾帧" : "当前帧";
+      const versionText =
+        node.versionCount > 1 && node.currentVersionNumber != null
+          ? `当前第${node.currentVersionNumber}版，`
+          : "";
+      onNotice(
+        result.linkedToTitle
+          ? `已取${label}（${versionText}第 ${frame.atSec.toFixed(1)} 秒），并连到「${result.linkedToTitle}」作首帧`
+          : kind === "last"
+            ? `已取尾帧（${versionText}第 ${frame.atSec.toFixed(1)} 秒），放在视频右边；新建下一段时会自动连过去作首帧`
+            : `已取${label}（${versionText}第 ${frame.atSec.toFixed(1)} 秒），放在视频右边`,
+      );
+      onExtracted?.(result.id);
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : "取帧失败，再试一次");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const buttons: { kind: FrameKind; label: string }[] = [
+    { kind: "first", label: "取首帧" },
+    { kind: "current", label: "取当前帧" },
+    { kind: "last", label: "取尾帧" },
+  ];
+  return (
+    <div className={variant === "card" ? "flex gap-1.5" : "flex gap-2"}>
+      {buttons.map(({ kind, label }) => (
+        <button
+          key={kind}
+          type="button"
+          disabled={busy != null}
+          aria-label={variant === "card" ? `${label}（${node.title || "视频段"}）` : label}
+          onClick={(e) => {
+            e.stopPropagation();
+            void extract(kind);
+          }}
+          style={variant === "card" ? { minHeight: 30 } : undefined}
+          className={
+            variant === "card"
+              ? "flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--dim)] hover:border-[var(--cyan)] hover:text-[var(--cyan)] disabled:opacity-60"
+              : "flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--cyan)] px-3 py-2.5 text-sm font-semibold text-[var(--cyan)] disabled:opacity-60"
+          }
+        >
+          {busy === kind ? (
+            <Loader2 size={variant === "card" ? 12 : 15} className="animate-spin" />
+          ) : (
+            <Camera size={variant === "card" ? 12 : 15} />
+          )}
+          {busy === kind ? "取帧中…" : label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 「以此图新建图片节点」on a reference node: one click creates a fresh image
+ * node beside it with this reference auto-linked in (carrying its lock
+ * role), then selects the new node so the user can write the prompt and
+ * run 图生图. The reference itself is never overwritten — unlike uploading
+ * onto it, which replaces its picture.
+ */
+function DeriveImageButton({
+  node,
+  variant,
+  onNotice,
+  onCreated,
+  beforeCreate,
+}: {
+  node: CanvasNode;
+  variant: "card" | "panel";
+  onNotice: NoticeFn;
+  onCreated?: (id: number) => void;
+  beforeCreate?: () => Promise<void>;
+}) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const hasImage = !!node.mediaUrl && !!node.contentType?.startsWith("image/");
+
+  const run = async () => {
+    if (!hasImage || busy) return;
+    setBusy(true);
+    try {
+      await beforeCreate?.();
+      const r = await api.createImageFromReference({ nodeId: node.id });
+      queryClient.invalidateQueries();
+      onNotice(
+        `已建好新图片节点并连上「${r.sourceTitle}」（${r.role}），写好提示词后点「图生图（带参考图）」`,
+      );
+      onCreated?.(r.id);
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : "创建新图片节点失败，再试一次");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      disabled={!hasImage || busy}
+      aria-label={
+        variant === "card" ? `以此图新建图片节点（${node.title || "参考图"}）` : undefined
+      }
+      title={hasImage ? undefined : "先上传图片，才能以此图新建图片节点"}
+      onClick={(e) => {
+        e.stopPropagation();
+        void run();
+      }}
+      style={variant === "card" ? { minHeight: 30 } : undefined}
+      className={
+        variant === "card"
+          ? "flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--amber)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--amber)] disabled:opacity-60"
+          : "flex w-full items-center justify-center gap-2 rounded-full bg-[var(--amber)] px-4 py-3 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+      }
+    >
+      {busy ? (
+        <Loader2 size={variant === "card" ? 12 : 16} className="animate-spin" />
+      ) : (
+        <ImagePlus size={variant === "card" ? 12 : 16} />
+      )}
+      {busy ? "正在建新图片节点…" : "以此图新建图片节点"}
+    </button>
+  );
+}
+
+/**
+ * 「转为参考图」on an image node that already has a picture: converts it in
+ * place into a reference node (same picture, position, and links), so it
+ * gains the lock-role selector and can feed later 图生图 / video segments
+ * as e.g. 锁脸. Only offered once there is a picture to lock from.
+ */
+function ConvertToReferenceButton({
+  node,
+  variant,
+  onNotice,
+  beforeConvert,
+}: {
+  node: CanvasNode;
+  variant: "card" | "panel";
+  onNotice: NoticeFn;
+  beforeConvert?: () => Promise<void>;
+}) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const hasImage = !!node.mediaUrl && !!node.contentType?.startsWith("image/");
+  const generating = node.status === "generating";
+  const disabled = !hasImage || generating || busy;
+
+  const run = async () => {
+    if (disabled) return;
+    setBusy(true);
+    try {
+      await beforeConvert?.();
+      const r = await api.convertImageToReference({ nodeId: node.id });
+      queryClient.invalidateQueries();
+      onNotice(
+        `「${r.title}」已转为参考图（先按「${r.role}」），点开它选锁定职责：锁脸、锁服装、锁背景…${
+          node.versionCount > 1 && node.currentVersionNumber != null
+            ? `版本历史保留，当前是第${node.currentVersionNumber}版，恢复其它版会改变它喂给下游的画面`
+            : ""
+        }`,
+      );
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : "转为参考图失败，再试一次");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={
+        variant === "card" ? `转为参考图（${node.title || "图片"}）` : undefined
+      }
+      title={
+        generating
+          ? "还在生成中，等它好了再转为参考图"
+          : hasImage
+            ? undefined
+            : "先生成一张图，才能转为参考图"
+      }
+      onClick={(e) => {
+        e.stopPropagation();
+        void run();
+      }}
+      style={variant === "card" ? { minHeight: 30 } : undefined}
+      className={
+        variant === "card"
+          ? "flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--amber)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--amber)] disabled:opacity-60"
+          : "flex w-full items-center justify-center gap-2 rounded-full border border-[var(--amber)] px-4 py-3 text-sm font-semibold text-[var(--amber)] disabled:opacity-60"
+      }
+    >
+      {busy ? (
+        <Loader2 size={variant === "card" ? 12 : 16} className="animate-spin" />
+      ) : (
+        <Layers size={variant === "card" ? 12 : 16} />
+      )}
+      {busy ? "正在转为参考图…" : "转为参考图"}
+    </button>
+  );
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [viewport, setViewport] = useState<Viewport>({ x: 40, y: 40, k: 0.8 });
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<number | null>(null);
+  const [connectFrom, setConnectFrom] = useState<number | null>(null);
+  const [overrides, setOverrides] = useState<Record<number, Override>>({});
+  const [notice, setNotice] = useState("");
+  const [dismissedEmptyIds, setDismissedEmptyIds] = useState<ReadonlySet<number>>(new Set());
+  const [managerOpen, setManagerOpen] = useState(false);
+  const [modelManagerOpen, setModelManagerOpen] = useState(false);
+  const [groupManagerOpen, setGroupManagerOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  // Node search panel (expandable from the top bar so phones keep a
+  // usable bar) and the locate highlight flash on the found card.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [highlight, setHighlight] = useState<{ id: number; nonce: number } | null>(null);
+  const highlightTimer = useRef<number | undefined>(undefined);
+  // Minimap collapsed state is remembered; first visit defaults to
+  // collapsed on phones (small screen, cards first), open on desktop.
+  const [minimapCollapsed, setMinimapCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("minimap-collapsed-v1");
+      if (saved != null) return saved === "1";
+    } catch {
+      // Remembering is best-effort; fall through to the width default.
+    }
+    return typeof window !== "undefined" && window.innerWidth < 640;
+  });
+  const toggleMinimap = useCallback(() => {
+    setMinimapCollapsed((prev) => {
+      try {
+        localStorage.setItem("minimap-collapsed-v1", prev ? "0" : "1");
+      } catch {
+        // Best-effort.
+      }
+      return !prev;
+    });
+  }, []);
+  // Canvas pixel size, for the minimap's viewport rectangle.
+  const [containerSize, setContainerSize] = useState({ w: 0, h: 0 });
+  // 删除撤销提示栈： each deletion gets its own toast + 撤销 button for
+  // 10 seconds; consecutive deletions stack instead of overwriting.
+  const [undoToasts, setUndoToasts] = useState<UndoToast[]>([]);
+  const undoToastSeq = useRef(0);
+  const undoToastTimers = useRef(new Map<number, number>());
+  // Per-node 文生图 / 图生图 mode for spinner + badge semantics (see
+  // ImageGenState). Lives here so the card and the detail panel agree,
+  // and survives closing the panel mid-generation.
+  const [imageGenModes, setImageGenModes] =
+    useState<Record<number, ImageGenState>>(loadImageGenModes);
+  const setImageGenMode = useCallback(
+    (nodeId: number, mode: ImageGenMode | null, phase: "starting" | "running" = "starting") => {
+      setImageGenModes((prev) => {
+        if (mode == null) {
+          if (!(nodeId in prev)) return prev;
+          const next = { ...prev };
+          delete next[nodeId];
+          return next;
+        }
+        return {
+          ...prev,
+          [nodeId]: { mode, phase, at: Date.now(), seenGenerating: prev[nodeId]?.seenGenerating },
+        };
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(IMAGE_GEN_MODES_KEY, JSON.stringify(imageGenModes));
+    } catch {
+      // Remembering the mode across reloads is best-effort.
+    }
+  }, [imageGenModes]);
+  // In-flight generation requests by node id (see GenInFlightMode), so a
+  // generation started from a card button and the detail panel (or vice
+  // versa) show identical pending state and can't double-start.
+  const [genInFlight, setGenInFlight] = useState<
+    Record<number, { mode: GenInFlightMode; at: number }>
+  >({});
+  const setGenInFlightMode = useCallback(
+    (nodeId: number, mode: GenInFlightMode | null) => {
+      setGenInFlight((prev) => {
+        if (mode == null) {
+          if (!(nodeId in prev)) return prev;
+          const next = { ...prev };
+          delete next[nodeId];
+          return next;
+        }
+        return { ...prev, [nodeId]: { mode, at: Date.now() } };
+      });
+    },
+    [],
+  );
+  // Backstop: if the surface that started a request unmounted before it
+  // settled (canvas switch mid-generation), its settle callback may
+  // never fire; drop entries far older than any start request can run.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setGenInFlight((prev) => {
+        const now = Date.now();
+        const stale = Object.entries(prev).filter(([, e]) => now - e.at > 10 * 60 * 1000);
+        if (stale.length === 0) return prev;
+        const next = { ...prev };
+        for (const [id] of stale) delete next[Number(id)];
+        return next;
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  // Over-10-second split dialog requested from a video card button. The
+  // dialog host renders outside the scaled canvas transform (a fixed
+  // overlay inside a card would be scaled with the canvas) and without
+  // opening the detail panel.
+  const [splitHost, setSplitHost] = useState<{
+    nodeId: number;
+    warning: DurationWarning;
+  } | null>(null);
+  // 「文生图会忽略参考图」确认 requested from an image card button: same
+  // App-level host arrangement as the split dialog, so the panel stays
+  // closed and the overlay is not scaled with the canvas.
+  const [textIgnoreHost, setTextIgnoreHost] = useState<{ nodeId: number } | null>(
+    null,
+  );
+  // 「返回修改」 from the card split dialog: open the panel on that node
+  // and focus its prompt box once.
+  const [focusBodyNodeId, setFocusBodyNodeId] = useState<number | null>(null);
+  // The open detail panel registers its unsaved draft here so card
+  // generation on the same node validates and saves exactly what the
+  // panel would, instead of generating from stale saved text.
+  const inspectorDraftRef = useRef<{
+    nodeId: number;
+    get: () => NodeDraft;
+    flush: () => Promise<void>;
+  } | null>(null);
+  const registerInspectorDraft = useCallback(
+    (
+      reg: { nodeId: number; get: () => NodeDraft; flush: () => Promise<void> } | null,
+      nodeId: number,
+    ) => {
+      if (reg) inspectorDraftRef.current = reg;
+      else if (inspectorDraftRef.current?.nodeId === nodeId) inspectorDraftRef.current = null;
+    },
+    [],
+  );
+  const resolveNodeDraft = useCallback((nodeId: number): NodeDraft | null => {
+    const reg = inspectorDraftRef.current;
+    return reg && reg.nodeId === nodeId ? reg.get() : null;
+  }, []);
+  const flushNodeDraft = useCallback(async (nodeId: number): Promise<void> => {
+    const reg = inspectorDraftRef.current;
+    if (reg && reg.nodeId === nodeId) await reg.flush();
+  }, []);
+  const [canvasId, setCanvasId] = useState<number | null>(() => {
+    try {
+      const v = Number(localStorage.getItem("canvas-id"));
+      return Number.isInteger(v) && v > 0 ? v : null;
+    } catch {
+      return null;
+    }
+  });
+  const containerRef = useRef<HTMLDivElement>(null);
+  const fittedForRef = useRef<number | null>(null);
+  // Smooth viewport moves (search locate, fit-all): animate x/y/k from
+  // wherever the canvas currently is; any direct manipulation cancels.
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const viewportAnimRef = useRef<number | undefined>(undefined);
+  const cancelViewportAnimation = useCallback(() => {
+    if (viewportAnimRef.current != null) {
+      window.cancelAnimationFrame(viewportAnimRef.current);
+      viewportAnimRef.current = undefined;
+    }
+  }, []);
+  const animateViewportTo = useCallback(
+    (target: Viewport) => {
+      cancelViewportAnimation();
+      const from = viewportRef.current;
+      if (
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
+        (Math.abs(from.x - target.x) < 1 &&
+          Math.abs(from.y - target.y) < 1 &&
+          Math.abs(from.k - target.k) < 0.005)
+      ) {
+        setViewport(target);
+        return;
+      }
+      // Start from the first frame's own timestamp: mixing
+      // performance.now() with the rAF timestamp can disagree (clock
+      // skew in some webviews) and fling the viewport away.
+      let startedAt: number | null = null;
+      const duration = 560;
+      const step = (now: number) => {
+        if (startedAt == null) startedAt = now;
+        const t = Math.max(0, Math.min(1, (now - startedAt) / duration));
+        const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        setViewport({
+          x: from.x + (target.x - from.x) * eased,
+          y: from.y + (target.y - from.y) * eased,
+          k: from.k + (target.k - from.k) * eased,
+        });
+        viewportAnimRef.current = t < 1 ? window.requestAnimationFrame(step) : undefined;
+      };
+      viewportAnimRef.current = window.requestAnimationFrame(step);
+    },
+    [cancelViewportAnimation],
+  );
+  useEffect(() => cancelViewportAnimation, [cancelViewportAnimation]);
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () =>
+      setContainerSize({ w: el.clientWidth, h: el.clientHeight });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const canvasesQuery = useQuery({
+    queryKey: ["canvases"],
+    queryFn: () => api.listCanvases({}),
+  });
+  const canvasList = useMemo(
+    () => canvasesQuery.data?.canvases ?? [],
+    [canvasesQuery.data],
+  );
+  const presetsQuery = useQuery({
+    queryKey: ["imageModelPresets"],
+    queryFn: () => api.listImageModelPresets({}),
+  });
+  const imageModelPresets = useMemo(
+    () => presetsQuery.data?.presets ?? [],
+    [presetsQuery.data],
+  );
+  const trashQuery = useQuery({
+    queryKey: ["trash"],
+    queryFn: () => api.listTrash({}),
+  });
+  const trashItems = useMemo(
+    () => trashQuery.data?.items ?? [],
+    [trashQuery.data],
+  );
+  const effectiveCanvasId =
+    (canvasId != null && canvasList.some((c) => c.id === canvasId)
+      ? canvasId
+      : canvasList[0]?.id) ?? null;
+  const canvas = useQuery({
+    queryKey: ["canvas", effectiveCanvasId],
+    queryFn: () => api.getCanvas({ canvasId: effectiveCanvasId ?? undefined }),
+    enabled: effectiveCanvasId != null,
+    refetchInterval: (query) =>
+      query.state.data?.nodes.some((n) => n.status === "generating") ||
+      query.state.data?.generationQueues.some(
+        (q) => q.status === "running" || q.status === "cancelling",
+      )
+        ? 4000
+        : false,
+  });
+  const invalidate = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["canvas"] });
+    queryClient.invalidateQueries({ queryKey: ["canvases"] });
+    queryClient.invalidateQueries({ queryKey: ["trash"] });
+  }, [queryClient]);
+
+  const switchCanvas = useCallback((id: number) => {
+    setCanvasId(id);
+    try {
+      localStorage.setItem("canvas-id", String(id));
+    } catch {
+      // Remembering the open canvas is best-effort.
+    }
+    setSelectedId(null);
+    setSelectedEdgeId(null);
+    setConnectFrom(null);
+    setOverrides({});
+    setManagerOpen(false);
+    setGroupManagerOpen(false);
+    setTrashOpen(false);
+    // Search stays open across a switch: its results re-scope to the
+    // new canvas live. The locate flash belongs to the old canvas.
+    setHighlight(null);
+    cancelViewportAnimation();
+  }, [cancelViewportAnimation]);
+  const noticeTimer = useRef<number | undefined>(undefined);
+
+  const dismissUndoToast = useCallback((toastId: number) => {
+    const timer = undoToastTimers.current.get(toastId);
+    if (timer != null) window.clearTimeout(timer);
+    undoToastTimers.current.delete(toastId);
+    setUndoToasts((prev) => prev.filter((t) => t.id !== toastId));
+  }, []);
+
+  const armUndoToastTimer = useCallback(
+    (toastId: number) => {
+      const old = undoToastTimers.current.get(toastId);
+      if (old != null) window.clearTimeout(old);
+      undoToastTimers.current.set(
+        toastId,
+        window.setTimeout(() => dismissUndoToast(toastId), 10_000),
+      );
+    },
+    [dismissUndoToast],
+  );
+
+  const showNotice = useCallback<NoticeFn>(
+    (msg, undo) => {
+      if (undo) {
+        const toastId = ++undoToastSeq.current;
+        setUndoToasts((prev) => [
+          ...prev.slice(-4),
+          { id: toastId, trashId: undo.trashId, message: msg },
+        ]);
+        armUndoToastTimer(toastId);
+        return;
+      }
+      setNotice(msg);
+      window.clearTimeout(noticeTimer.current);
+      noticeTimer.current = window.setTimeout(() => setNotice(""), 4200);
+    },
+    [armUndoToastTimer],
+  );
+
+  /**
+   * Restore one trash entry (undo toast or 回收站）. On success the user
+   * lands on the restored thing: its canvas (switched if needed) with
+   * the node/edge selected, or the group/model manager opened.
+   */
+  const restoreTrashItem = useCallback(
+    async (
+      trashId: number,
+      restoreDependencies: boolean,
+      toastId?: number,
+    ): Promise<boolean> => {
+      if (toastId != null) {
+        setUndoToasts((prev) =>
+          prev.map((t) => (t.id === toastId ? { ...t, busy: true } : t)),
+        );
+      }
+      try {
+        const result = await api.restoreDeletion({
+          trashId,
+          restoreDependencies,
+        });
+        queryClient.invalidateQueries();
+        if (!result.ok) {
+          if (result.needsDependencyRestore && toastId != null) {
+            setUndoToasts((prev) =>
+              prev.map((t) =>
+                t.id === toastId
+                  ? {
+                      ...t,
+                      busy: false,
+                      message: result.message,
+                      needsDependencyRestore: true,
+                    }
+                  : t,
+              ),
+            );
+            armUndoToastTimer(toastId);
+          } else {
+            if (toastId != null) dismissUndoToast(toastId);
+            showNotice(result.message);
+          }
+          return false;
+        }
+        if (toastId != null) dismissUndoToast(toastId);
+        setTrashOpen(false);
+        if (result.canvasId != null && result.canvasId !== effectiveCanvasId) {
+          switchCanvas(result.canvasId);
+        }
+        if (result.nodeId != null) {
+          setSelectedId(result.nodeId);
+          setSelectedEdgeId(null);
+        } else if (result.edgeId != null) {
+          setSelectedEdgeId(result.edgeId);
+          setSelectedId(null);
+        } else if (result.groupId != null) {
+          setGroupManagerOpen(true);
+        } else if (result.presetId != null) {
+          setModelManagerOpen(true);
+        }
+        showNotice(result.message);
+        return true;
+      } catch (e) {
+        if (toastId != null) {
+          setUndoToasts((prev) =>
+            prev.map((t) => (t.id === toastId ? { ...t, busy: false } : t)),
+          );
+        }
+        showNotice(e instanceof Error ? e.message : "恢复失败，再试一次");
+        return false;
+      }
+    },
+    [
+      armUndoToastTimer,
+      dismissUndoToast,
+      effectiveCanvasId,
+      queryClient,
+      showNotice,
+      switchCanvas,
+    ],
+  );
+
+  const purgeTrashItem = useCallback(
+    async (trashId: number): Promise<boolean> => {
+      try {
+        const result = await api.purgeDeletion({ trashId });
+        queryClient.invalidateQueries();
+        showNotice(result.message);
+        return true;
+      } catch (e) {
+        showNotice(e instanceof Error ? e.message : "彻底删除失败，再试一次");
+        return false;
+      }
+    },
+    [queryClient, showNotice],
+  );
+
+  const nodes = useMemo(() => canvas.data?.nodes ?? [], [canvas.data]);
+  const edges = useMemo(() => canvas.data?.edges ?? [], [canvas.data]);
+  const referenceGroups = useMemo(
+    () => canvas.data?.referenceGroups ?? [],
+    [canvas.data],
+  );
+  const generationQueues = useMemo(
+    () => canvas.data?.generationQueues ?? [],
+    [canvas.data],
+  );
+  // Active queue place per node (queued/running), for card badges and
+  // disabling the single-segment generate buttons while queued.
+  const queueItemByNode = useMemo(() => {
+    const map = new Map<number, QueueItem>();
+    for (const queue of generationQueues) {
+      if (queue.status !== "running" && queue.status !== "cancelling") continue;
+      for (const item of queue.items) {
+        if (item.status === "queued" || item.status === "running") {
+          map.set(item.nodeId, item);
+        }
+      }
+    }
+    return map;
+  }, [generationQueues]);
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const selected = selectedId != null ? nodeById.get(selectedId) : undefined;
+  const selectedEdge = selectedEdgeId != null ? edges.find((e) => e.id === selectedEdgeId) : undefined;
+
+  // Advance/clear image generation modes as node status moves. Seen
+  // "generating" then leaving it (done or failed) clears the mode so both
+  // buttons and the badge restore. If a generation finishes before the
+  // client ever observes "generating" (very fast background result, or a
+  // reload after it ended), the grace period clears it instead of leaving
+  // a stuck 生成中. Entries for nodes on other canvases are left alone.
+  useEffect(() => {
+    const prune = () => {
+      setImageGenModes((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        const now = Date.now();
+        for (const [id, entry] of Object.entries(prev)) {
+          const node = nodeById.get(Number(id));
+          if (!node) continue;
+          if (node.status === "generating") {
+            if (!entry.seenGenerating) {
+              next[Number(id)] = { ...entry, phase: "running", seenGenerating: true };
+              changed = true;
+            }
+          } else if (entry.seenGenerating) {
+            delete next[Number(id)];
+            changed = true;
+          } else if (now - entry.at > (entry.phase === "running" ? 20_000 : 120_000)) {
+            delete next[Number(id)];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+    prune();
+    const timer = window.setInterval(prune, 5000);
+    return () => window.clearInterval(timer);
+  }, [nodeById]);
+
+  // Background generation （图生图 / 视频） finishes away from any button:
+  // when a node leaves "generating" with a new saved version, say which
+  // version it became and where the old ones live. Synchronous results
+  // already report their version from the mutation; this message says
+  // the same thing, so whichever lands last is still accurate.
+  const prevNodeVersionsRef = useRef(
+    new Map<
+      number,
+      { status: CanvasNode["status"]; versionCount: number; current: number | null }
+    >(),
+  );
+  const prevCanvasIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const prev = prevNodeVersionsRef.current;
+    if (prevCanvasIdRef.current !== effectiveCanvasId) {
+      prevCanvasIdRef.current = effectiveCanvasId;
+      prev.clear();
+      for (const node of nodes) {
+        prev.set(node.id, {
+          status: node.status,
+          versionCount: node.versionCount,
+          current: node.currentVersionNumber,
+        });
+      }
+      return;
+    }
+    const finished: string[] = [];
+    for (const node of nodes) {
+      const before = prev.get(node.id);
+      if (
+        before &&
+        before.status === "generating" &&
+        node.status === "done" &&
+        node.currentVersionNumber != null &&
+        (node.versionCount > before.versionCount ||
+          node.currentVersionNumber !== before.current)
+      ) {
+        finished.push(
+          `「${node.title || KIND_LABEL[node.kind]}」生成好了，已保存为第${node.currentVersionNumber}版${
+            node.versionCount > 1
+              ? `（共${node.versionCount}版，旧版在详情面板「版本历史」里可恢复）`
+              : ""
+          }`,
+        );
+      }
+      prev.set(node.id, {
+        status: node.status,
+        versionCount: node.versionCount,
+        current: node.currentVersionNumber,
+      });
+    }
+    if (finished.length > 0) showNotice(finished.join("；"));
+  }, [nodes, effectiveCanvasId, showNotice]);
+
+  // Batch queue finish: when a queue the user watched running settles,
+  // summarize success/failure/skip/cancel counts once. Initial load and
+  // canvas switches only seed the tracker, never announce old queues.
+  const prevQueueStatusRef = useRef(new Map<number, GenerationQueue["status"]>());
+  const prevQueueCanvasRef = useRef<number | null>(null);
+  useEffect(() => {
+    const prev = prevQueueStatusRef.current;
+    if (prevQueueCanvasRef.current !== effectiveCanvasId) {
+      prevQueueCanvasRef.current = effectiveCanvasId;
+      prev.clear();
+      for (const q of generationQueues) prev.set(q.id, q.status);
+      return;
+    }
+    for (const q of generationQueues) {
+      const before = prev.get(q.id);
+      if (
+        (before === "running" || before === "cancelling") &&
+        (q.status === "done" || q.status === "cancelled")
+      ) {
+        const c = q.counts;
+        showNotice(
+          `批量生成队列${q.status === "cancelled" ? "已取消并结束" : "结束了"}：成功 ${c.done} 段，失败 ${c.failed} 段，跳过 ${c.skipped} 段${c.cancelled > 0 ? `，取消 ${c.cancelled} 段` : ""}。${c.failed > 0 ? "失败段可以在详情面板的队列区「只重试失败段」。" : ""}`,
+        );
+      }
+      prev.set(q.id, q.status);
+    }
+  }, [generationQueues, effectiveCanvasId, showNotice]);
+
+  const fitView = useCallback(
+    (list: CanvasNode[], forceAll = false, animate = false) => {
+    const el = containerRef.current;
+    if (!el || list.length === 0) return;
+    const minX = Math.min(...list.map((n) => n.x));
+    const minY = Math.min(...list.map((n) => n.y));
+    const maxX = Math.max(...list.map((n) => n.x + n.w));
+    const maxY = Math.max(...list.map((n) => n.y + n.h));
+    const rect = el.getBoundingClientRect();
+    let k = Math.min(
+      1.1,
+      Math.max(0.12, Math.min(rect.width / (maxX - minX + 120), rect.height / (maxY - minY + 190))),
+    );
+    let cx = (minX + maxX) / 2;
+    let cy = (minY + maxY) / 2;
+    // On a phone, fitting everything makes cards unreadable: open on the
+    // first cluster at a readable zoom instead; the fit button still
+    // shows the whole canvas.
+    if (!forceAll && rect.width < 640) {
+      k = Math.max(k, 0.52);
+      cx = minX + 380;
+      cy = minY + 330;
+    }
+      const target = { k, x: rect.width / 2 - cx * k, y: rect.height / 2 - cy * k + 14 };
+      if (animate) animateViewportTo(target);
+      else setViewport(target);
+    },
+    [animateViewportTo],
+  );
+
+  /**
+   * Search locate: glide the canvas so the node sits in the area the
+   * detail panel leaves visible (right panel on desktop, bottom sheet
+   * on phones), select it, and flash a highlight ring on the card.
+   */
+  const locateNode = useCallback(
+    (node: CanvasNode) => {
+      const el = containerRef.current;
+      const rect = el?.getBoundingClientRect();
+      const width = rect?.width ?? 400;
+      const height = rect?.height ?? 700;
+      const geom = nodeGeom(node, overrides);
+      let availW: number;
+      let availH: number;
+      let cx: number;
+      let cy: number;
+      if (width >= 768) {
+        // Inspector takes the right 360px.
+        availW = Math.max(240, width - 360 - 72);
+        availH = Math.max(240, height - 150);
+        cx = (width - 360) / 2;
+        cy = height / 2 + 10;
+      } else {
+        // Inspector is a bottom sheet up to 72% tall; the visible strip
+        // is under the top bar. Fit the card into that strip.
+        availW = Math.max(200, width - 48);
+        availH = Math.max(120, height * 0.28 - 84);
+        cx = width / 2;
+        cy = 76 + availH / 2;
+      }
+      const k = Math.min(
+        1.15,
+        Math.max(0.12, Math.min(availW / Math.max(geom.w, 1), availH / Math.max(geom.h, 1))),
+      );
+      const centerX = geom.x + geom.w / 2;
+      const centerY = geom.y + geom.h / 2;
+      animateViewportTo({ k, x: cx - centerX * k, y: cy - centerY * k });
+      setSelectedId(node.id);
+      setSelectedEdgeId(null);
+      setConnectFrom(null);
+      setSearchOpen(false);
+      window.clearTimeout(highlightTimer.current);
+      setHighlight({ id: node.id, nonce: Date.now() });
+      highlightTimer.current = window.setTimeout(() => setHighlight(null), 2000);
+    },
+    [animateViewportTo, overrides],
+  );
+
+  useEffect(() => {
+    const id = canvas.data?.canvas.id;
+    if (id == null || fittedForRef.current === id) return;
+    fittedForRef.current = id;
+    if (nodes.length > 0) fitView(nodes);
+    else setViewport({ x: 60, y: 90, k: 0.9 });
+  }, [canvas.data, nodes, fitView]);
+
+  // Wheel zoom (non-passive so the page itself never scrolls).
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      cancelViewportAnimation();
+      const rect = el.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      setViewport((v) => {
+        const factor = Math.exp(-e.deltaY * 0.0016);
+        const k = Math.min(2.5, Math.max(0.1, v.k * factor));
+        return { k, x: px - ((px - v.x) / v.k) * k, y: py - ((py - v.y) / v.k) * k };
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [cancelViewportAnimation]);
+
+  const onError = useCallback(
+    (e: unknown) => showNotice(e instanceof Error ? e.message : "操作失败，再试一次"),
+    [showNotice],
+  );
+
+  const createNode = useMutation({
+    mutationFn: (args: Parameters<typeof api.createNode>[0]) => api.createNode(args),
+    onSuccess: (r) => {
+      setSelectedId(r.id);
+      setSelectedEdgeId(null);
+      invalidate();
+    },
+    onError,
+  });
+  const updateNode = useMutation({
+    mutationFn: (args: Parameters<typeof api.updateNode>[0]) => api.updateNode(args),
+    onSuccess: invalidate,
+    onError,
+  });
+  const deleteNode = useMutation({
+    mutationFn: (id: number) => api.deleteNode({ id }),
+    onSuccess: (r) => {
+      setSelectedId(null);
+      invalidate();
+      showNotice(r.message, { trashId: r.trashId });
+    },
+    onError,
+  });
+  const createEdge = useMutation({
+    mutationFn: (args: Parameters<typeof api.createEdge>[0]) => api.createEdge(args),
+    onSuccess: () => {
+      invalidate();
+      showNotice("已连线");
+    },
+    onError,
+  });
+  const seed = useMutation({
+    mutationFn: () => api.seedStarterCanvas({ canvasId: effectiveCanvasId ?? undefined }),
+    onSuccess: async () => {
+      const fresh = await queryClient.fetchQuery({
+        queryKey: ["canvas", effectiveCanvasId],
+        queryFn: () => api.getCanvas({ canvasId: effectiveCanvasId ?? undefined }),
+      });
+      fittedForRef.current = fresh.canvas.id;
+      fitView(fresh.nodes);
+      invalidate();
+      showNotice("创作线已铺到这张画布上");
+    },
+    onError,
+  });
+
+  const viewportCenterWorld = useCallback(() => {
+    const el = containerRef.current;
+    const rect = el?.getBoundingClientRect();
+    const cx = (rect?.width ?? 400) / 2;
+    const cy = (rect?.height ?? 600) / 2;
+    return { x: (cx - viewport.x) / viewport.k, y: (cy - viewport.y) / viewport.k };
+  }, [viewport]);
+
+  const addNode = useCallback(
+    (kind: Kind) => {
+      const c = viewportCenterWorld();
+      const defaults: Record<Kind, { title: string; w: number; h: number; meta: Meta }> = {
+        prompt: { title: "新提示词", w: 340, h: 260, meta: {} },
+        reference: { title: "参考图", w: 260, h: 320, meta: { role: "自由参考" } },
+        // Image/video cards carry their generate buttons at the bottom,
+        // so new ones start a little taller to keep the preview roomy.
+        // Existing nodes keep their saved size and position.
+        image: { title: "新图片", w: 340, h: 360, meta: { orientation: "landscape" } },
+        video: {
+          title: "新视频段",
+          w: 360,
+          h: 340,
+          meta: { durationSec: 10, negative: "字幕、水印" },
+        },
+        note: { title: "便签", w: 300, h: 200, meta: {} },
+        frame: { title: "新分组", w: 720, h: 520, meta: {} },
+      };
+      const d = defaults[kind];
+      createNode.mutate({
+        canvasId: effectiveCanvasId ?? undefined,
+        kind,
+        title: d.title,
+        body: "",
+        x: Math.round(c.x - d.w / 2),
+        y: Math.round(c.y - d.h / 2),
+        w: d.w,
+        h: d.h,
+        meta: d.meta,
+      });
+    },
+    [createNode, viewportCenterWorld, effectiveCanvasId],
+  );
+
+  // ── Pointer interaction: pan / pinch / node drag / resize / connect ──────
+  const gesture = useRef<{
+    pointers: Map<number, { x: number; y: number }>;
+    mode: "none" | "pan" | "pinch" | "drag" | "resize";
+    startX: number;
+    startY: number;
+    moved: boolean;
+    nodeId: number | null;
+    dragIds: number[];
+    startGeom: Map<number, { x: number; y: number; w: number; h: number }>;
+    pinchDist: number;
+    pinchMid: { x: number; y: number };
+    startViewport: Viewport;
+  }>({
+    pointers: new Map(),
+    mode: "none",
+    startX: 0,
+    startY: 0,
+    moved: false,
+    nodeId: null,
+    dragIds: [],
+    startGeom: new Map(),
+    pinchDist: 0,
+    pinchMid: { x: 0, y: 0 },
+    startViewport: viewport,
+  });
+
+  const persistGeom = useCallback(
+    (ids: number[], geom: Map<number, { x: number; y: number; w: number; h: number }>) => {
+      for (const id of ids) {
+        const g = geom.get(id);
+        if (!g) continue;
+        updateNode.mutate({
+          id,
+          x: Math.round(g.x),
+          y: Math.round(g.y),
+          w: Math.round(g.w),
+          h: Math.round(g.h),
+        });
+      }
+    },
+    [updateNode],
+  );
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = gesture.current;
+    const target = e.target as HTMLElement;
+    // Interactive elements inside a card (connect port, video controls)
+    // handle their own clicks; capturing the pointer here would retarget
+    // the click to the canvas and swallow it.
+    if (target.closest("button,input,textarea,select,video,a,label")) return;
+    cancelViewportAnimation();
+    g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+
+    if (g.pointers.size === 2) {
+      const pts = [...g.pointers.values()];
+      const a = pts[0] ?? { x: 0, y: 0 };
+      const b = pts[1] ?? { x: 0, y: 0 };
+      g.mode = "pinch";
+      g.pinchDist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      g.pinchMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      g.startViewport = viewport;
+      return;
+    }
+    if (g.pointers.size > 2) return;
+
+    const interactive = target.closest("button,input,textarea,select,video,a,label");
+    const resizeEl = target.closest<HTMLElement>("[data-resize-id]");
+    const nodeEl = target.closest<HTMLElement>("[data-node-id]");
+    const nodeId = nodeEl ? Number(nodeEl.dataset.nodeId) : null;
+
+    g.startX = e.clientX;
+    g.startY = e.clientY;
+    g.moved = false;
+    g.nodeId = nodeId;
+    g.startViewport = viewport;
+
+    if (resizeEl && nodeId != null) {
+      const node = nodeById.get(nodeId);
+      if (node) {
+        g.mode = "resize";
+        g.dragIds = [nodeId];
+        g.startGeom = new Map([[nodeId, nodeGeom(node, overrides)]]);
+        // Resizing is not selecting: selecting opens the inspector panel,
+        // which must not pop up while the user is just moving/resizing a
+        // card. A tap (no movement) still opens it in handlePointerUp.
+        return;
+      }
+    }
+    if (nodeId != null && !interactive) {
+      const node = nodeById.get(nodeId);
+      if (node) {
+        g.mode = "drag";
+        const ids = [nodeId];
+        if (node.kind === "frame") {
+          const fg = nodeGeom(node, overrides);
+          for (const other of nodes) {
+            if (other.id === nodeId || other.kind === "frame") continue;
+            const og = nodeGeom(other, overrides);
+            const cx = og.x + og.w / 2;
+            const cy = og.y + og.h / 2;
+            if (cx > fg.x && cx < fg.x + fg.w && cy > fg.y && cy < fg.y + fg.h) ids.push(other.id);
+          }
+        }
+        g.dragIds = ids;
+        g.startGeom = new Map(
+          ids
+            .map((id) => nodeById.get(id))
+            .filter((n): n is CanvasNode => !!n)
+            .map((n) => [n.id, nodeGeom(n, overrides)]),
+        );
+        return;
+      }
+    }
+    g.mode = "pan";
+    g.dragIds = [];
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = gesture.current;
+    if (!g.pointers.has(e.pointerId)) return;
+    g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (g.mode === "pinch" && g.pointers.size >= 2) {
+      const pts = [...g.pointers.values()];
+      const a = pts[0] ?? { x: 0, y: 0 };
+      const b = pts[1] ?? { x: 0, y: 0 };
+      const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const rect = containerRef.current?.getBoundingClientRect();
+      const ox = rect?.left ?? 0;
+      const oy = rect?.top ?? 0;
+      const sv = g.startViewport;
+      const k = Math.min(2.5, Math.max(0.1, (sv.k * dist) / g.pinchDist));
+      const startMid = { x: g.pinchMid.x - ox, y: g.pinchMid.y - oy };
+      const worldX = (startMid.x - sv.x) / sv.k;
+      const worldY = (startMid.y - sv.y) / sv.k;
+      setViewport({ k, x: mid.x - ox - worldX * k, y: mid.y - oy - worldY * k });
+      g.moved = true;
+      return;
+    }
+
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (Math.hypot(dx, dy) > 4) g.moved = true;
+    if (!g.moved) return;
+
+    if (g.mode === "pan") {
+      setViewport({ ...g.startViewport, x: g.startViewport.x + dx, y: g.startViewport.y + dy });
+    } else if (g.mode === "drag") {
+      const wdx = dx / viewport.k;
+      const wdy = dy / viewport.k;
+      setOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of g.dragIds) {
+          const s = g.startGeom.get(id);
+          if (s) next[id] = { ...next[id], x: s.x + wdx, y: s.y + wdy };
+        }
+        return next;
+      });
+    } else if (g.mode === "resize" && g.nodeId != null) {
+      const s = g.startGeom.get(g.nodeId);
+      if (s) {
+        const id = g.nodeId;
+        setOverrides((prev) => ({
+          ...prev,
+          [id]: {
+            ...prev[id],
+            w: Math.max(160, s.w + dx / viewport.k),
+            h: Math.max(110, s.h + dy / viewport.k),
+          },
+        }));
+      }
+    }
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    // A press that started on a card button / video control / input was
+    // never captured by the canvas (see handlePointerDown), so its
+    // release must not be read as a tap on the card — that would open
+    // the detail panel or clear the selection when the user only meant
+    // to click e.g. a card's generate button. Drags are unaffected:
+    // pointer capture retargets their release to the canvas container.
+    if ((e.target as HTMLElement).closest("button,input,textarea,select,video,a,label")) {
+      return;
+    }
+    const g = gesture.current;
+    g.pointers.delete(e.pointerId);
+    if (g.pointers.size > 0) return;
+
+    if ((g.mode === "drag" || g.mode === "resize") && g.moved) {
+      const geom = new Map<number, { x: number; y: number; w: number; h: number }>();
+      for (const id of g.dragIds) {
+        const node = nodeById.get(id);
+        if (node) geom.set(id, nodeGeom(node, overrides));
+      }
+      persistGeom(g.dragIds, geom);
+      // A drag/resize only moves the card; it must not select the node,
+      // because selection opens the inspector panel over the canvas.
+      // Opening the panel is reserved for a tap below.
+    } else if (!g.moved && e.type !== "pointercancel") {
+      // A tap.
+      if (connectFrom != null && g.nodeId != null && g.nodeId !== connectFrom) {
+        const from = nodeById.get(connectFrom);
+        const to = nodeById.get(g.nodeId);
+        if (to?.kind === "note") {
+          // Notes are annotations only; keep connect mode so another target
+          // can be picked.
+          showNotice("便签只是注释说明，不能连线，点其他节点");
+        } else {
+          const label =
+            from?.kind === "prompt"
+              ? "提示词"
+              : from?.kind === "reference"
+                ? from.meta.role ?? "自由参考"
+                : from?.kind === "video" && to?.kind === "video"
+                  ? "接上一段"
+                  : "参考";
+          createEdge.mutate({ fromId: connectFrom, toId: g.nodeId, label });
+          setConnectFrom(null);
+          setSelectedId(g.nodeId);
+        }
+      } else if (g.nodeId != null) {
+        setSelectedId(g.nodeId);
+        setSelectedEdgeId(null);
+        if (connectFrom != null) setConnectFrom(null);
+      } else {
+        setSelectedId(null);
+        setSelectedEdgeId(null);
+        setConnectFrom(null);
+      }
+    }
+    g.mode = "none";
+    g.nodeId = null;
+    g.dragIds = [];
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const file = e.dataTransfer.files[0];
+    if (!file || !/^(image|video)\//.test(file.type)) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    const wx = ((e.clientX - (rect?.left ?? 0)) - viewport.x) / viewport.k;
+    const wy = ((e.clientY - (rect?.top ?? 0)) - viewport.y) / viewport.k;
+    const isVideo = file.type.startsWith("video/");
+    try {
+      const created = await api.createNode({
+        canvasId: effectiveCanvasId ?? undefined,
+        kind: isVideo ? "video" : "reference",
+        title: file.name.replace(/\.[^.]+$/, "").slice(0, 60) || (isVideo ? "视频" : "参考图"),
+        body: "",
+        x: Math.round(wx - 150),
+        y: Math.round(wy - 140),
+        w: 300,
+        h: 300,
+        meta: isVideo ? { durationSec: 10 } : { role: "自由参考" },
+      });
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      await api.uploadMedia({ nodeId: created.id, dataBase64, mimeType });
+      setSelectedId(created.id);
+      invalidate();
+      showNotice(isVideo ? "视频已放到画布上" : "图片已放到画布上，给它选个锁定职责吧");
+    } catch (err) {
+      onError(err);
+    }
+  };
+
+  const zoomBy = (factor: number) => {
+    cancelViewportAnimation();
+    const el = containerRef.current;
+    const rect = el?.getBoundingClientRect();
+    const cx = (rect?.width ?? 400) / 2;
+    const cy = (rect?.height ?? 600) / 2;
+    setViewport((v) => {
+      const k = Math.min(2.5, Math.max(0.1, v.k * factor));
+      return { k, x: cx - ((cx - v.x) / v.k) * k, y: cy - ((cy - v.y) / v.k) * k };
+    });
+  };
+
+  /** Minimap click/drag: center the canvas on a world point, zoom kept. */
+  const panToWorldCenter = useCallback(
+    (worldX: number, worldY: number) => {
+      cancelViewportAnimation();
+      const el = containerRef.current;
+      const rect = el?.getBoundingClientRect();
+      const width = rect?.width ?? containerSize.w;
+      const height = rect?.height ?? containerSize.h;
+      setViewport((v) => ({
+        k: v.k,
+        x: width / 2 - worldX * v.k,
+        y: height / 2 - worldY * v.k,
+      }));
+    },
+    [cancelViewportAnimation, containerSize],
+  );
+
+  const isEmpty = !canvas.isPending && nodes.length === 0;
+
+  return (
+    <div className="fixed inset-0 overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+      <div
+        ref={containerRef}
+        className="canvas-bg absolute inset-0 touch-none select-none"
+        style={{
+          backgroundSize: `${Math.max(18, 26 * viewport.k)}px ${Math.max(18, 26 * viewport.k)}px`,
+          backgroundPosition: `${viewport.x}px ${viewport.y}px`,
+          cursor: connectFrom != null ? "crosshair" : "grab",
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={handleDrop}
+        role="application"
+        aria-label="无限画布，拖动平移，双指或滚轮缩放"
+      >
+        <div
+          className="absolute left-0 top-0 origin-top-left"
+          style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.k})` }}
+        >
+          <svg className="pointer-events-none absolute overflow-visible" width="1" height="1" aria-hidden>
+            {edges.map((edge) => {
+              const from = nodeById.get(edge.fromId);
+              const to = nodeById.get(edge.toId);
+              if (!from || !to) return null;
+              const fg = nodeGeom(from, overrides);
+              const tg = nodeGeom(to, overrides);
+              const x1 = fg.x + fg.w;
+              const y1 = fg.y + fg.h / 2;
+              const x2 = tg.x;
+              const y2 = tg.y + tg.h / 2;
+              const bend = Math.max(50, Math.abs(x2 - x1) / 2);
+              const active = edge.id === selectedEdgeId;
+              return (
+                <g key={edge.id}>
+                  <path
+                    d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`}
+                    fill="none"
+                    stroke={active ? "var(--accent)" : "var(--dim)"}
+                    strokeWidth={active ? 3 : 2}
+                    strokeDasharray={edge.label === "接上一段" ? undefined : "7 6"}
+                    opacity={0.85}
+                  />
+                  <path
+                    d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={22}
+                    className="pointer-events-auto cursor-pointer"
+                    onPointerDown={(ev) => {
+                      ev.stopPropagation();
+                      setSelectedEdgeId(edge.id);
+                      setSelectedId(null);
+                    }}
+                  />
+                </g>
+              );
+            })}
+          </svg>
+          {edges.map((edge) => {
+            const from = nodeById.get(edge.fromId);
+            const to = nodeById.get(edge.toId);
+            if (!from || !to || !edge.label) return null;
+            const fg = nodeGeom(from, overrides);
+            const tg = nodeGeom(to, overrides);
+            const mx = (fg.x + fg.w + tg.x) / 2;
+            const my = (fg.y + fg.h / 2 + (tg.y + tg.h / 2)) / 2;
+            return (
+              <span
+                key={`label-${edge.id}`}
+                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]"
+                style={{ left: mx, top: my }}
+              >
+                {from.kind === "prompt" ? "提示词" : edge.label}
+              </span>
+            );
+          })}
+          {nodes.map((node) => {
+            const linkedPromptNodes = incomingFor(node.id, nodes, edges)
+              .map((r) => r.from)
+              .filter((n) => n.kind === "prompt");
+            // Card-level split reminder; a node that already has its video
+            // is not alarmed on the canvas (the panel still warns before a
+            // regeneration).
+            const durationWarning =
+              node.kind === "video" && !node.mediaUrl && !isStitchedOutput(node)
+                ? detectDurationWarning({
+                    title: node.title,
+                    body: node.body,
+                    durationSec: node.meta.durationSec,
+                    splitScope: node.meta.splitScope,
+                    linkedPrompts: linkedPromptNodes,
+                  })
+                : null;
+            return (
+            <NodeCard
+              key={node.id}
+              node={node}
+              genMode={imageGenModes[node.id]?.mode ?? null}
+              modelLabel={
+                node.kind === "image"
+                  ? node.meta.imageModelPresetId != null
+                    ? `模型：${
+                        imageModelPresets.find((p) => p.id === node.meta.imageModelPresetId)
+                          ?.name ?? (presetsQuery.isPending ? "预设模型" : "预设已删除")
+                      }`
+                    : "模型：自带模型"
+                  : null
+              }
+              generateBar={
+                node.kind === "image" || node.kind === "video" ? (
+                  <CardGenerateBar
+                    node={node}
+                    queueItem={queueItemByNode.get(node.id) ?? null}
+                    nodes={nodes}
+                    edges={edges}
+                    imageModelPresets={imageModelPresets}
+                    presetsLoaded={!presetsQuery.isPending}
+                    genMode={imageGenModes[node.id]?.mode ?? null}
+                    inFlightMode={genInFlight[node.id]?.mode ?? null}
+                    onGenInFlightChange={setGenInFlightMode}
+                    onImageGenModeChange={setImageGenMode}
+                    onNotice={showNotice}
+                    onOpenModelPresets={() => setModelManagerOpen(true)}
+                    onSelectNode={(id) => {
+                      setSelectedId(id);
+                      setSelectedEdgeId(null);
+                    }}
+                    resolveDraft={() => resolveNodeDraft(node.id)}
+                    flushDraft={() => flushNodeDraft(node.id)}
+                    onRequestSplitDialog={(warning) => {
+                      if (splitHost) {
+                        showNotice("上一段的拆段处理还没结束，稍等一下再点");
+                        return;
+                      }
+                      setSplitHost({ nodeId: node.id, warning });
+                    }}
+                    onRequestTextIgnoreDialog={() => {
+                      if (textIgnoreHost) {
+                        showNotice("上一个文生图提醒还没处理完，稍等一下再点");
+                        return;
+                      }
+                      setTextIgnoreHost({ nodeId: node.id });
+                    }}
+                  />
+                ) : null
+              }
+              queueItem={queueItemByNode.get(node.id) ?? null}
+              durationWarning={durationWarning}
+              linkedPromptTitles={linkedPromptNodes.map((n) => n.title || "提示词")}
+              seamMode={seamModeFor(node, nodes, edges)}
+              geom={nodeGeom(node, overrides)}
+              selected={node.id === selectedId}
+              highlighted={highlight?.id === node.id}
+              highlightNonce={highlight?.nonce ?? 0}
+              connectSource={node.id === connectFrom}
+              onConnectStart={() => {
+                setConnectFrom(node.id);
+                setSelectedId(null);
+                setSelectedEdgeId(null);
+                showNotice("再点一个节点完成连线");
+              }}
+              onNotice={showNotice}
+              onSelectNode={(id) => {
+                setSelectedId(id);
+                setSelectedEdgeId(null);
+              }}
+            />
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Canvas switcher + saved indicator */}
+      <div className="absolute left-3 top-3 pt-safe">
+        <button
+          type="button"
+          aria-label="切换画布"
+          onClick={() => setManagerOpen(true)}
+          className="flex max-w-[38vw] items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 px-3 py-2.5 shadow-lg backdrop-blur hover:bg-[var(--surface-2)] sm:max-w-[54vw] sm:px-3.5"
+        >
+          <Layers size={16} className="shrink-0 text-[var(--accent)]" />
+          <span className="truncate text-sm font-medium">
+            {canvas.data?.canvas.title ??
+              canvasList.find((c) => c.id === effectiveCanvasId)?.title ??
+              "画布"}
+          </span>
+          <ChevronDown size={15} className="shrink-0 text-[var(--dim)]" />
+        </button>
+      </div>
+      <div className="absolute right-3 top-3 flex items-center gap-1.5 pt-safe sm:gap-2">
+        <button
+          type="button"
+          aria-label={searchOpen ? "关闭节点搜索" : "打开节点搜索"}
+          aria-expanded={searchOpen}
+          onClick={() => setSearchOpen((prev) => !prev)}
+          className={`flex items-center gap-1.5 rounded-full border px-2.5 py-2.5 sm:px-3 text-xs font-medium shadow-lg backdrop-blur ${
+            searchOpen
+              ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+              : "border-[var(--border)] bg-[var(--surface)]/92 hover:bg-[var(--surface-2)]"
+          }`}
+        >
+          <Search size={14} className={`shrink-0 ${searchOpen ? "" : "text-[var(--accent)]"}`} />
+          <span className="hidden min-[520px]:inline">搜索节点</span>
+        </button>
+        <button
+          type="button"
+          aria-label="参考图组管理"
+          onClick={() => setGroupManagerOpen(true)}
+          className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 px-2.5 py-2.5 sm:px-3 text-xs font-medium shadow-lg backdrop-blur hover:bg-[var(--surface-2)]"
+        >
+          <Images size={14} className="shrink-0 text-[var(--amber)]" />
+          <span className="hidden min-[520px]:inline">参考图组</span>
+          {referenceGroups.length > 0 && (
+            <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--dim)]">
+              {referenceGroups.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          aria-label="生图模型配置"
+          onClick={() => setModelManagerOpen(true)}
+          className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 px-2.5 py-2.5 sm:px-3 text-xs font-medium shadow-lg backdrop-blur hover:bg-[var(--surface-2)]"
+        >
+          <Cpu size={14} className="shrink-0 text-[var(--accent)]" />
+          <span className="hidden min-[520px]:inline">生图模型</span>
+          {imageModelPresets.length > 0 && (
+            <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--dim)]">
+              {imageModelPresets.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          aria-label={`回收站${trashItems.length > 0 ? `，${trashItems.length}项可恢复` : ""}`}
+          onClick={() => setTrashOpen(true)}
+          className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 px-2.5 py-2.5 sm:px-3 text-xs font-medium shadow-lg backdrop-blur hover:bg-[var(--surface-2)]"
+        >
+          <Trash2 size={14} className="shrink-0 text-[var(--accent)]" />
+          <span className="hidden min-[520px]:inline">回收站</span>
+          {trashItems.length > 0 && (
+            <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--on-accent)]">
+              {trashItems.length}
+            </span>
+          )}
+        </button>
+        <div className="pointer-events-none hidden items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 px-3 py-2.5 text-xs text-[var(--dim)] shadow-lg backdrop-blur sm:flex">
+          <Check size={14} className="shrink-0 text-[var(--cyan)]" />
+          <span className="hidden sm:inline">已自动保存</span>
+          <span className="hidden lg:inline">
+            · {nodes.filter((n) => n.kind !== "frame").length} 个节点 · {edges.length} 条连线
+          </span>
+        </div>
+      </div>
+
+      {/* Zoom controls */}
+      <div className="absolute left-3 top-1/2 flex -translate-y-1/2 flex-col items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 p-1 shadow-lg backdrop-blur">
+        <button
+          type="button"
+          aria-label="放大"
+          className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+          onClick={() => zoomBy(1.25)}
+        >
+          <Plus size={17} />
+        </button>
+        <span className="w-11 text-center text-[11px] tabular-nums text-[var(--dim)]">
+          {Math.round(viewport.k * 100)}%
+        </span>
+        <button
+          type="button"
+          aria-label="缩小"
+          className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+          onClick={() => zoomBy(0.8)}
+        >
+          <Minus size={17} />
+        </button>
+        <button
+          type="button"
+          aria-label="回到全部内容"
+          className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+          onClick={() => fitView(nodes, true, true)}
+        >
+          <Maximize size={16} />
+        </button>
+      </div>
+
+      {searchOpen && (
+        <NodeSearchPanel
+          nodes={nodes}
+          queueItemByNode={queueItemByNode}
+          canvasTitle={
+            canvas.data?.canvas.title ??
+            canvasList.find((c) => c.id === effectiveCanvasId)?.title ??
+            "当前画布"
+          }
+          selectedId={selectedId}
+          onLocate={locateNode}
+          onClose={() => setSearchOpen(false)}
+        />
+      )}
+
+      {/* Minimap + fit-all, bottom-right above the add toolbar; undo
+          toasts and notices render above it (z-50) so it never covers
+          them. Collapsed state is remembered across visits. */}
+      <div className="absolute bottom-0 right-3 z-30 pb-safe">
+        <div className="mb-[92px]">
+          <MiniMap
+            nodes={nodes}
+            overrides={overrides}
+            viewport={viewport}
+            containerSize={containerSize}
+            selectedId={selectedId}
+            highlightId={highlight?.id ?? null}
+            collapsed={minimapCollapsed}
+            onToggleCollapsed={toggleMinimap}
+            onPanTo={panToWorldCenter}
+            onFitAll={() => fitView(nodes, true, true)}
+          />
+        </div>
+      </div>
+
+      {connectFrom != null && (
+        <div className="absolute left-1/2 top-16 flex -translate-x-1/2 items-center gap-3 rounded-full bg-[var(--accent)] px-4 py-2 text-sm text-[var(--on-accent)] shadow-xl">
+          点目标节点完成连线
+          <button
+            type="button"
+            className="font-medium underline underline-offset-2"
+            onClick={() => setConnectFrom(null)}
+          >
+            取消
+          </button>
+        </div>
+      )}
+
+      {/* Add-node toolbar */}
+      <div className="absolute bottom-0 left-1/2 -translate-x-1/2 pb-safe">
+        <div className="mb-3 flex items-center gap-1 rounded-2xl border border-[var(--border)] bg-[var(--surface)]/95 p-1.5 shadow-xl backdrop-blur">
+          <AddButton label="提示词" icon={<Type size={18} />} onClick={() => addNode("prompt")} />
+          <AddButton label="参考图" icon={<ImagePlus size={18} />} onClick={() => addNode("reference")} />
+          <AddButton label="图片" icon={<Sparkles size={18} />} onClick={() => addNode("image")} />
+          <AddButton label="视频段" icon={<Clapperboard size={18} />} onClick={() => addNode("video")} />
+          <AddButton label="便签" icon={<StickyNote size={18} />} onClick={() => addNode("note")} />
+          <AddButton label="分组框" icon={<Frame size={18} />} onClick={() => addNode("frame")} />
+        </div>
+      </div>
+
+      {canvas.isPending && (
+        <div className="absolute inset-0 flex items-center justify-center gap-2 text-sm text-[var(--dim)]">
+          <Loader2 size={18} className="animate-spin" /> 打开画布…
+        </div>
+      )}
+      {canvas.isError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+          <p className="text-sm text-[var(--dim)]">画布没打开，可能是连接断了。</p>
+          <button
+            type="button"
+            className="rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--on-accent)]"
+            onClick={() => canvas.refetch()}
+          >
+            重新打开
+          </button>
+        </div>
+      )}
+
+      {isEmpty &&
+        canvasList.length > 1 &&
+        effectiveCanvasId != null &&
+        !dismissedEmptyIds.has(effectiveCanvasId) && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 pl-[84px] sm:pl-6">
+            <div className="text-center">
+              <p className="font-display text-xl">空白画布</p>
+              <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                从下方添加提示词、参考图或视频段，也可以把图片拖进来。所有改动都会自动保存，
+                其他画布在左上角切换。
+              </p>
+              <button
+                type="button"
+                disabled={seed.isPending}
+                className="pointer-events-auto mt-4 rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-2.5 text-sm font-medium shadow disabled:opacity-60"
+                onClick={() => seed.mutate()}
+              >
+                把创作线载入这张画布
+              </button>
+            </div>
+          </div>
+        )}
+
+      {isEmpty &&
+        canvasList.length <= 1 &&
+        effectiveCanvasId != null &&
+        !dismissedEmptyIds.has(effectiveCanvasId) && (
+        <div className="absolute inset-0 flex items-center justify-center px-5">
+          <div className="w-full max-w-md rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-2xl">
+            <h1 className="font-display text-2xl leading-snug">把图片和视频的生成，铺在一张画布上</h1>
+            <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+              提示词节点连到视频段上，生成就按它的全文来；参考图连到视频段上，标明谁只锁脸、谁只锁服装、谁只锁背景；长镜头拆成一段段约10秒的节点，
+              用「接上一段」串起来。没指定首帧画面时默认镜头切换承接，指定了首帧或上一段尾帧才不切镜接续。
+              所有节点、连线和生成结果都保存在这个专属空间里。
+            </p>
+            <button
+              type="button"
+              disabled={seed.isPending}
+              className="mt-5 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+              onClick={() => seed.mutate()}
+            >
+              {seed.isPending ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}
+              载入示例工作流
+            </button>
+            <p className="mt-2 text-center text-xs text-[var(--dim)]">
+              提示词 · 参考图职责 · 两段视频承接，可按自己的项目改写
+            </p>
+            <button
+              type="button"
+              className="mt-4 w-full rounded-full border border-[var(--border)] px-5 py-3 text-sm"
+              onClick={() =>
+                effectiveCanvasId != null &&
+                setDismissedEmptyIds((prev) => new Set(prev).add(effectiveCanvasId))
+              }
+            >
+              从空白画布开始
+            </button>
+          </div>
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="absolute bottom-24 left-1/2 z-50 w-max max-w-[92vw] -translate-x-1/2 rounded-2xl bg-[var(--text)] px-4 py-2 text-center text-sm leading-relaxed text-[var(--bg)] shadow-xl"
+        >
+          {notice}
+        </div>
+      )}
+
+      {undoToasts.length > 0 && (
+        <div className="absolute bottom-24 left-1/2 z-50 flex w-max max-w-[94vw] -translate-x-1/2 flex-col items-center gap-2">
+          {undoToasts.map((toast) => (
+            <div
+              key={toast.id}
+              role="status"
+              className="flex max-w-full items-center gap-2 rounded-2xl bg-[var(--text)] py-2 pl-4 pr-2 text-sm leading-relaxed text-[var(--bg)] shadow-xl"
+            >
+              <span className="min-w-0">{toast.message}</span>
+              <button
+                type="button"
+                aria-label={toast.needsDependencyRestore ? "一并恢复" : "撤销删除"}
+                disabled={toast.busy}
+                className="flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                style={{ minHeight: 34 }}
+                onClick={() =>
+                  void restoreTrashItem(
+                    toast.trashId,
+                    toast.needsDependencyRestore === true,
+                    toast.id,
+                  )
+                }
+              >
+                {toast.busy ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Undo2 size={14} />
+                )}
+                {toast.needsDependencyRestore ? "一并恢复" : "撤销"}
+              </button>
+              <button
+                type="button"
+                aria-label="关闭删除提示"
+                disabled={toast.busy}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full opacity-70 hover:opacity-100 disabled:opacity-40"
+                style={{ minHeight: 32 }}
+                onClick={() => dismissUndoToast(toast.id)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {managerOpen && (
+        <CanvasManager
+          canvases={canvasList}
+          currentId={effectiveCanvasId}
+          currentEmpty={isEmpty}
+          seedPending={seed.isPending}
+          onSeed={() => seed.mutate()}
+          onSwitch={switchCanvas}
+          onClose={() => setManagerOpen(false)}
+          onNotice={showNotice}
+        />
+      )}
+
+      {modelManagerOpen && (
+        <ImageModelPresetManager
+          presets={imageModelPresets}
+          onClose={() => setModelManagerOpen(false)}
+          onNotice={showNotice}
+        />
+      )}
+
+      {groupManagerOpen && effectiveCanvasId != null && (
+        <ReferenceGroupManager
+          canvasId={effectiveCanvasId}
+          canvasTitle={canvas.data?.canvas.title ?? "当前画布"}
+          groups={referenceGroups}
+          nodes={nodes}
+          onClose={() => setGroupManagerOpen(false)}
+          onNotice={showNotice}
+          onSelectNode={(id) => {
+            setGroupManagerOpen(false);
+            setSelectedId(id);
+            setSelectedEdgeId(null);
+          }}
+        />
+      )}
+
+      {trashOpen && (
+        <TrashManager
+          items={trashItems}
+          loading={trashQuery.isPending}
+          error={trashQuery.isError}
+          onRetry={() => void trashQuery.refetch()}
+          onClose={() => setTrashOpen(false)}
+          onRestore={(item, restoreDependencies) =>
+            restoreTrashItem(item.id, restoreDependencies)
+          }
+          onPurge={(item) => purgeTrashItem(item.id)}
+        />
+      )}
+
+      {selected && (
+        <Inspector
+          key={`${selected.id}-${selected.kind}`}
+          node={selected}
+          genMode={imageGenModes[selected.id]?.mode ?? null}
+          onImageGenModeChange={setImageGenMode}
+          inFlightMode={genInFlight[selected.id]?.mode ?? null}
+          onGenInFlightChange={setGenInFlightMode}
+          onDraftChange={registerInspectorDraft}
+          autoFocusBody={focusBodyNodeId === selected.id}
+          onAutoFocusBodyDone={() => setFocusBodyNodeId(null)}
+          nodes={nodes}
+          edges={edges}
+          generationQueues={generationQueues}
+          referenceGroups={referenceGroups}
+          onOpenReferenceGroups={() => setGroupManagerOpen(true)}
+          imageModelPresets={imageModelPresets}
+          presetsLoaded={!presetsQuery.isPending}
+          onOpenModelPresets={() => setModelManagerOpen(true)}
+          onClose={() => setSelectedId(null)}
+          onNotice={showNotice}
+          onConnectStart={() => {
+            setConnectFrom(selected.id);
+            setSelectedId(null);
+            showNotice("再点一个节点完成连线");
+          }}
+          onDelete={() => deleteNode.mutate(selected.id)}
+          onSelectNode={(id) => {
+            setSelectedId(id);
+            setSelectedEdgeId(null);
+          }}
+        />
+      )}
+      {splitHost &&
+        (() => {
+          const hostNode = nodeById.get(splitHost.nodeId);
+          if (!hostNode || hostNode.kind !== "video") return null;
+          return (
+            <SplitDialogHost
+              key={hostNode.id}
+              node={hostNode}
+              nodes={nodes}
+              edges={edges}
+              imageModelPresets={imageModelPresets}
+              presetsLoaded={!presetsQuery.isPending}
+              genMode={imageGenModes[hostNode.id]?.mode ?? null}
+              inFlightMode={genInFlight[hostNode.id]?.mode ?? null}
+              onGenInFlightChange={setGenInFlightMode}
+              onImageGenModeChange={setImageGenMode}
+              onNotice={showNotice}
+              onOpenModelPresets={() => setModelManagerOpen(true)}
+              onSelectNode={(id) => {
+                setSelectedId(id);
+                setSelectedEdgeId(null);
+              }}
+              resolveDraft={() => resolveNodeDraft(hostNode.id)}
+              flushDraft={() => flushNodeDraft(hostNode.id)}
+              warning={splitHost.warning}
+              onReturnToEdit={() => {
+                setSelectedId(hostNode.id);
+                setSelectedEdgeId(null);
+                setFocusBodyNodeId(hostNode.id);
+              }}
+              onFinished={() => setSplitHost(null)}
+            />
+          );
+        })()}
+      {textIgnoreHost &&
+        (() => {
+          const hostNode = nodeById.get(textIgnoreHost.nodeId);
+          if (!hostNode || hostNode.kind !== "image") return null;
+          return (
+            <TextIgnoreDialogHost
+              key={hostNode.id}
+              node={hostNode}
+              nodes={nodes}
+              edges={edges}
+              imageModelPresets={imageModelPresets}
+              presetsLoaded={!presetsQuery.isPending}
+              genMode={imageGenModes[hostNode.id]?.mode ?? null}
+              inFlightMode={genInFlight[hostNode.id]?.mode ?? null}
+              onGenInFlightChange={setGenInFlightMode}
+              onImageGenModeChange={setImageGenMode}
+              onNotice={showNotice}
+              onOpenModelPresets={() => setModelManagerOpen(true)}
+              onSelectNode={(id) => {
+                setSelectedId(id);
+                setSelectedEdgeId(null);
+              }}
+              resolveDraft={() => resolveNodeDraft(hostNode.id)}
+              flushDraft={() => flushNodeDraft(hostNode.id)}
+              onFinished={() => setTextIgnoreHost(null)}
+            />
+          );
+        })()}
+      {selectedEdge && !selected && (
+        <EdgeInspector
+          key={selectedEdge.id}
+          edge={selectedEdge}
+          fromTitle={nodeById.get(selectedEdge.fromId)?.title ?? ""}
+          toTitle={nodeById.get(selectedEdge.toId)?.title ?? ""}
+          onClose={() => setSelectedEdgeId(null)}
+          onNotice={showNotice}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * 小地图： every live node as a kind-colored thumbnail rectangle plus
+ * the current viewport frame, bottom-right. Click or drag pans the
+ * canvas (zoom kept); 适应全部节点 sits with it, expanded or
+ * collapsed. Bounds cover all nodes and the visible area, so the
+ * viewport frame is always on the map. Node moves (drag overrides)
+ * and add/delete flow in through props, so it stays live.
+ */
+function MiniMap({
+  nodes,
+  overrides,
+  viewport,
+  containerSize,
+  selectedId,
+  highlightId,
+  collapsed,
+  onToggleCollapsed,
+  onPanTo,
+  onFitAll,
+}: {
+  nodes: CanvasNode[];
+  overrides: Record<number, Override>;
+  viewport: Viewport;
+  containerSize: { w: number; h: number };
+  selectedId: number | null;
+  highlightId: number | null;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  onPanTo: (worldX: number, worldY: number) => void;
+  onFitAll: () => void;
+}) {
+  const mapRef = useRef<HTMLDivElement>(null);
+  const [mapSize, setMapSize] = useState({ w: 0, h: 0 });
+  const draggingRef = useRef(false);
+
+  useEffect(() => {
+    const el = mapRef.current;
+    if (!el) return;
+    const update = () => setMapSize({ w: el.clientWidth, h: el.clientHeight });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [collapsed]);
+
+  // World-space visible rectangle from the viewport transform.
+  const visible = {
+    x: -viewport.x / viewport.k,
+    y: -viewport.y / viewport.k,
+    w: containerSize.w / viewport.k,
+    h: containerSize.h / viewport.k,
+  };
+  const geoms = nodes.map((node) => ({ node, geom: nodeGeom(node, overrides) }));
+  let minX = visible.x;
+  let minY = visible.y;
+  let maxX = visible.x + visible.w;
+  let maxY = visible.y + visible.h;
+  for (const { geom } of geoms) {
+    minX = Math.min(minX, geom.x);
+    minY = Math.min(minY, geom.y);
+    maxX = Math.max(maxX, geom.x + geom.w);
+    maxY = Math.max(maxY, geom.y + geom.h);
+  }
+  const padX = Math.max(60, (maxX - minX) * 0.04);
+  const padY = Math.max(60, (maxY - minY) * 0.04);
+  minX -= padX;
+  minY -= padY;
+  maxX += padX;
+  maxY += padY;
+  const scale =
+    mapSize.w > 0 && mapSize.h > 0
+      ? Math.min(mapSize.w / (maxX - minX), mapSize.h / (maxY - minY))
+      : 0;
+  const offsetX = (mapSize.w - (maxX - minX) * scale) / 2;
+  const offsetY = (mapSize.h - (maxY - minY) * scale) / 2;
+  const toMap = (worldX: number, worldY: number) => ({
+    x: offsetX + (worldX - minX) * scale,
+    y: offsetY + (worldY - minY) * scale,
+  });
+
+  const panFromPointer = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = mapRef.current;
+    if (!el || scale <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const worldX = minX + (e.clientX - rect.left - offsetX) / scale;
+    const worldY = minY + (e.clientY - rect.top - offsetY) / scale;
+    onPanTo(worldX, worldY);
+  };
+
+  if (collapsed) {
+    return (
+      <div className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 p-1 shadow-lg backdrop-blur">
+        <button
+          type="button"
+          aria-label="展开小地图"
+          aria-expanded={false}
+          onClick={onToggleCollapsed}
+          className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--surface-2)]"
+          style={{ minHeight: 34 }}
+        >
+          <MapIcon size={15} className="text-[var(--cyan)]" />
+          小地图
+          <ChevronUp size={13} className="text-[var(--dim)]" />
+        </button>
+        <button
+          type="button"
+          aria-label="适应全部节点"
+          disabled={nodes.length === 0}
+          onClick={onFitAll}
+          className="flex h-[34px] w-[34px] items-center justify-center rounded-full hover:bg-[var(--surface-2)] disabled:opacity-40"
+          style={{ minHeight: 34 }}
+        >
+          <Maximize size={15} />
+        </button>
+      </div>
+    );
+  }
+
+  const visiblePos = toMap(visible.x, visible.y);
+  return (
+    <section
+      aria-label="小地图"
+      className="w-[168px] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]/94 shadow-xl backdrop-blur sm:w-[212px]"
+    >
+      <div className="flex items-center gap-1 px-2.5 pb-1 pt-2">
+        <MapIcon size={14} className="shrink-0 text-[var(--cyan)]" aria-hidden />
+        <span className="whitespace-nowrap text-xs font-medium">小地图</span>
+        <button
+          type="button"
+          aria-label="适应全部节点"
+          disabled={nodes.length === 0}
+          onClick={onFitAll}
+          className="ml-auto flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] disabled:opacity-40"
+          style={{ minHeight: 30 }}
+        >
+          <Maximize size={13} />
+          <span className="hidden whitespace-nowrap sm:inline">适应全部</span>
+        </button>
+        <button
+          type="button"
+          aria-label="收起小地图"
+          aria-expanded={true}
+          onClick={onToggleCollapsed}
+          className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)]"
+          style={{ minHeight: 30 }}
+        >
+          <ChevronDown size={15} />
+        </button>
+      </div>
+      <div
+        ref={mapRef}
+        role="application"
+        aria-label={`小地图，共${nodes.length}个节点，点击或拖动平移画布`}
+        className="canvas-bg relative mx-2 h-[104px] touch-none select-none overflow-hidden rounded-xl border border-[var(--border)] sm:h-[132px]"
+        style={{ backgroundSize: "14px 14px", cursor: "pointer" }}
+        onPointerDown={(e) => {
+          draggingRef.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          panFromPointer(e);
+        }}
+        onPointerMove={(e) => {
+          if (draggingRef.current) panFromPointer(e);
+        }}
+        onPointerUp={() => {
+          draggingRef.current = false;
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+        }}
+      >
+        {scale > 0 &&
+          [...geoms]
+            .sort((a, b) => a.node.z - b.node.z)
+            .map(({ node, geom }) => {
+              const pos = toMap(geom.x, geom.y);
+              const isFrame = node.kind === "frame";
+              const emphasized = node.id === selectedId || node.id === highlightId;
+              return (
+                <span
+                  key={node.id}
+                  aria-hidden
+                  className="pointer-events-none absolute rounded-[3px]"
+                  style={{
+                    left: pos.x,
+                    top: pos.y,
+                    width: Math.max(3, geom.w * scale),
+                    height: Math.max(3, geom.h * scale),
+                    background: isFrame ? "transparent" : MINIMAP_COLOR[node.kind],
+                    opacity: isFrame ? 1 : emphasized ? 1 : 0.72,
+                    border: isFrame
+                      ? `1.5px dashed ${emphasized ? "var(--accent)" : "var(--dim)"}`
+                      : emphasized
+                        ? "2px solid var(--accent)"
+                        : "1px solid color-mix(in srgb, var(--text) 18%, transparent)",
+                    zIndex: isFrame ? 0 : 1,
+                  }}
+                />
+              );
+            })}
+        {scale > 0 && containerSize.w > 0 && (
+          <span
+            aria-hidden
+            className="pointer-events-none absolute rounded-[4px] border-2 border-[var(--accent)] bg-[var(--accent)]/10"
+            style={{
+              left: visiblePos.x,
+              top: visiblePos.y,
+              width: Math.max(6, visible.w * scale),
+              height: Math.max(6, visible.h * scale),
+              zIndex: 2,
+            }}
+          />
+        )}
+        {nodes.length === 0 && (
+          <span className="absolute inset-0 flex items-center justify-center text-xs text-[var(--dim)]">
+            暂无节点
+          </span>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 px-2.5 py-1.5" aria-hidden>
+        {KIND_ORDER.map((kind) => (
+          <span key={kind} className="flex items-center gap-1 text-[10px] text-[var(--dim)]">
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ background: MINIMAP_COLOR[kind] }}
+            />
+            {KIND_LABEL[kind]}
+          </span>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * 节点搜索： expandable panel under the top bar (full-width on phones,
+ * a right-side card on desktop) searching the current canvas's live
+ * nodes by title, body keywords, kind and status — trash never
+ * appears because the canvas query excludes it. Results recompute
+ * from the live node list, so adds/deletes/moves and canvas switches
+ * re-scope instantly. Picking a result locates + selects the node.
+ */
+function NodeSearchPanel({
+  nodes,
+  queueItemByNode,
+  canvasTitle,
+  selectedId,
+  onLocate,
+  onClose,
+}: {
+  nodes: CanvasNode[];
+  queueItemByNode: Map<number, QueueItem>;
+  canvasTitle: string;
+  selectedId: number | null;
+  onLocate: (node: CanvasNode) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<Kind | "all">("all");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const hits = useMemo(
+    () => searchNodes(nodes, queueItemByNode, query, kindFilter),
+    [nodes, queueItemByNode, query, kindFilter],
+  );
+  const shown = hits.slice(0, 60);
+  const kindCounts = useMemo(() => {
+    const counts = new Map<Kind, number>();
+    for (const node of nodes) counts.set(node.kind, (counts.get(node.kind) ?? 0) + 1);
+    return counts;
+  }, [nodes]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query, kindFilter]);
+
+  const pick = (hit: SearchHit | undefined) => {
+    if (hit) onLocate(hit.node);
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (shown.length === 0) return;
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const next = (activeIndex + delta + shown.length) % shown.length;
+      setActiveIndex(next);
+      listRef.current
+        ?.querySelector(`[data-search-index="${next}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      pick(shown[activeIndex] ?? shown[0]);
+    }
+  };
+
+  const renderHighlighted = (text: string) =>
+    highlightSegments(text, query).map((segment, i) =>
+      segment.hit ? (
+        <mark
+          key={i}
+          className="rounded-sm bg-[var(--amber)]/35 px-px text-inherit"
+        >
+          {segment.text}
+        </mark>
+      ) : (
+        <span key={i}>{segment.text}</span>
+      ),
+    );
+
+  return (
+    <div className="absolute inset-x-3 top-0 z-40 pt-safe sm:left-auto sm:right-3 sm:w-[400px]">
+      <section
+        aria-label="节点搜索"
+        className="mt-[62px] flex max-h-[72dvh] flex-col overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)]/97 shadow-2xl backdrop-blur"
+        onKeyDown={onKeyDown}
+      >
+        <div className="flex items-center gap-2 px-3.5 pb-2 pt-3.5">
+          <Search size={17} className="shrink-0 text-[var(--accent)]" aria-hidden />
+          <input
+            ref={inputRef}
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="搜索节点关键词"
+            placeholder="搜标题、正文、类型或状态，如：主角 / 视频段 / 未生成"
+            className="min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--dim)]"
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="清空搜索关键词"
+              onClick={() => {
+                setQuery("");
+                inputRef.current?.focus();
+              }}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)]"
+              style={{ minHeight: 32 }}
+            >
+              <X size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="关闭节点搜索面板"
+            onClick={onClose}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)]"
+            style={{ minHeight: 32 }}
+          >
+            <ChevronUp size={17} />
+          </button>
+        </div>
+        <div
+          className="flex gap-1.5 overflow-x-auto px-3.5 pb-2.5"
+          role="group"
+          aria-label="按节点类型筛选"
+        >
+          <button
+            type="button"
+            aria-pressed={kindFilter === "all"}
+            onClick={() => setKindFilter("all")}
+            className={`shrink-0 rounded-full border px-2.5 py-1 text-xs font-medium ${
+              kindFilter === "all"
+                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+                : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--dim)]"
+            }`}
+            style={{ minHeight: 30 }}
+          >
+            全部 {nodes.length}
+          </button>
+          {KIND_ORDER.map((kind) => (
+            <button
+              key={kind}
+              type="button"
+              aria-pressed={kindFilter === kind}
+              aria-label={`只看${KIND_LABEL[kind]}节点`}
+              onClick={() => setKindFilter(kindFilter === kind ? "all" : kind)}
+              className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
+                kindFilter === kind
+                  ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+                  : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--dim)]"
+              }`}
+              style={{ minHeight: 30 }}
+            >
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ background: MINIMAP_COLOR[kind] }}
+                aria-hidden
+              />
+              {KIND_LABEL[kind]} {kindCounts.get(kind) ?? 0}
+            </button>
+          ))}
+        </div>
+        <p className="border-t border-[var(--border)] px-3.5 py-2 text-xs text-[var(--dim)]" role="status">
+          {nodes.length === 0
+            ? `「${canvasTitle}」还没有节点`
+            : query.trim() || kindFilter !== "all"
+              ? `在「${canvasTitle}」中找到 ${hits.length} 个节点${hits.length > shown.length ? `，只显示前 ${shown.length} 个，缩小关键词看更多` : ""} · 回收站里的不出现`
+              : `「${canvasTitle}」共 ${nodes.length} 个节点，输入关键词或选类型筛选 · 回收站里的不出现`}
+        </p>
+        {hits.length === 0 ? (
+          <div className="px-5 py-8 text-center">
+            <p className="text-[15px] font-medium">没有找到匹配的节点</p>
+            <p className="mx-auto mt-1.5 max-w-[280px] text-sm leading-relaxed text-[var(--dim)]">
+              {nodes.length === 0
+                ? "这张画布是空的，先从下方添加节点，或切换到其他画布再搜。"
+                : "换个关键词试试，也可以搜类型（如「视频段」）或状态（如「未生成」「生成失败」），或清除下面的筛选。"}
+            </p>
+            {(query || kindFilter !== "all") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  setKindFilter("all");
+                  inputRef.current?.focus();
+                }}
+                className="mt-4 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2 text-sm font-medium"
+              >
+                清除关键词和类型筛选
+              </button>
+            )}
+          </div>
+        ) : (
+          <ul
+            ref={listRef}
+            aria-label="搜索结果"
+            className="min-h-0 flex-1 overflow-y-auto pb-2"
+          >
+            {shown.map((hit, index) => {
+              const { node } = hit;
+              const active = index === activeIndex;
+              return (
+                <li key={node.id}>
+                  <button
+                    type="button"
+                    data-search-index={index}
+                    aria-label={`定位到${KIND_LABEL[node.kind]}节点「${node.title || "未命名"}」，状态${hit.statusLabel}`}
+                    onClick={() => pick(hit)}
+                    onMouseEnter={() => setActiveIndex(index)}
+                    className={`block w-full px-3.5 py-2.5 text-left ${
+                      active ? "bg-[var(--surface-2)]" : ""
+                    } ${node.id === selectedId ? "shadow-[inset_3px_0_0_var(--accent)]" : ""}`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ background: MINIMAP_COLOR[node.kind] }}
+                        aria-hidden
+                      />
+                      <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--dim)]">
+                        {node.meta.isStitchedOutput ? "拼接成片" : KIND_LABEL[node.kind]}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
+                        {renderHighlighted(node.title || "未命名")}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium ${
+                          hit.statusLabel === "生成失败"
+                            ? "bg-[var(--accent)]/12 text-[var(--accent)]"
+                            : hit.statusLabel.includes("生成中") || hit.statusLabel === "排队中"
+                              ? "bg-[var(--cyan)]/15 text-[var(--cyan)]"
+                              : "bg-[var(--surface-2)] text-[var(--dim)]"
+                        }`}
+                      >
+                        {hit.statusLabel}
+                      </span>
+                      <Crosshair size={14} className="shrink-0 text-[var(--dim)]" aria-hidden />
+                    </span>
+                    <span className="mt-1 line-clamp-2 block pl-4 text-xs leading-relaxed text-[var(--dim)]">
+                      {renderHighlighted(hit.snippet)}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+/**
+ * 回收站： every soft-deleted node/edge/version/group/preset, newest
+ * first, with owning canvas and deletion time. Restore brings the item
+ * back exactly (an edge whose endpoint node is also here restores
+ * together with it, never dangling); 彻底删除 needs confirmation and is
+ * the only point media is really cleaned. Nothing auto-empties.
+ */
+function TrashManager({
+  items,
+  loading,
+  error,
+  onRetry,
+  onClose,
+  onRestore,
+  onPurge,
+}: {
+  items: TrashItem[];
+  loading: boolean;
+  error: boolean;
+  onRetry: () => void;
+  onClose: () => void;
+  onRestore: (item: TrashItem, restoreDependencies: boolean) => Promise<boolean>;
+  onPurge: (item: TrashItem) => Promise<boolean>;
+}) {
+  const [confirmPurgeId, setConfirmPurgeId] = useState<number | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
+
+  const run = async (item: TrashItem, action: () => Promise<boolean>) => {
+    if (busyId != null) return;
+    setBusyId(item.id);
+    try {
+      const ok = await action();
+      if (ok) setConfirmPurgeId(null);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div
+      className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 sm:items-center sm:p-6"
+      onClick={onClose}
+      role="presentation"
+    >
+      <section
+        aria-label="回收站"
+        className="max-h-[90%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display flex items-center gap-2 text-xl leading-snug">
+              <Trash2 size={19} className="text-[var(--accent)]" />
+              回收站
+              {items.length > 0 && (
+                <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs font-medium text-[var(--dim)]">
+                  {items.length} 项
+                </span>
+              )}
+            </h2>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              删除的节点、连线、单版结果、参考图组和预设模型先放这里，刷新或重开画布也能恢复原样。
+              不会自动清空；彻底删除后不能恢复，媒体文件到那时才真正清理。整张画布删除不进回收站，删了不可恢复。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭回收站"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {loading ? (
+          <p className="mt-4 flex items-center gap-2 text-sm text-[var(--dim)]">
+            <Loader2 size={15} className="animate-spin" /> 正在打开回收站…
+          </p>
+        ) : error ? (
+          <div className="mt-4">
+            <p role="alert" className="text-sm text-[var(--accent)]">
+              回收站没加载出来，里面的东西不受影响。
+            </p>
+            <button
+              type="button"
+              className="mt-2 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-semibold"
+              onClick={onRetry}
+            >
+              重新加载回收站
+            </button>
+          </div>
+        ) : items.length === 0 ? (
+          <p className="mt-4 rounded-2xl border border-dashed border-[var(--border)] px-4 py-5 text-center text-sm leading-relaxed text-[var(--dim)]">
+            回收站是空的。删除节点、连线、单版结果、参考图组或预设模型后，
+            会先出现在这里，可以撤销恢复。
+          </p>
+        ) : (
+          <ul className="mt-4 space-y-2 pb-safe" aria-label="回收站列表">
+            {items.map((item) => {
+              const busy = busyId === item.id;
+              const confirming = confirmPurgeId === item.id;
+              return (
+                <li
+                  key={item.id}
+                  className="rounded-2xl border border-[var(--border)] p-3.5"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
+                      {item.title}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--dim)]">
+                      {item.typeLabel}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                      {item.canvasTitle ?? "全部画布共用"}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                    {item.detail} · 删除于 {formatVersionTime(item.deletedAt)}
+                  </p>
+                  {item.dependencies.length > 0 && (
+                    <p className="mt-1.5 rounded-xl bg-[var(--amber)]/12 px-2.5 py-2 text-xs leading-relaxed text-[var(--amber)]">
+                      {item.kind === "edge"
+                        ? `端点节点${item.dependencies.map((d) => `「${d.title}」`).join("、")}也在回收站里。可以一并恢复节点和连线，或先在下面单独恢复节点；不会恢复出悬空连线。`
+                        : `所属节点${item.dependencies.map((d) => `「${d.title}」`).join("、")}也在回收站里。可以一并恢复节点和这一版，或先单独恢复节点。`}
+                    </p>
+                  )}
+                  {item.blockedReason && (
+                    <p className="mt-1.5 rounded-xl bg-[var(--accent)]/10 px-2.5 py-2 text-xs leading-relaxed text-[var(--accent)]">
+                      {item.blockedReason}
+                    </p>
+                  )}
+                  {confirming ? (
+                    <div className="mt-2.5 rounded-xl border border-[var(--accent)] bg-[var(--accent)]/8 p-3">
+                      <p className="text-sm leading-relaxed">
+                        彻底删除「{item.title}」？之后不能恢复
+                        {item.kind === "node"
+                          ? "，它的连线和全部版本历史一起删掉"
+                          : ""}
+                        ，它独占的媒体文件会真正清理。
+                      </p>
+                      <div className="mt-2.5 flex gap-2">
+                        <button
+                          type="button"
+                          aria-label={`确认彻底删除「${item.title}」`}
+                          disabled={busy}
+                          className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                          onClick={() => void run(item, () => onPurge(item))}
+                        >
+                          {busy ? (
+                            <Loader2 size={14} className="animate-spin" />
+                          ) : (
+                            <Trash2 size={14} />
+                          )}
+                          确认彻底删除
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="取消彻底删除"
+                          disabled={busy}
+                          className="rounded-full border border-[var(--border)] px-4 py-2.5 text-sm disabled:opacity-60"
+                          onClick={() => setConfirmPurgeId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-2.5 flex gap-2">
+                      <button
+                        type="button"
+                        aria-label={
+                          item.dependencies.length > 0
+                            ? `一并恢复「${item.title}」和它的节点`
+                            : `恢复「${item.title}」`
+                        }
+                        disabled={busy || !item.canRestore}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                        onClick={() =>
+                          void run(item, () =>
+                            onRestore(item, item.dependencies.length > 0),
+                          )
+                        }
+                      >
+                        {busy ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : (
+                          <Undo2 size={14} />
+                        )}
+                        {item.dependencies.length > 0 ? "一并恢复" : "恢复"}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`彻底删除「${item.title}」`}
+                        disabled={busy}
+                        className="flex items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3.5 py-2.5 text-sm font-medium text-[var(--accent)] disabled:opacity-60"
+                        onClick={() => setConfirmPurgeId(item.id)}
+                      >
+                        <Trash2 size={14} /> 彻底删除
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function formatCanvasDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function CanvasManager({
+  canvases,
+  currentId,
+  currentEmpty,
+  seedPending,
+  onSeed,
+  onSwitch,
+  onClose,
+  onNotice,
+}: {
+  canvases: CanvasInfo[];
+  currentId: number | null;
+  currentEmpty: boolean;
+  seedPending: boolean;
+  onSeed: () => void;
+  onSwitch: (id: number) => void;
+  onClose: () => void;
+  onNotice: NoticeFn;
+}) {
+  const queryClient = useQueryClient();
+  const invalidate = () => queryClient.invalidateQueries();
+  const [newTitle, setNewTitle] = useState("");
+  const [renamingId, setRenamingId] = useState<number | null>(null);
+  const [renameTitle, setRenameTitle] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const onError = (e: unknown) => onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+
+  const create = useMutation({
+    mutationFn: () => api.createCanvas({ title: newTitle.trim() }),
+    onSuccess: (r) => {
+      invalidate();
+      onSwitch(r.id);
+      onNotice(`已新建「${r.title}」，原来的画布都保存着，左上角可切换`);
+    },
+    onError,
+  });
+  const rename = useMutation({
+    mutationFn: (args: { id: number; title: string }) => api.renameCanvas(args),
+    onSuccess: () => {
+      invalidate();
+      setRenamingId(null);
+      onNotice("画布已改名并保存");
+    },
+    onError,
+  });
+  const duplicate = useMutation({
+    mutationFn: (id: number) => api.duplicateCanvas({ id }),
+    onSuccess: (r) => {
+      invalidate();
+      onSwitch(r.id);
+      onNotice(`已复制为「${r.title}」`);
+    },
+    onError,
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteCanvas({ id }),
+    onSuccess: (_r, id) => {
+      invalidate();
+      setConfirmDeleteId(null);
+      onNotice("画布已彻底删除，不可恢复");
+      if (id === currentId) {
+        const next = canvases.find((c) => c.id !== id);
+        if (next) onSwitch(next.id);
+        else onClose();
+      }
+    },
+    onError,
+  });
+
+  return (
+    <div
+      className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 sm:items-center sm:p-6"
+      onClick={onClose}
+      role="presentation"
+    >
+      <section
+        aria-label="我的画布"
+        className="max-h-[88%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-xl leading-snug">我的画布</h2>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              每张画布都自动保存在这个空间里，新建和切换都不会丢内容。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭画布列表"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="mt-4 flex gap-2">
+          <input
+            aria-label="新画布名称"
+            {...FIELDS.createCanvas.title}
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !create.isPending) create.mutate();
+            }}
+            placeholder="新画布名称（可不填）"
+            className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5 text-sm outline-none focus:border-[var(--accent)]"
+          />
+          <button
+            type="button"
+            disabled={create.isPending}
+            className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+            onClick={() => create.mutate()}
+          >
+            {create.isPending ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+            新建画布
+          </button>
+        </div>
+
+        <ul className="mt-4 space-y-2 pb-safe">
+          {canvases.map((c) => {
+            const isCurrent = c.id === currentId;
+            if (renamingId === c.id) {
+              return (
+                <li
+                  key={c.id}
+                  className="flex items-center gap-2 rounded-2xl border border-[var(--accent)] bg-[var(--surface-2)] p-2.5"
+                >
+                  <input
+                    aria-label={`画布「${c.title}」的新名称`}
+                    {...FIELDS.renameCanvas.title}
+                    value={renameTitle}
+                    autoFocus
+                    onChange={(e) => setRenameTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && renameTitle.trim()) {
+                        rename.mutate({ id: c.id, title: renameTitle.trim() });
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={rename.isPending || !renameTitle.trim()}
+                    className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                    onClick={() => rename.mutate({ id: c.id, title: renameTitle.trim() })}
+                  >
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-full border border-[var(--border)] px-3.5 py-2 text-sm"
+                    onClick={() => setRenamingId(null)}
+                  >
+                    取消
+                  </button>
+                </li>
+              );
+            }
+            if (confirmDeleteId === c.id) {
+              return (
+                <li
+                  key={c.id}
+                  className="rounded-2xl border border-[var(--accent)] bg-[var(--accent)]/8 p-3.5"
+                >
+                  <p className="text-sm leading-relaxed">
+                    删除「{c.title}」？这张画布上的 {c.nodeCount} 个节点、生成结果，
+                    以及回收站里属于这张画布的内容会一起彻底删掉，其他画布不受影响。
+                    整张画布删除不进回收站，删了不可恢复。
+                  </p>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="button"
+                      disabled={remove.isPending}
+                      className="flex-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                      onClick={() => remove.mutate(c.id)}
+                    >
+                      确认删除这张画布
+                    </button>
+                    <button
+                      type="button"
+                      className="flex-1 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm"
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </li>
+              );
+            }
+            return (
+              <li
+                key={c.id}
+                className={`flex items-center gap-1 rounded-2xl border p-2 pl-3.5 ${
+                  isCurrent
+                    ? "border-[var(--accent)] bg-[var(--surface-2)]"
+                    : "border-[var(--border)]"
+                }`}
+              >
+                <button
+                  type="button"
+                  aria-label={isCurrent ? `当前画布「${c.title}」` : `打开画布「${c.title}」`}
+                  className="min-w-0 flex-1 py-1 text-left"
+                  onClick={() => (isCurrent ? onClose() : onSwitch(c.id))}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="truncate text-[15px] font-medium">{c.title}</span>
+                    {isCurrent && (
+                      <span className="shrink-0 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-semibold text-[var(--on-accent)]">
+                        当前
+                      </span>
+                    )}
+                  </span>
+                  <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                    {c.nodeCount} 个节点 · {formatCanvasDate(c.updatedAt)} 修改
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`重命名画布「${c.title}」`}
+                  title="重命名"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                  onClick={() => {
+                    setRenamingId(c.id);
+                    setRenameTitle(c.title);
+                  }}
+                >
+                  <Pencil size={15} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`复制画布「${c.title}」`}
+                  title="复制整张画布"
+                  disabled={duplicate.isPending}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] disabled:opacity-60"
+                  onClick={() => duplicate.mutate(c.id)}
+                >
+                  <Copy size={15} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`删除画布「${c.title}」`}
+                  title={canvases.length <= 1 ? "至少保留一张画布" : "删除这张画布"}
+                  disabled={canvases.length <= 1}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)] disabled:opacity-35"
+                  onClick={() => setConfirmDeleteId(c.id)}
+                >
+                  <Trash2 size={15} />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+
+        {currentEmpty && (
+          <button
+            type="button"
+            disabled={seedPending}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full border border-[var(--border)] px-4 py-3 text-sm font-medium disabled:opacity-60"
+            onClick={onSeed}
+          >
+            <Sparkles size={15} /> 把创作线载入当前空白画布
+          </button>
+        )}
+      </section>
+    </div>
+  );
+}
+
+interface PresetDraft {
+  id: number | null;
+  name: string;
+  endpoint: string;
+  model: string;
+  apiKey: string;
+  clearApiKey: boolean;
+}
+
+/**
+ * Global preset image-model configurations, shared across canvases. The
+ * user enters their own endpoint / model / key here; nothing is wired
+ * into the built-in flow. A fresh manager opens on a template carrying
+ * the example model name, with endpoint and key left blank to fill in —
+ * an incomplete preset can be saved but cannot generate.
+ */
+function ImageModelPresetManager({
+  presets,
+  onClose,
+  onNotice,
+}: {
+  presets: ImageModelPreset[];
+  onClose: () => void;
+  onNotice: NoticeFn;
+}) {
+  const queryClient = useQueryClient();
+  const invalidate = () => queryClient.invalidateQueries();
+  const template = (): PresetDraft => ({
+    id: null,
+    name: "我的生图模型",
+    endpoint: "",
+    model: "",
+    apiKey: "",
+    clearApiKey: false,
+  });
+  const [draft, setDraft] = useState<PresetDraft | null>(() =>
+    presets.length === 0 ? template() : null,
+  );
+  const [formError, setFormError] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const onError = (e: unknown) => onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+  const editingPreset =
+    draft?.id != null ? presets.find((p) => p.id === draft.id) : undefined;
+
+  const save = useMutation({
+    mutationFn: async (d: PresetDraft) => {
+      if (d.id != null) {
+        return api.updateImageModelPreset({
+          id: d.id,
+          name: d.name.trim(),
+          endpoint: d.endpoint.trim(),
+          model: d.model.trim(),
+          apiKey: d.apiKey,
+          clearApiKey: d.clearApiKey,
+          protocol: "openai-chat-completions",
+        });
+      }
+      return api.createImageModelPreset({
+        name: d.name.trim(),
+        endpoint: d.endpoint.trim(),
+        model: d.model.trim(),
+        apiKey: d.apiKey,
+        protocol: "openai-chat-completions",
+      });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      setDraft(null);
+      setFormError("");
+      setShowKey(false);
+      onNotice(
+        r.preset.complete
+          ? `预设「${r.preset.name}」已保存，在图片节点的「生图模型」里选它就能生成`
+          : `预设「${r.preset.name}」已保存，但还没填完整（缺${r.preset.missingFields.join("、")}），补齐前不能用它生成`,
+      );
+    },
+    onError,
+  });
+  const duplicate = useMutation({
+    mutationFn: (id: number) => api.duplicateImageModelPreset({ id }),
+    onSuccess: (r) => {
+      invalidate();
+      onNotice(`已复制为「${r.preset.name}」（含已保存的 Key，可改名区分）`);
+    },
+    onError,
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteImageModelPreset({ id }),
+    onSuccess: (r) => {
+      invalidate();
+      setConfirmDeleteId(null);
+      onNotice(r.message, { trashId: r.trashId });
+    },
+    onError,
+  });
+
+  const submitDraft = () => {
+    if (!draft || save.isPending) return;
+    if (!draft.name.trim()) {
+      setFormError("配置名称不能为空，起个能认出来的名字");
+      return;
+    }
+    const endpoint = draft.endpoint.trim();
+    if (endpoint) {
+      let url: URL | null = null;
+      try {
+        url = new URL(endpoint);
+      } catch {
+        url = null;
+      }
+      if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+        setFormError("接口地址要填完整网址，如 https://你的域名/v1/chat/completions");
+        return;
+      }
+    }
+    setFormError("");
+    save.mutate(draft);
+  };
+
+  const inputClass =
+    "mt-1.5 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--accent)]";
+
+  return (
+    <div
+      className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 sm:items-center sm:p-6"
+      onClick={onClose}
+      role="presentation"
+    >
+      <section
+        aria-label="预设生图模型配置"
+        className="max-h-[90%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display flex items-center gap-2 text-xl leading-snug">
+              <Cpu size={19} className="text-[var(--accent)]" />
+              预设生图模型配置
+            </h2>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              录入你自己的生图接口，保存后在每个图片节点的「生图模型」里选择。
+              不选预设的节点仍走自带模型，原流程不变；预设跨画布共用。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭生图模型配置"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {draft ? (
+          <div className="mt-4 rounded-2xl border border-[var(--accent)]/50 bg-[var(--surface-2)]/60 p-4">
+            <p className="text-sm font-semibold">
+              {draft.id != null ? `编辑预设「${editingPreset?.name ?? draft.name}」` : "新增预设"}
+            </p>
+            {draft.id == null && presets.length === 0 && (
+              <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                已按你给的示例预填模型名，接口地址和 API Key 留空待你录入；
+                没填完整前不会调用这个接口生成。
+              </p>
+            )}
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-name">
+              配置名称
+            </label>
+            <input
+              id="preset-name"
+              {...FIELDS.createImageModelPreset.name}
+              value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              placeholder="如：我的生图接口"
+              className={inputClass}
+            />
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-endpoint">
+              接口完整地址
+            </label>
+            <input
+              id="preset-endpoint"
+              {...FIELDS.createImageModelPreset.endpoint}
+              value={draft.endpoint}
+              onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
+              placeholder="https://你的域名/v1/chat/completions"
+              inputMode="url"
+              autoCapitalize="off"
+              autoCorrect="off"
+              className={inputClass}
+            />
+            <p className="mt-1 px-1 text-xs leading-relaxed text-[var(--dim)]">
+              填完整地址；只填到 https://你的域名/v1 也会自动补 /chat/completions。
+            </p>
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-model">
+              模型名
+            </label>
+            <input
+              id="preset-model"
+              {...FIELDS.createImageModelPreset.model}
+              value={draft.model}
+              onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+              placeholder="如：your-image-model"
+              autoCapitalize="off"
+              autoCorrect="off"
+              className={inputClass}
+            />
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-protocol">
+              协议类型
+            </label>
+            <select
+              id="preset-protocol"
+              aria-label="协议类型"
+              value="openai-chat-completions"
+              onChange={() => undefined}
+              className={inputClass}
+            >
+              <option value="openai-chat-completions">
+                OpenAI 兼容 · POST /v1/chat/completions
+              </option>
+            </select>
+            <p className="mt-1 px-1 text-xs leading-relaxed text-[var(--dim)]">
+              文生图发纯文本 content；图生图发 text + image_url 数组，
+              参考图按连接顺序以 data URI 带入，锁定职责写在文字里。
+            </p>
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-api-key">
+              API Key
+            </label>
+            <div className="relative">
+              <input
+                id="preset-api-key"
+                {...FIELDS.createImageModelPreset.apiKey}
+                type={showKey ? "text" : "password"}
+                value={draft.apiKey}
+                onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
+                placeholder={
+                  editingPreset?.hasApiKey
+                    ? "已设置（••••••••），留空不修改"
+                    : "粘贴你的 API Key"
+                }
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                className={`${inputClass} pr-11`}
+              />
+              <button
+                type="button"
+                aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface)]"
+                style={{ minHeight: 32 }}
+                onClick={() => setShowKey((v) => !v)}
+              >
+                {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+            <p className="mt-1 px-1 text-xs leading-relaxed text-[var(--dim)]">
+              Key 只保存在这个空间的服务端，保存后只显示已设置/掩码，不回显完整内容；
+              生成请求由服务端带 Authorization: Bearer 发出。
+            </p>
+            {editingPreset?.hasApiKey && (
+              <label className="mt-2 flex items-center gap-2 text-sm text-[var(--dim)]">
+                <input
+                  type="checkbox"
+                  checked={draft.clearApiKey}
+                  onChange={(e) => setDraft({ ...draft, clearApiKey: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                清除已保存的 API Key
+              </label>
+            )}
+            {formError && (
+              <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm text-[var(--accent)]">
+                {formError}
+              </p>
+            )}
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                disabled={save.isPending}
+                onClick={submitDraft}
+                className="flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+              >
+                {save.isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
+                {draft.id != null ? "保存修改" : "保存预设"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(null);
+                  setFormError("");
+                  setShowKey(false);
+                }}
+                className="rounded-full border border-[var(--border)] px-5 py-3 text-sm"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setDraft({ ...template(), name: "" })}
+            className="mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)]"
+          >
+            <Plus size={16} /> 新增预设
+          </button>
+        )}
+
+        {presets.length === 0 && !draft && (
+          <p className="mt-4 px-1 text-sm leading-relaxed text-[var(--dim)]">
+            还没有预设。点「新增预设」录入你的接口地址、模型名和 API Key，
+            保存后就能在图片节点里选它生成；不录入也不影响自带生成。
+          </p>
+        )}
+
+        <ul className="mt-4 space-y-2 pb-safe">
+          {presets.map((preset) => {
+            if (confirmDeleteId === preset.id) {
+              return (
+                <li
+                  key={preset.id}
+                  className="rounded-2xl border border-[var(--accent)] bg-[var(--accent)]/8 p-3.5"
+                >
+                  <p className="text-sm leading-relaxed">
+                    删除预设「{preset.name}」？用它的图片节点会回到自带模型，
+                    节点和已有图片不受影响。删除后进回收站，可撤销恢复预设，
+                    并重新选回没有改过模型的节点。
+                  </p>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="button"
+                      disabled={remove.isPending}
+                      className="flex-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                      onClick={() => remove.mutate(preset.id)}
+                    >
+                      确认删除这个预设
+                    </button>
+                    <button
+                      type="button"
+                      className="flex-1 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm"
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </li>
+              );
+            }
+            return (
+              <li key={preset.id} className="rounded-2xl border border-[var(--border)] p-3.5">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
+                    {preset.name}
+                  </span>
+                  {preset.complete ? (
+                    <span className="shrink-0 rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--cyan)]">
+                      可生成
+                    </span>
+                  ) : (
+                    <span className="shrink-0 rounded-full bg-[var(--amber)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--amber)]">
+                      未填完整 · 缺{preset.missingFields.join("、")}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1.5 break-all text-xs leading-relaxed text-[var(--dim)]">
+                  模型：{preset.model || "未填模型名"}
+                  <br />
+                  接口：{preset.endpoint || "未填接口地址"}
+                  <br />
+                  协议：OpenAI 兼容 · POST /v1/chat/completions
+                  <br />
+                  API Key：{preset.hasApiKey ? `已设置 ${preset.apiKeyMasked ?? "••••••••"}` : "未设置"}
+                </p>
+                <div className="mt-2.5 flex gap-2">
+                  <button
+                    type="button"
+                    aria-label={`编辑预设「${preset.name}」`}
+                    onClick={() => {
+                      setDraft({
+                        id: preset.id,
+                        name: preset.name,
+                        endpoint: preset.endpoint,
+                        model: preset.model,
+                        apiKey: "",
+                        clearApiKey: false,
+                      });
+                      setFormError("");
+                      setShowKey(false);
+                    }}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm hover:bg-[var(--surface-2)]"
+                  >
+                    <Pencil size={14} /> 编辑
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`复制预设「${preset.name}」`}
+                    disabled={duplicate.isPending}
+                    onClick={() => duplicate.mutate(preset.id)}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm hover:bg-[var(--surface-2)] disabled:opacity-60"
+                  >
+                    <Copy size={14} /> 复制
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除预设「${preset.name}」`}
+                    onClick={() => setConfirmDeleteId(preset.id)}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm text-[var(--accent)] hover:bg-[var(--surface-2)]"
+                  >
+                    <Trash2 size={14} /> 删除
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+    </div>
+  );
+}
+
+function RefThumb({
+  mediaUrl,
+  missing,
+  title,
+}: {
+  mediaUrl: string | null;
+  missing?: boolean;
+  title: string;
+}) {
+  if (mediaUrl) {
+    return (
+      <img
+        src={mediaUrl}
+        alt=""
+        className="h-11 w-11 shrink-0 rounded-lg border border-[var(--border)] object-cover"
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden
+      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-dashed ${
+        missing
+          ? "border-[var(--accent)]/60 text-[var(--accent)]"
+          : "border-[var(--border)] text-[var(--dim)]"
+      } bg-[var(--surface-2)]`}
+      title={title}
+    >
+      {missing ? <AlertTriangle size={17} /> : <Images size={17} />}
+    </span>
+  );
+}
+
+/**
+ * 参考图组管理 for the current canvas: create / rename / delete groups
+ * and edit each group's ordered members. Every change saves at once.
+ * Deleting a group removes only the group definition — reference nodes
+ * and existing links stay. A member whose reference node was deleted
+ * stays listed as missing until removed here; applying skips it.
+ */
+function ReferenceGroupManager({
+  canvasId,
+  canvasTitle,
+  groups,
+  nodes,
+  onClose,
+  onNotice,
+  onSelectNode,
+}: {
+  canvasId: number;
+  canvasTitle: string;
+  groups: ReferenceGroup[];
+  nodes: CanvasNode[];
+  onClose: () => void;
+  onNotice: NoticeFn;
+  onSelectNode: (id: number) => void;
+}) {
+  const queryClient = useQueryClient();
+  const invalidate = () => queryClient.invalidateQueries();
+  const [selectedId, setSelectedId] = useState<number | null>(groups[0]?.id ?? null);
+  const [newTitle, setNewTitle] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameTitle, setRenameTitle] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const onError = (e: unknown) =>
+    onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+
+  const selected = groups.find((g) => g.id === selectedId) ?? groups[0];
+  useEffect(() => {
+    if (selected && selected.id !== selectedId) setSelectedId(selected.id);
+    if (!selected && selectedId != null) setSelectedId(null);
+  }, [selected, selectedId]);
+
+  const create = useMutation({
+    mutationFn: () =>
+      api.createReferenceGroup({
+        canvasId,
+        title: newTitle.trim(),
+        memberNodeIds: [],
+      }),
+    onSuccess: (r) => {
+      invalidate();
+      setSelectedId(r.group.id);
+      setNewTitle("");
+      setRenaming(false);
+      setConfirmDelete(false);
+      onNotice(`已新建参考图组「${r.group.title}」，在下面添加参考图并排好顺序`);
+    },
+    onError,
+  });
+  const rename = useMutation({
+    mutationFn: (args: { groupId: number; title: string }) =>
+      api.renameReferenceGroup(args),
+    onSuccess: () => {
+      invalidate();
+      setRenaming(false);
+      onNotice("参考图组已改名并保存");
+    },
+    onError,
+  });
+  const remove = useMutation({
+    mutationFn: (groupId: number) => api.deleteReferenceGroup({ groupId }),
+    onSuccess: (r) => {
+      invalidate();
+      setConfirmDelete(false);
+      setRenaming(false);
+      onNotice(r.message, { trashId: r.trashId });
+    },
+    onError,
+  });
+  const updateMembers = useMutation({
+    mutationFn: (args: { groupId: number; memberNodeIds: number[]; message: string }) =>
+      api.updateReferenceGroupMembers({
+        groupId: args.groupId,
+        memberNodeIds: args.memberNodeIds,
+      }),
+    onSuccess: (_r, vars) => {
+      invalidate();
+      onNotice(vars.message);
+    },
+    onError,
+  });
+  const busy =
+    create.isPending || rename.isPending || remove.isPending || updateMembers.isPending;
+
+  const memberIds = selected?.members.map((m) => m.nodeId) ?? [];
+  const candidates = nodes.filter(
+    (n) => n.kind === "reference" && !memberIds.includes(n.id),
+  );
+  const moveMember = (index: number, delta: -1 | 1) => {
+    if (!selected) return;
+    const next = [...memberIds];
+    const target = index + delta;
+    if (target < 0 || target >= next.length) return;
+    const [moved] = next.splice(index, 1);
+    if (moved == null) return;
+    next.splice(target, 0, moved);
+    const member = selected.members[index];
+    updateMembers.mutate({
+      groupId: selected.id,
+      memberNodeIds: next,
+      message: `「${member?.title ?? "参考图"}」已${delta < 0 ? "上移" : "下移"}到组内第${target + 1}张`,
+    });
+  };
+
+  return (
+    <div
+      className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 sm:items-center sm:p-6"
+      onClick={onClose}
+      role="presentation"
+    >
+      <section
+        aria-label="参考图组管理"
+        className="max-h-[92%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display flex items-center gap-2 text-xl leading-snug">
+              <Images size={19} className="text-[var(--amber)]" />
+              参考图组
+            </h2>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              把人物、服装、背景这类要始终一致的参考图按固定顺序存成一组，
+              在图片/视频节点面板里一键套用，图1、图2、图3和锁定职责每次都一样。
+              组按画布保存，当前是「{canvasTitle}」。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭参考图组管理"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="mt-4 flex gap-2">
+          <input
+            aria-label="新参考图组名称"
+            {...FIELDS.createReferenceGroup.title}
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !create.isPending) create.mutate();
+            }}
+            placeholder="新组名称，如：人物服装背景三视图"
+            className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5 text-sm outline-none focus:border-[var(--amber)]"
+          />
+          <button
+            type="button"
+            disabled={create.isPending}
+            className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--amber)] px-4 py-2.5 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+            onClick={() => create.mutate()}
+          >
+            {create.isPending ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+            新建参考图组
+          </button>
+        </div>
+
+        {groups.length === 0 ? (
+          <p className="mt-4 rounded-2xl border border-dashed border-[var(--border)] px-4 py-4 text-sm leading-relaxed text-[var(--dim)]">
+            这张画布还没有参考图组。上面起个名字新建一组，再把参考图按顺序加进来；
+            或者打开一个已经连好参考图的图片/视频节点，用「把当前参考图存为参考图组」一键存组。
+          </p>
+        ) : (
+          <ul className="mt-4 space-y-2" aria-label="参考图组列表">
+            {groups.map((group) => {
+              const missing = group.members.filter((m) => !m.exists).length;
+              const isSelected = selected?.id === group.id;
+              return (
+                <li key={group.id}>
+                  <button
+                    type="button"
+                    aria-label={`编辑参考图组「${group.title}」`}
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      setSelectedId(group.id);
+                      setRenaming(false);
+                      setConfirmDelete(false);
+                    }}
+                    className={`w-full rounded-2xl border p-3.5 text-left ${
+                      isSelected
+                        ? "border-[var(--amber)] bg-[var(--surface-2)]"
+                        : "border-[var(--border)] hover:bg-[var(--surface-2)]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
+                        {group.title}
+                      </span>
+                      <span className="shrink-0 rounded-full bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                        {group.members.length} 张
+                      </span>
+                      {missing > 0 && (
+                        <span className="shrink-0 rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+                          {missing} 张已删除（回收站可恢复）
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-1 block truncate text-xs text-[var(--dim)]">
+                      {group.members.length
+                        ? group.members
+                            .map((m, i) => `图${i + 1} ${m.title}（${m.role}）${m.exists ? "" : "·缺失"}`)
+                            .join(" → ")
+                        : "还没有成员，点开添加参考图"}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {selected && (
+          <div className="mt-4 rounded-2xl border border-[var(--border)] p-4">
+            {renaming ? (
+              <div className="flex gap-2">
+                <input
+                  aria-label={`参考图组「${selected.title}」的新名称`}
+                  {...FIELDS.renameReferenceGroup.title}
+                  value={renameTitle}
+                  autoFocus
+                  onChange={(e) => setRenameTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && renameTitle.trim()) {
+                      rename.mutate({ groupId: selected.id, title: renameTitle.trim() });
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm outline-none focus:border-[var(--amber)]"
+                />
+                <button
+                  type="button"
+                  disabled={rename.isPending || !renameTitle.trim()}
+                  className="shrink-0 rounded-full bg-[var(--amber)] px-3.5 py-2 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+                  onClick={() =>
+                    rename.mutate({ groupId: selected.id, title: renameTitle.trim() })
+                  }
+                >
+                  保存名称
+                </button>
+                <button
+                  type="button"
+                  className="shrink-0 rounded-full border border-[var(--border)] px-3.5 py-2 text-sm"
+                  onClick={() => setRenaming(false)}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <h3 className="font-display min-w-0 flex-1 truncate text-base">
+                  {selected.title}
+                </h3>
+                <button
+                  type="button"
+                  aria-label={`重命名参考图组「${selected.title}」`}
+                  className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-2)]"
+                  onClick={() => {
+                    setRenameTitle(selected.title);
+                    setRenaming(true);
+                  }}
+                >
+                  <Pencil size={13} /> 重命名
+                </button>
+                <button
+                  type="button"
+                  aria-label={`删除参考图组「${selected.title}」`}
+                  className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--surface-2)]"
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  <Trash2 size={13} /> 删除组
+                </button>
+              </div>
+            )}
+
+            {confirmDelete && (
+              <div className="mt-3 rounded-xl border border-[var(--accent)] bg-[var(--accent)]/8 p-3.5">
+                <p className="text-sm leading-relaxed">
+                  删除参考图组「{selected.title}」？只删组定义，参考图节点和所有已有连线都不动。
+                  删除后进回收站，可撤销恢复组和成员顺序。
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={remove.isPending}
+                    className="flex-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                    onClick={() => remove.mutate(selected.id)}
+                  >
+                    确认删除这个组
+                  </button>
+                  <button
+                    type="button"
+                    className="flex-1 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm"
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <p className="mt-3 text-xs font-medium text-[var(--dim)]">
+              组内顺序（套用时就是图1、图2、图3）
+            </p>
+            {selected.members.length === 0 ? (
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+                还没有成员，从下面添加这张画布的参考图。
+              </p>
+            ) : (
+              <ul className="mt-1.5 space-y-1.5">
+                {selected.members.map((member, i) => (
+                  <li
+                    key={member.id}
+                    className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 ${
+                      member.exists
+                        ? "border-[var(--border)]"
+                        : "border-[var(--accent)]/50 bg-[var(--accent)]/5"
+                    }`}
+                  >
+                    <RefThumb
+                      mediaUrl={member.mediaUrl}
+                      missing={!member.exists}
+                      title={member.title}
+                    />
+                    <span className="shrink-0 text-xs text-[var(--dim)]">图{i + 1}</span>
+                    <span className="min-w-0 flex-1">
+                      {member.exists ? (
+                        <button
+                          type="button"
+                          aria-label={`打开参考图「${member.title}」`}
+                          className="block max-w-full truncate text-left text-sm font-medium"
+                          onClick={() => onSelectNode(member.nodeId)}
+                        >
+                          {member.title}
+                        </button>
+                      ) : (
+                        <span className="block truncate text-sm font-medium text-[var(--accent)]">
+                          {member.title}（已删除 · 缺失）
+                        </span>
+                      )}
+                      <span className="mt-0.5 flex flex-wrap gap-1 text-[11px] text-[var(--dim)]">
+                        <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5">
+                          {member.role}
+                        </span>
+                        {member.exists && member.kind === "image" && (
+                          <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5">
+                            图片节点
+                          </span>
+                        )}
+                        {member.exists && !member.hasImage && (
+                          <span className="rounded-full bg-[var(--amber)]/15 px-1.5 py-0.5 font-semibold text-[var(--amber)]">
+                            还没图
+                          </span>
+                        )}
+                        {!member.exists && (
+                          <span>套用时跳过这一张</span>
+                        )}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`上移组内参考图「${member.title}」`}
+                      disabled={busy || i === 0}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] disabled:opacity-35"
+                      onClick={() => moveMember(i, -1)}
+                    >
+                      <ArrowUp size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`下移组内参考图「${member.title}」`}
+                      disabled={busy || i === selected.members.length - 1}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] disabled:opacity-35"
+                      onClick={() => moveMember(i, 1)}
+                    >
+                      <ArrowDown size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`从组里移除「${member.title}」`}
+                      disabled={busy}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-[var(--accent)] disabled:opacity-35"
+                      onClick={() =>
+                        updateMembers.mutate({
+                          groupId: selected.id,
+                          memberNodeIds: memberIds.filter((id) => id !== member.nodeId),
+                          message: `已从「${selected.title}」移除「${member.title}」，参考图节点本身没动`,
+                        })
+                      }
+                    >
+                      <X size={15} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <p className="mt-4 text-xs font-medium text-[var(--dim)]">
+              添加本画布的参考图（加到组内末尾，再用上移/下移排顺序）
+            </p>
+            {candidates.length === 0 ? (
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+                {nodes.some((n) => n.kind === "reference")
+                  ? "这张画布的参考图都已经在这个组里了。"
+                  : "这张画布还没有参考图节点，先在画布下方添加参考图并上传图片。"}
+              </p>
+            ) : (
+              <ul className="mt-1.5 space-y-1.5 pb-safe">
+                {candidates.map((candidate) => (
+                  <li
+                    key={candidate.id}
+                    className="flex items-center gap-2 rounded-xl border border-[var(--border)] px-2.5 py-2"
+                  >
+                    <RefThumb mediaUrl={candidate.mediaUrl} title={candidate.title} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">
+                        {candidate.title || "参考图"}
+                      </span>
+                      <span className="mt-0.5 flex flex-wrap gap-1 text-[11px] text-[var(--dim)]">
+                        <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5">
+                          {candidate.meta.role || "自由参考"}
+                        </span>
+                        {!candidate.mediaUrl && (
+                          <span className="rounded-full bg-[var(--amber)]/15 px-1.5 py-0.5 font-semibold text-[var(--amber)]">
+                            还没图
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`把「${candidate.title || "参考图"}」加入参考图组「${selected.title}」`}
+                      disabled={busy}
+                      className="flex shrink-0 items-center gap-1 rounded-full bg-[var(--amber)] px-3 py-1.5 text-xs font-semibold text-[#241a08] disabled:opacity-60"
+                      onClick={() =>
+                        updateMembers.mutate({
+                          groupId: selected.id,
+                          memberNodeIds: [...memberIds, candidate.id],
+                          message: `已把「${candidate.title || "参考图"}」加入「${selected.title}」第${memberIds.length + 1}张`,
+                        })
+                      }
+                    >
+                      <Plus size={13} /> 加入组
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+type ApplyGroupResult = ApiResponse<typeof api, "applyReferenceGroup">;
+
+/**
+ * Image/video panel section: the linked references in 图1、图2、图3
+ * order with up/down reordering (persisted, and the exact order
+ * generation sends), one-click 参考图组 application, and saving the
+ * current linked set as a group. Applying keeps group-external
+ * first/tail frames in front and other external references after the
+ * group; the result box states the final order explicitly.
+ */
+function ReferenceOrderSection({
+  node,
+  incoming,
+  referenceGroups,
+  onSelectNode,
+  onNotice,
+  onOpenReferenceGroups,
+}: {
+  node: CanvasNode;
+  incoming: { edge: CanvasEdge; from: CanvasNode }[];
+  referenceGroups: ReferenceGroup[];
+  onSelectNode: (id: number) => void;
+  onNotice: NoticeFn;
+  onOpenReferenceGroups: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const linkedRefs = incoming.filter(
+    (r) => r.from.kind === "reference" || r.from.kind === "image",
+  );
+  const otherIncoming = incoming.filter(
+    (r) => r.from.kind !== "reference" && r.from.kind !== "image",
+  );
+  const [selectedGroupId, setSelectedGroupId] = useState<number | null>(
+    referenceGroups[0]?.id ?? null,
+  );
+  const selectedGroup =
+    referenceGroups.find((g) => g.id === selectedGroupId) ?? referenceGroups[0];
+  useEffect(() => {
+    if (selectedGroup && selectedGroup.id !== selectedGroupId) {
+      setSelectedGroupId(selectedGroup.id);
+    }
+  }, [selectedGroup, selectedGroupId]);
+  const [saveTitle, setSaveTitle] = useState(
+    () => `${node.title || (node.kind === "video" ? "视频段" : "图片")} · 参考图组`.slice(0, 80),
+  );
+  const [saveError, setSaveError] = useState("");
+  const [applyResult, setApplyResult] = useState<ApplyGroupResult | null>(null);
+  const onError = (e: unknown) =>
+    onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+
+  const reorder = useMutation({
+    mutationFn: (edgeIds: number[]) =>
+      api.reorderIncomingReferences({ nodeId: node.id, edgeIds }),
+    onMutate: async (edgeIds) => {
+      const key = ["canvas", node.canvasId] as const;
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<CanvasData>(key);
+      if (previous) {
+        // Mirror the server's slot assignment so numbering updates at
+        // once and matches what generation will send.
+        const refIds = new Set(
+          previous.edges
+            .filter((e) => e.toId === node.id)
+            .filter((e) => {
+              const from = previous.nodes.find((n) => n.id === e.fromId);
+              return from?.kind === "reference" || from?.kind === "image";
+            })
+            .map((e) => e.id),
+        );
+        const slots = previous.edges
+          .filter((e) => refIds.has(e.id))
+          .map((e) => e.sortOrder)
+          .sort((a, b) => a - b);
+        const slotByEdge = new Map(edgeIds.map((id, i) => [id, slots[i] ?? i]));
+        queryClient.setQueryData<CanvasData>(key, {
+          ...previous,
+          edges: previous.edges.map((e) =>
+            slotByEdge.has(e.id) ? { ...e, sortOrder: slotByEdge.get(e.id) ?? e.sortOrder } : e,
+          ),
+        });
+      }
+      return { previous };
+    },
+    onSuccess: (r) => {
+      onNotice(
+        `参考图顺序已保存：${r.order.map((o) => `图${o.figureIndex}「${o.title}」${o.role}`).join("、")}`,
+      );
+    },
+    onError: (e, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["canvas", node.canvasId], context.previous);
+      }
+      onError(e);
+    },
+    onSettled: () => queryClient.invalidateQueries(),
+  });
+  const moveRef = (index: number, delta: -1 | 1) => {
+    const ids = linkedRefs.map((r) => r.edge.id);
+    const target = index + delta;
+    if (target < 0 || target >= ids.length) return;
+    const [moved] = ids.splice(index, 1);
+    if (moved == null) return;
+    ids.splice(target, 0, moved);
+    setApplyResult(null);
+    reorder.mutate(ids);
+  };
+
+  const apply = useMutation({
+    mutationFn: (groupId: number) =>
+      api.applyReferenceGroup({ nodeId: node.id, groupId }),
+    onSuccess: (r) => {
+      queryClient.invalidateQueries();
+      setApplyResult(r);
+      const skipped = r.skippedMissing.length
+        ? `；跳过已删除的${r.skippedMissing.map((m) => `「${m.title}」`).join("、")}`
+        : "";
+      onNotice(
+        `已套用参考图组「${r.groupTitle}」：${r.finalOrder
+          .map((o) => `图${o.figureIndex}「${o.title}」${o.role}`)
+          .join("、")}${skipped}`,
+      );
+    },
+    onError,
+  });
+  const saveGroup = useMutation({
+    mutationFn: () =>
+      api.saveReferenceGroupFromNode({ nodeId: node.id, title: saveTitle.trim() }),
+    onSuccess: (r) => {
+      queryClient.invalidateQueries();
+      setSelectedGroupId(r.group.id);
+      setSaveError("");
+      onNotice(
+        `已存为参考图组「${r.group.title}」：${r.group.members
+          .map((m, i) => `图${i + 1}「${m.title}」${m.role}`)
+          .join("、")}。新建图片/视频节点后在面板里一键套用即可`,
+      );
+    },
+    onError,
+  });
+
+  const usableMembers = selectedGroup?.members.filter((m) => m.exists) ?? [];
+  const missingMembers = selectedGroup?.members.filter((m) => !m.exists) ?? [];
+
+  return (
+    <div className="mt-4 rounded-2xl border border-[var(--border)] p-3.5">
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <Images size={15} className="shrink-0 text-[var(--amber)]" />
+        连入参考图顺序（图1、图2、图3就是生成顺序）
+      </p>
+      {linkedRefs.length === 0 ? (
+        <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+          还没有连入参考图。手动连线会排到末尾；也可以在下面一键套用参考图组，
+          人物、服装、背景按固定顺序和职责连好。
+        </p>
+      ) : (
+        <>
+          <ul className="mt-2 space-y-1.5">
+            {linkedRefs.map(({ edge, from }, i) => (
+              <li
+                key={edge.id}
+                className="flex items-center gap-2 rounded-xl border border-[var(--border)] px-2.5 py-2"
+              >
+                <RefThumb mediaUrl={from.mediaUrl} title={from.title} />
+                <span className="shrink-0 text-xs font-semibold text-[var(--dim)]">
+                  图{i + 1}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    aria-label={`打开参考图「${from.title || "参考图"}」`}
+                    className="block max-w-full truncate text-left text-sm font-medium"
+                    onClick={() => onSelectNode(from.id)}
+                  >
+                    {from.title || "参考图"}
+                  </button>
+                  <span className="mt-0.5 flex flex-wrap gap-1 text-[11px] text-[var(--dim)]">
+                    <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5">
+                      {refRoleOf(edge, from)}
+                    </span>
+                    {!from.mediaUrl && (
+                      <span className="rounded-full bg-[var(--amber)]/15 px-1.5 py-0.5 font-semibold text-[var(--amber)]">
+                        还没图
+                      </span>
+                    )}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  aria-label={`上移参考图「${from.title || "参考图"}」`}
+                  disabled={reorder.isPending || i === 0}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] disabled:opacity-35"
+                  onClick={() => moveRef(i, -1)}
+                >
+                  <ArrowUp size={15} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`下移参考图「${from.title || "参考图"}」`}
+                  disabled={reorder.isPending || i === linkedRefs.length - 1}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] disabled:opacity-35"
+                  onClick={() => moveRef(i, 1)}
+                >
+                  <ArrowDown size={15} />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+            上移/下移立即保存，编号马上更新；复制完整提示词、文生图忽略提醒、图生图和视频生成都按这个顺序。
+          </p>
+        </>
+      )}
+
+      {otherIncoming.length > 0 && (
+        <p className="mt-2 px-1 text-xs leading-relaxed text-[var(--dim)]">
+          其它连入：
+          {otherIncoming
+            .map(
+              ({ from }) =>
+                `${from.kind === "video" ? "上一段" : from.kind === "prompt" ? "提示词" : KIND_LABEL[from.kind]}「${from.title || KIND_LABEL[from.kind]}」`,
+            )
+            .join("、")}
+          （不占图号）
+        </p>
+      )}
+
+      <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <p className="text-xs font-medium text-[var(--dim)]">套用参考图组</p>
+        {referenceGroups.length === 0 ? (
+          <>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+              这张画布还没有参考图组。把当前连好的参考图存成一组，
+              或去管理里新建一组、按顺序添加参考图。
+            </p>
+            <button
+              type="button"
+              onClick={onOpenReferenceGroups}
+              className="mt-2 flex items-center gap-1.5 rounded-full border border-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[var(--amber)]"
+            >
+              <Images size={13} /> 打开参考图组管理
+            </button>
+          </>
+        ) : (
+          <>
+            <div className="mt-1.5 flex gap-2">
+              <select
+                aria-label="选择要套用的参考图组"
+                value={selectedGroup ? String(selectedGroup.id) : ""}
+                onChange={(e) => {
+                  setSelectedGroupId(Number(e.target.value));
+                  setApplyResult(null);
+                }}
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--amber)]"
+              >
+                {referenceGroups.map((group) => (
+                  <option key={group.id} value={String(group.id)}>
+                    {group.title}（{group.members.filter((m) => m.exists).length} 张可用
+                    {group.members.some((m) => !m.exists)
+                      ? `，${group.members.filter((m) => !m.exists).length} 张已删除`
+                      : ""}
+                    ）
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                aria-label={
+                  selectedGroup
+                    ? `一键套用参考图组「${selectedGroup.title}」到这个节点`
+                    : "一键套用参考图组"
+                }
+                disabled={apply.isPending || !selectedGroup || usableMembers.length === 0}
+                className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--amber)] px-3.5 py-2.5 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+                onClick={() => selectedGroup && apply.mutate(selectedGroup.id)}
+              >
+                {apply.isPending ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <Images size={15} />
+                )}
+                {apply.isPending ? "套用中…" : "一键套用"}
+              </button>
+            </div>
+            {selectedGroup && (
+              <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+                组内顺序：
+                {selectedGroup.members.length
+                  ? selectedGroup.members
+                      .map(
+                        (m, i) =>
+                          `图${i + 1}「${m.title}」${m.role}${m.exists ? (m.hasImage ? "" : "（还没图）") : "（已删除，套用时跳过）"}`,
+                      )
+                      .join(" → ")
+                  : "这个组还没有成员，先去管理里添加。"}
+                。已连的同一张不重复连线，只调整到组内顺序；组外首帧/尾帧保留在最前，
+                其它组外参考图保留在组后。
+              </p>
+            )}
+            {selectedGroup && usableMembers.length === 0 && selectedGroup.members.length > 0 && (
+              <p role="alert" className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--accent)]">
+                这个组里的参考图都已删除（
+                {missingMembers.map((m) => `「${m.title}」`).join("、")}），先去管理里补参考图再套用。
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={onOpenReferenceGroups}
+              className="mt-1.5 px-1 text-xs font-medium text-[var(--amber)] underline underline-offset-2"
+            >
+              管理参考图组（新建 / 改顺序 / 删除）
+            </button>
+          </>
+        )}
+
+        {applyResult && (
+          <div
+            role="status"
+            className="mt-2.5 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3 py-2.5"
+          >
+            <p className="text-xs font-semibold text-[var(--cyan)]">
+              已套用「{applyResult.groupTitle}」，现在的顺序：
+            </p>
+            <ul className="mt-1 space-y-0.5 text-xs leading-relaxed">
+              {applyResult.finalOrder.map((o) => (
+                <li key={o.nodeId}>
+                  图{o.figureIndex}「{o.title}」{o.role}
+                  {o.source === "frame"
+                    ? "（组外首帧/尾帧，保留在最前）"
+                    : o.source === "other"
+                      ? "（原有组外参考，保留在组后）"
+                      : applyResult.applied.find((a) => a.nodeId === o.nodeId)?.created
+                        ? "（新连上）"
+                        : "（原本已连，未重复连线）"}
+                  {!o.hasImage && " · 还没图"}
+                </li>
+              ))}
+            </ul>
+            {applyResult.skippedMissing.length > 0 && (
+              <p className="mt-1 text-xs leading-relaxed text-[var(--accent)]">
+                跳过已删除的参考图：
+                {applyResult.skippedMissing.map((m) => `「${m.title}」`).join("、")}。
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <p className="text-xs font-medium text-[var(--dim)]">
+          把当前参考图存为参考图组
+        </p>
+        <div className="mt-1.5 flex gap-2">
+          <input
+            aria-label="新参考图组名称"
+            {...FIELDS.saveReferenceGroupFromNode.title}
+            value={saveTitle}
+            onChange={(e) => {
+              setSaveTitle(e.target.value);
+              setSaveError("");
+            }}
+            placeholder="如：人物服装背景三视图"
+            className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--amber)]"
+          />
+          <button
+            type="button"
+            aria-label="把当前参考图存为参考图组"
+            disabled={saveGroup.isPending || linkedRefs.length === 0}
+            className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--amber)] px-3.5 py-2.5 text-sm font-semibold text-[var(--amber)] disabled:opacity-60"
+            onClick={() => {
+              if (!saveTitle.trim()) {
+                setSaveError("给这个参考图组起个名字，再保存");
+                return;
+              }
+              saveGroup.mutate();
+            }}
+          >
+            {saveGroup.isPending ? (
+              <Loader2 size={15} className="animate-spin" />
+            ) : (
+              <Plus size={15} />
+            )}
+            存为参考图组
+          </button>
+        </div>
+        {saveError && (
+          <p role="alert" className="mt-1.5 px-1 text-xs text-[var(--accent)]">
+            {saveError}
+          </p>
+        )}
+        <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+          {linkedRefs.length
+            ? `按当前顺序存：${linkedRefs.map((r, i) => `图${i + 1}「${r.from.title || "参考图"}」${refRoleOf(r.edge, r.from)}`).join("、")}。`
+            : "先连入参考图（或套用一个组），就能把当前这组顺序存下来。"}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function AddButton({
+  label,
+  icon,
+  onClick,
+}: {
+  label: string;
+  icon: React.ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={`添加${label}节点`}
+      onClick={onClick}
+      className="flex min-w-[52px] flex-col items-center gap-0.5 rounded-xl px-2 py-1.5 text-[11px] text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+    >
+      {icon}
+      {label}
+    </button>
+  );
+}
+
+function NodeCard({
+  node,
+  queueItem,
+  genMode,
+  modelLabel,
+  generateBar,
+  linkedPromptTitles,
+  durationWarning,
+  seamMode,
+  geom,
+  selected,
+  highlighted,
+  highlightNonce,
+  connectSource,
+  onConnectStart,
+  onNotice,
+  onSelectNode,
+}: {
+  node: CanvasNode;
+  queueItem: QueueItem | null;
+  genMode: ImageGenMode | null;
+  modelLabel: string | null;
+  /** Generate buttons pinned to the card bottom (image/video only). */
+  generateBar: React.ReactNode;
+  linkedPromptTitles: string[];
+  durationWarning: DurationWarning | null;
+  seamMode: SeamMode | null;
+  geom: { x: number; y: number; w: number; h: number };
+  selected: boolean;
+  /** Search-locate flash; nonce restarts the animation per locate. */
+  highlighted: boolean;
+  highlightNonce: number;
+  connectSource: boolean;
+  onConnectStart: () => void;
+  onNotice: NoticeFn;
+  onSelectNode: (id: number) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  if (node.kind === "frame") {
+    return (
+      <div
+        data-node-id={node.id}
+        className={`absolute rounded-3xl border-2 border-dashed ${
+          selected ? "border-[var(--accent)]" : "border-[var(--border)]"
+        } bg-[var(--surface)]/25`}
+        style={{ left: geom.x, top: geom.y, width: geom.w, height: geom.h, zIndex: 0 }}
+      >
+        <span className="font-display absolute left-4 top-2.5 text-lg tracking-wide text-[var(--dim)]">
+          {node.title}
+        </span>
+        {highlighted && (
+          <span
+            key={highlightNonce}
+            aria-hidden
+            className="node-flash pointer-events-none absolute inset-0 rounded-3xl"
+          />
+        )}
+        <ResizeHandle id={node.id} />
+      </div>
+    );
+  }
+
+  const isVideoMedia = node.contentType?.startsWith("video/");
+  const showMedia = !!node.mediaUrl;
+  const chips: string[] = [];
+  if (node.kind === "reference" && node.meta.role) chips.push(node.meta.role);
+  if (isStitchedOutput(node)) {
+    chips.push("拼接成片");
+    if (node.meta.durationSec) chips.push(formatClockSec(node.meta.durationSec));
+    if (node.meta.stitchedFrom?.length) {
+      chips.push(`${node.meta.stitchedFrom.length}段硬切`);
+    }
+  } else if (node.kind === "video") {
+    chips.push(`约${node.meta.durationSec ?? 10}秒`);
+  }
+  if (seamMode === "shot-cut") chips.push("镜头切换承接");
+  if (seamMode === "first-frame") chips.push("首帧锁定 · 不切镜");
+  const smartChip = node.meta.splitScope?.match(/智能分镜第\d+\/\d+段/);
+  if (smartChip) chips.push(smartChip[0]);
+  if (
+    smartChip &&
+    seamMode == null &&
+    node.meta.splitScope?.includes("首帧锁定")
+  ) {
+    chips.push("首帧锁定 · 不切镜");
+  }
+  if (node.kind === "image" && node.meta.orientation) {
+    chips.push(
+      node.meta.orientation === "landscape"
+        ? "横图"
+        : node.meta.orientation === "portrait"
+          ? "竖图"
+          : "方图",
+    );
+  }
+  if (modelLabel) chips.push(modelLabel);
+  if (node.meta.dialogue) chips.push(node.meta.dialogue);
+  if (node.meta.frameAtSec != null) chips.push(`第${node.meta.frameAtSec.toFixed(1)}秒`);
+  for (const title of linkedPromptTitles) chips.push(`提示词：${title}`);
+
+  return (
+    <article
+      data-node-id={node.id}
+      className={`absolute flex flex-col overflow-hidden rounded-2xl border bg-[var(--surface)] shadow-lg ${
+        connectSource
+          ? "border-[var(--accent)] ring-4 ring-[var(--accent)]/30"
+          : selected
+            ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40"
+            : "border-[var(--border)]"
+      } ${node.kind === "note" ? "bg-[var(--surface-2)]" : ""}`}
+      style={{ left: geom.x, top: geom.y, width: geom.w, height: geom.h, zIndex: node.z + 2 }}
+      aria-label={`${isStitchedOutput(node) ? "拼接成片" : KIND_LABEL[node.kind]}节点 ${node.title}`}
+    >
+      <header className="flex shrink-0 items-center gap-2 px-3.5 pb-1.5 pt-3">
+        <span
+          className="h-2 w-2 shrink-0 rounded-full"
+          style={{ background: KIND_COLOR[node.kind] }}
+          aria-hidden
+        />
+        <span className="text-[11px] font-medium tracking-wide text-[var(--dim)]">
+          {isStitchedOutput(node) ? "拼接成片" : KIND_LABEL[node.kind]}
+        </span>
+        {queueItem ? (
+          <span className="ml-auto flex items-center gap-1.5 rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--cyan)]">
+            <span className="generating-dot h-1.5 w-1.5 rounded-full bg-[var(--cyan)]" />
+            {queueItem.status === "running"
+              ? `队列生成中 · 第${queueItem.position}段`
+              : `排队中 · 第${queueItem.position}段`}
+          </span>
+        ) : (
+          (node.status === "generating" || genMode != null) && (
+            <span className="ml-auto flex items-center gap-1.5 rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 text-[11px] text-[var(--cyan)]">
+              <span className="generating-dot h-1.5 w-1.5 rounded-full bg-[var(--cyan)]" />
+              {genMode === "text"
+                ? "文生图生成中"
+                : genMode === "image"
+                  ? "图生图生成中"
+                  : "生成中"}
+            </span>
+          )
+        )}
+        {node.status === "failed" && genMode == null && !queueItem && (
+          <span className="ml-auto rounded-full bg-[var(--accent)]/12 px-2 py-0.5 text-[11px] text-[var(--accent)]">
+            生成失败
+          </span>
+        )}
+        {node.status === "done" && showMedia && genMode == null && !queueItem && (
+          <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+            {node.versionCount > 1 && node.currentVersionNumber != null
+              ? `第${node.currentVersionNumber}版 · 共${node.versionCount}版`
+              : "已有结果"}
+          </span>
+        )}
+      </header>
+      <h2 className="font-display shrink-0 px-3.5 text-[17px] leading-snug">
+        {node.title || "未命名"}
+      </h2>
+
+      {showMedia ? (
+        <div className="mx-3.5 mb-2 mt-2 min-h-0 flex-1 overflow-hidden rounded-xl bg-black/85">
+          {isVideoMedia ? (
+            <video
+              key={node.mediaUrl ?? "none"}
+              ref={videoRef}
+              src={node.mediaUrl ?? undefined}
+              controls
+              playsInline
+              preload="metadata"
+              className="h-full w-full object-contain"
+              aria-label={`${node.title} 视频`}
+            />
+          ) : (
+            <img
+              src={node.mediaUrl ?? undefined}
+              alt={node.title || KIND_LABEL[node.kind]}
+              className="h-full w-full object-cover"
+              draggable={false}
+            />
+          )}
+        </div>
+      ) : (node.kind === "reference" || node.kind === "image" || node.kind === "video") && (
+        <div className="mx-3.5 mb-2 mt-2 flex min-h-[72px] flex-1 items-center justify-center rounded-xl border border-dashed border-[var(--border)] px-4 text-center text-xs leading-relaxed text-[var(--dim)]">
+          {queueItem?.status === "queued"
+            ? "已在批量队列中排队，前面段生成完会自动开始这一段"
+            : node.status === "generating" || genMode != null
+              ? genMode === "text"
+              ? "正在文生图，好了会自动出现在这里"
+              : genMode === "image"
+                ? "正在图生图，好了会自动出现在这里"
+                : "正在生成，好了会自动出现在这里"
+            : node.kind === "reference"
+              ? "选中后在面板里上传参考图"
+              : node.kind === "image"
+                ? "写好提示词后，点下方「文生图」或「图生图」"
+                : "点下方「生成这一段」，或点开上传已有视频"}
+        </div>
+      )}
+
+      {showMedia && isVideoMedia && node.kind === "video" && (
+        <div className="px-3.5 pb-2">
+          <FrameButtons
+            node={node}
+            variant="card"
+            getCurrentTime={() => videoRef.current?.currentTime ?? 0}
+            onNotice={onNotice}
+          />
+        </div>
+      )}
+
+      {showMedia && !isVideoMedia && node.kind === "reference" && (
+        <div className="px-3.5 pb-2">
+          <DeriveImageButton
+            node={node}
+            variant="card"
+            onNotice={onNotice}
+            onCreated={onSelectNode}
+          />
+        </div>
+      )}
+
+      {showMedia && !isVideoMedia && node.kind === "image" && (
+        <div className="px-3.5 pb-2">
+          <ConvertToReferenceButton node={node} variant="card" onNotice={onNotice} />
+        </div>
+      )}
+
+      {node.body && (
+        <p
+          className={`whitespace-pre-line px-3.5 text-xs leading-relaxed text-[var(--dim)] ${
+            showMedia
+              ? // With generate buttons at the bottom, one line of body
+                // keeps the preview from being squeezed away.
+                generateBar
+                ? "line-clamp-1 pb-1.5"
+                : "line-clamp-2 pb-2"
+              : "line-clamp-[9] min-h-0 flex-1 overflow-hidden pb-2"
+          }`}
+        >
+          {node.body}
+        </p>
+      )}
+      {(chips.length > 0 || durationWarning) && (
+        <div
+          className={`flex flex-wrap gap-1.5 px-3.5 pt-1 ${generateBar ? "pb-1.5" : "pb-3"}`}
+        >
+          {durationWarning && (
+            <span
+              className="flex max-w-full items-center gap-1 truncate rounded-full border border-[var(--amber)] bg-[var(--amber)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--amber)]"
+              title={`${durationWarning.reasons.join("；")}。点下方「生成这一段」会先提醒拆段，也可以点开节点处理。`}
+            >
+              <AlertTriangle size={11} className="shrink-0" />
+              超过10秒 · 建议拆段
+            </span>
+          )}
+          {chips.map((chip) => (
+            <span
+              key={chip}
+              className="max-w-full truncate rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]"
+            >
+              {chip}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {generateBar}
+
+      {highlighted && (
+        <span
+          key={highlightNonce}
+          aria-hidden
+          className="node-flash pointer-events-none absolute inset-0 z-10 rounded-2xl"
+        />
+      )}
+      {node.kind !== "note" && (
+        <button
+          type="button"
+          aria-label={`从「${node.title}」连线到其他节点`}
+          title="连线"
+          onClick={(e) => {
+            e.stopPropagation();
+            onConnectStart();
+          }}
+          className="absolute -right-3 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow hover:text-[var(--accent)]"
+          style={{ minHeight: 28 }}
+        >
+          <Link2 size={13} />
+        </button>
+      )}
+      <ResizeHandle id={node.id} />
+    </article>
+  );
+}
+
+function ResizeHandle({ id }: { id: number }) {
+  return (
+    <span
+      data-resize-id={id}
+      aria-hidden
+      className="absolute bottom-1 right-1 h-5 w-5 cursor-nwse-resize rounded-md opacity-50"
+      style={{
+        background:
+          "linear-gradient(135deg, transparent 55%, var(--dim) 55%, var(--dim) 65%, transparent 65%, transparent 75%, var(--dim) 75%, var(--dim) 85%, transparent 85%)",
+      }}
+    />
+  );
+}
+
+function EdgeInspector({
+  edge,
+  fromTitle,
+  toTitle,
+  onClose,
+  onNotice,
+}: {
+  edge: CanvasEdge;
+  fromTitle: string;
+  toTitle: string;
+  onClose: () => void;
+  onNotice: NoticeFn;
+}) {
+  const queryClient = useQueryClient();
+  const [label, setLabel] = useState(edge.label);
+  const invalidate = () => queryClient.invalidateQueries();
+  const save = useMutation({
+    mutationFn: () => api.updateEdge({ id: edge.id, label }),
+    onSuccess: () => {
+      invalidate();
+      onNotice("连线标签已保存");
+    },
+    onError: (e) => onNotice(e instanceof Error ? e.message : "保存失败"),
+  });
+  const remove = useMutation({
+    mutationFn: () => api.deleteEdge({ id: edge.id }),
+    onSuccess: (r) => {
+      invalidate();
+      onClose();
+      onNotice(r.message, { trashId: r.trashId });
+    },
+    onError: (e) => onNotice(e instanceof Error ? e.message : "删除失败"),
+  });
+  return (
+    <section
+      aria-label="连线设置"
+      className="absolute z-40 border-[var(--border)] bg-[var(--surface)] shadow-2xl max-md:inset-x-0 max-md:bottom-0 max-md:rounded-t-3xl max-md:border-t md:bottom-0 md:right-0 md:top-0 md:w-[340px] md:border-l"
+    >
+      <div className="p-5 pb-safe">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-xs text-[var(--dim)]">连线</p>
+            <h2 className="font-display mt-1 text-lg leading-snug">
+              {fromTitle || "节点"} → {toTitle || "节点"}
+            </h2>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭连线设置"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+        <label className="mt-4 block text-xs font-medium text-[var(--dim)]" htmlFor="edge-label">
+          这条线的意思（如 锁脸 / 首帧 / 接上一段）
+        </label>
+        <input
+          id="edge-label"
+          {...FIELDS.updateEdge.label}
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          className="mt-1.5 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--accent)]"
+        />
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            disabled={save.isPending}
+            className="flex-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+            onClick={() => save.mutate()}
+          >
+            保存标签
+          </button>
+          <button
+            type="button"
+            disabled={remove.isPending}
+            className="flex items-center gap-1.5 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm text-[var(--accent)] disabled:opacity-60"
+            onClick={() => remove.mutate()}
+          >
+            <Trash2 size={15} /> 删除连线
+          </button>
+        </div>
+        <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
+          删除后进回收站，可撤销恢复到原来的顺序编号；刷新后也能在顶栏「回收站」里恢复。
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function SmartStoryboardButton({
+  pending,
+  disabled,
+  onClick,
+  large,
+}: {
+  pending: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  large?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled || pending}
+      onClick={onClick}
+      aria-label="智能分镜拆段（自动改写每段提示词）"
+      className={
+        large
+          ? "flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226] disabled:opacity-60"
+          : "flex items-center gap-1.5 rounded-full bg-[var(--cyan)] px-3.5 py-2 text-xs font-semibold text-[#0b2226] disabled:opacity-60"
+      }
+    >
+      {pending ? (
+        <Loader2 size={large ? 16 : 13} className="animate-spin" />
+      ) : (
+        <Clapperboard size={large ? 16 : 13} />
+      )}
+      {pending ? "正在智能分镜…" : "智能分镜拆段（自动改写每段提示词）"}
+    </button>
+  );
+}
+
+/** Wiring every generation surface (card buttons, panel, split dialog) shares. */
+type GenerationWiring = {
+  node: CanvasNode;
+  /** Active batch-queue place (queued/running) for this node, if any. */
+  queueItem?: QueueItem | null;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  imageModelPresets: ImageModelPreset[];
+  presetsLoaded: boolean;
+  genMode: ImageGenMode | null;
+  inFlightMode: GenInFlightMode | null;
+  onGenInFlightChange: (nodeId: number, mode: GenInFlightMode | null) => void;
+  onImageGenModeChange: (
+    nodeId: number,
+    mode: ImageGenMode | null,
+    phase?: "starting" | "running",
+  ) => void;
+  onNotice: NoticeFn;
+  onOpenModelPresets: () => void;
+  onSelectNode: (id: number) => void;
+  /** Fresh unsaved panel draft for this node, if the panel is open on it. */
+  resolveDraft: () => NodeDraft | null;
+  /** Save unsaved panel edits before generating (no-op from a card). */
+  flushDraft: () => Promise<void>;
+};
+
+/**
+ * The one generation logic for image/video nodes, used by the card
+ * buttons, the detail panel, and the card-triggered split dialog alike:
+ * same brief/preset guards, same mutations, same pending semantics, same
+ * over-10-second interception （智能分镜 / 一键拆段 / 仍按约10秒 / 返回修改）.
+ * The panel passes its unsaved draft for live warnings; card surfaces
+ * pass draft=null (saved node values) but still resolve/flush the open
+ * panel's draft at click time so they never generate from stale text.
+ */
+function useNodeGeneration(
+  args: GenerationWiring & {
+    draft: NodeDraft | null;
+    /** Card video button: hand the overlong warning to the App dialog host. */
+    onOverlong?: (warning: DurationWarning) => void;
+    autoOpenSplitDialog?: boolean;
+    initialWarning?: DurationWarning | null;
+    onReturnToEdit?: () => void;
+    /**
+     * Card 文生图 button on a node with linked references: hand the
+     * 「会忽略参考图」 confirmation to the App dialog host (the panel
+     * shows it inline instead).
+     */
+    onTextIgnoreRefs?: () => void;
+    autoOpenTextIgnoreConfirm?: boolean;
+  },
+) {
+  const {
+    node,
+    queueItem,
+    nodes,
+    edges,
+    imageModelPresets,
+    presetsLoaded,
+    genMode,
+    inFlightMode,
+    onGenInFlightChange,
+    onImageGenModeChange,
+    onNotice,
+    onOpenModelPresets,
+    onSelectNode,
+    resolveDraft,
+    flushDraft,
+    draft,
+    onOverlong,
+    autoOpenSplitDialog,
+    initialWarning,
+    onReturnToEdit,
+    onTextIgnoreRefs,
+    autoOpenTextIgnoreConfirm,
+  } = args;
+  const queryClient = useQueryClient();
+  const invalidate = useCallback(() => queryClient.invalidateQueries(), [queryClient]);
+  const [showSplitConfirm, setShowSplitConfirm] = useState(!!autoOpenSplitDialog);
+  // 文生图 on a node with linked references first asks: text-only
+  // generation ignores every linked reference, so a misclick would
+  // silently drop the face/outfit/background consistency the links
+  // exist for. Confirming runs the usual 文生图; cancelling changes
+  // nothing (no generation, no state change).
+  const [showTextIgnoreConfirm, setShowTextIgnoreConfirm] = useState(
+    !!autoOpenTextIgnoreConfirm,
+  );
+  useEffect(() => {
+    if (!showTextIgnoreConfirm) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowTextIgnoreConfirm(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showTextIgnoreConfirm]);
+  // 智能分镜： plan first (preview, nothing created), apply only on confirm.
+  const [smartPlan, setSmartPlan] = useState<
+    ApiResponse<typeof api, "planSmartStoryboard">["plan"]
+  >(null);
+  const [smartError, setSmartError] = useState<string | null>(null);
+
+  const incoming = incomingFor(node.id, nodes, edges);
+  // References linked INTO this node (reference → image, link order is
+  // 图1、图2、图3), including linked-but-empty ones: 文生图 ignores all
+  // of them, so the confirmation counts and names every one.
+  const linkedRefs = incoming.filter(
+    (r) => r.from.kind === "reference" || r.from.kind === "image",
+  );
+  const refCount = linkedRefs.length;
+  // 图生图 can only carry reference nodes that actually have a picture;
+  // a linked-but-empty reference would silently not be passed along.
+  const refWithMediaCount = linkedRefs.filter((r) => r.from.mediaUrl).length;
+  const linkedPrompts = incoming.filter((r) => r.from.kind === "prompt");
+  const linkedPromptsWithText = linkedPrompts.filter((r) => r.from.body.trim());
+  // Prompt nodes this node links OUT to: the reversed direction. Their
+  // text is never carried into generation, which reads as "提示词节点连
+  // 了却还让填提示词" unless the surface names the direction problem.
+  const outgoingPrompts = edges
+    .filter((e) => e.fromId === node.id)
+    .sort((a, b) => a.id - b.id)
+    .map((e) => nodes.find((n) => n.id === e.toId))
+    .filter((n): n is CanvasNode => n?.kind === "prompt");
+  const reversedPrompts = outgoingPrompts.filter((n) => n.body.trim());
+
+  const draftNow = (): NodeDraft =>
+    resolveDraft() ?? { title: node.title, body: node.body, meta: node.meta };
+  const warningFor = (d: NodeDraft): DurationWarning | null =>
+    node.kind === "video" && !isStitchedOutput(node)
+      ? detectDurationWarning({
+          title: d.title,
+          body: d.body,
+          durationSec: d.meta.durationSec,
+          splitScope: d.meta.splitScope,
+          linkedPrompts: linkedPrompts.map((r) => r.from),
+        })
+      : null;
+  // Live over-10-second check (panel: against unsaved edits, so the
+  // reminder appears as soon as the brief runs long). The card dialog
+  // host falls back to the warning the card computed at click time.
+  const durationWarning =
+    warningFor(draft ?? { title: node.title, body: node.body, meta: node.meta }) ??
+    initialWarning ??
+    null;
+  const nextSegmentNode = edges
+    .filter((e) => e.fromId === node.id)
+    .sort((a, b) => a.id - b.id)
+    .map((e) => nodes.find((n) => n.id === e.toId))
+    .find(
+      (n): n is CanvasNode => n?.kind === "video" && !isStitchedOutput(n),
+    );
+
+  // Per-node image model choice: no preset selected = built-in (default,
+  // existing flow untouched); a preset selected = that user-entered
+  // endpoint generates this node's 文生图 / 图生图.
+  const selectedPresetId =
+    node.kind === "image" ? ((draft?.meta ?? node.meta).imageModelPresetId ?? null) : null;
+  const selectedPreset =
+    selectedPresetId != null
+      ? imageModelPresets.find((p) => p.id === selectedPresetId)
+      : undefined;
+  const presetMissing = selectedPresetId != null && presetsLoaded && !selectedPreset;
+  const presetIncomplete = !!selectedPreset && !selectedPreset.complete;
+  // A generation brief counts from either source: this node's own box
+  // (unsaved edits included) or a prompt node linked INTO it with text.
+  // With a linked prompt the box may stay empty; box text, when present,
+  // rides along as a supplement. Only when both are empty is generation
+  // blocked — and then the notice names the actual case, including a
+  // reversed link （图片 → 提示词）, instead of a generic "填提示词".
+  const guardBriefReady = (): boolean => {
+    if (draftNow().body.trim() || linkedPromptsWithText.length > 0) return true;
+    const selfLabel = node.kind === "video" ? "视频段" : "图片节点";
+    if (reversedPrompts.length > 0) {
+      const names = reversedPrompts.map((n) => `「${n.title || "提示词"}」`).join("、");
+      onNotice(
+        `连线方向反了：现在是${selfLabel}连到提示词节点${names}，提示词不会被带入生成。请删掉这条线，改成从提示词节点连到这个${selfLabel}（提示词 → ${selfLabel}），或直接在本节点框里写提示词。`,
+      );
+      return false;
+    }
+    if (linkedPrompts.length > 0) {
+      const names = linkedPrompts.map((r) => `「${r.from.title || "提示词"}」`).join("、");
+      onNotice(
+        `连入的提示词节点${names}里还没有文字，这个节点自己的框也是空的。在提示词节点里写好，或直接在本节点框里写，再生成。`,
+      );
+      return false;
+    }
+    onNotice(
+      node.kind === "video"
+        ? "这一段还没有提示词：在本节点框里写，或把一个有内容的提示词节点连到这一段（从提示词节点连到视频段），再生成。"
+        : "还没有提示词：在本节点框里写，或把一个有内容的提示词节点连到这里（从提示词节点连到图片节点），再生成。",
+    );
+    return false;
+  };
+  const guardPresetReady = (): boolean => {
+    const presetId = node.kind === "image" ? (draftNow().meta.imageModelPresetId ?? null) : null;
+    if (presetId == null) return true;
+    const preset = imageModelPresets.find((p) => p.id === presetId);
+    if (!preset) {
+      if (!presetsLoaded) return true;
+      onNotice("这个节点选的预设模型已被删除，请重新选择自带模型或其它预设");
+      return false;
+    }
+    if (!preset.complete) {
+      onNotice(
+        `预设「${preset.name}」还没填完整（缺${preset.missingFields.join("、")}），先补齐配置再生成`,
+      );
+      onOpenModelPresets();
+      return false;
+    }
+    return true;
+  };
+
+  const onError = (e: unknown) => onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+
+  const generateImage = useMutation({
+    mutationFn: async () => {
+      await flushDraft();
+      return api.generateImage({ nodeId: node.id });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      onNotice(
+        r.ok
+          ? selectedPreset
+            ? r.imageCount && r.imageCount > 1
+              ? `文生图好了（预设「${selectedPreset.name}」一次返回 ${r.imageCount} 张，第 1 张在本节点${versionSavedText(r.versionNumber, r.versionCount)}，其余已在旁边新建节点并各记为第1版）`
+              : `文生图好了（预设「${selectedPreset.name}」）${versionSavedText(r.versionNumber, r.versionCount)}`
+            : `文生图好了${versionSavedText(r.versionNumber, r.versionCount)}`
+          : `文生图失败：${r.error ?? "再试一次"}${node.mediaUrl ? "，当前版不变" : ""}`,
+      );
+    },
+    onError,
+    // 文生图 is synchronous (built-in and preset alike): settled means
+    // done or failed, so the mode clears and both buttons restore.
+    onSettled: () => {
+      onImageGenModeChange(node.id, null);
+      onGenInFlightChange(node.id, null);
+    },
+  });
+  const requestGeneration = useMutation({
+    mutationFn: async () => {
+      await flushDraft();
+      if (node.kind === "image" && (draftNow().meta.imageModelPresetId ?? null) != null) {
+        // Preset 图生图: hand the linked reference pictures (link order)
+        // to the server, which calls the user's endpoint with its key.
+        const mediaRefs = incoming
+          .filter(
+            (r) =>
+              (r.from.kind === "reference" || r.from.kind === "image") && r.from.mediaUrl,
+          )
+          .map((r) => r.from);
+        const referenceImages = await Promise.all(mediaRefs.map(prepareReferenceImage));
+        return api.requestGeneration({ nodeId: node.id, referenceImages });
+      }
+      return api.requestGeneration({ nodeId: node.id });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      // Preset 图生图 is synchronous, and a failed start never begins:
+      // both clear the mode here. A successful built-in 图生图 keeps it as
+      // "running" — generation continues in the background and App clears
+      // the mode when the node status leaves "generating" (or after a
+      // grace period if it finished before that was ever observed).
+      if (node.kind === "image" && (selectedPresetId != null || !r.ok)) {
+        onImageGenModeChange(node.id, null);
+      } else if (node.kind === "image") {
+        onImageGenModeChange(node.id, "image", "running");
+      }
+      if (node.kind === "image" && selectedPreset) {
+        onNotice(
+          r.ok
+            ? r.imageCount && r.imageCount > 1
+              ? `图生图好了（预设「${selectedPreset.name}」一次返回 ${r.imageCount} 张，第 1 张在本节点${versionSavedText(r.versionNumber, r.versionCount)}，其余已在旁边新建节点并各记为第1版）`
+              : `图生图好了（预设「${selectedPreset.name}」）${versionSavedText(r.versionNumber, r.versionCount)}`
+            : `图生图失败：${r.error ?? "再试一次"}${node.mediaUrl ? "，当前版不变" : ""}`,
+        );
+        return;
+      }
+      onNotice(
+        r.ok
+          ? node.kind === "video"
+            ? node.mediaUrl
+              ? "已开始重新生成这一段，好了会保存为新版本，旧版保留在版本历史里"
+              : "已开始生成这一段，好了会自动出现在节点里并保存为第1版"
+            : node.mediaUrl
+              ? "已开始重新图生图（带参考图），好了会保存为新版本，旧版保留在版本历史里"
+              : "已开始图生图（带参考图），好了会自动出现在节点里并保存为第1版"
+          : `没能开始生成：${r.error ?? "再试一次"}${node.mediaUrl ? "，当前版不变" : ""}`,
+      );
+    },
+    onError: (e) => {
+      if (node.kind === "image") onImageGenModeChange(node.id, null);
+      onError(e);
+    },
+    onSettled: () => onGenInFlightChange(node.id, null),
+  });
+  const nextSegment = useMutation({
+    mutationFn: async (args?: { splitOverlong?: boolean; detectedSeconds?: number }) => {
+      await flushDraft();
+      return api.createNextSegment({ nodeId: node.id, ...args });
+    },
+    onSuccess: (r, vars) => {
+      invalidate();
+      onSelectNode(r.id);
+      if (vars?.splitOverlong) {
+        const seamText =
+          r.seamMode === "first-frame"
+            ? "尾帧作首帧、无切镜接续"
+            : "没指定首帧，默认镜头切换承接";
+        onNotice(
+          (vars.detectedSeconds ?? 0) > 20
+            ? `已拆段：上一段按前10秒，这一段约${formatSec(r.nextDurationSec)}秒（${seamText}）。原稿还超过两段，这一段会继续提醒拆段`
+            : `已拆段：上一段只演前10秒，这一段约${formatSec(r.nextDurationSec)}秒承接后半（${seamText}）。检查一下两段的分界，停在动作停顿处最好`,
+        );
+      } else {
+        onNotice(
+          r.seamMode === "first-frame"
+            ? "下一段已建好：骨架和参考图都带过去了，尾帧作首帧、无切镜接续"
+            : "下一段已建好：骨架和参考图都带过去了，没指定首帧，默认镜头切换承接",
+        );
+      }
+    },
+    onError,
+  });
+  const planSmart = useMutation({
+    mutationFn: async () => {
+      // Flush unsaved edits first so the model reads the latest brief.
+      await flushDraft();
+      return api.planSmartStoryboard({
+        nodeId: node.id,
+        detectedSeconds: durationWarning?.seconds,
+      });
+    },
+    onSuccess: (r) => {
+      if (r.ok && r.plan) {
+        setSmartError(null);
+        setShowSplitConfirm(false);
+        setSmartPlan(r.plan);
+      } else {
+        // No nodes were created; keep the split dialog open with the
+        // reason so the user can retry or fall back to 一键拆段.
+        setSmartError(r.error ?? "智能分镜没成功，可以重试，或改用机械一键拆段。");
+        setShowSplitConfirm(true);
+      }
+    },
+    onError: (e) => {
+      setSmartError(
+        `智能分镜没成功：${e instanceof Error ? e.message : "再试一次"}。没有建任何节点，可以重试，或改用机械一键拆段。`,
+      );
+      setShowSplitConfirm(true);
+    },
+  });
+  const applySmart = useMutation({
+    mutationFn: async () => {
+      if (!smartPlan) throw new Error("还没有智能分镜方案");
+      return api.applySmartStoryboard({
+        nodeId: node.id,
+        totalDurationSec: smartPlan.totalDurationSec,
+        segments: smartPlan.segments,
+      });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      setSmartPlan(null);
+      setSmartError(null);
+      onSelectNode(r.firstId);
+      onNotice(
+        `智能分镜已建好${r.ids.length}段：每段提示词已独立改写、骨架和锚点都重复带上，后段默认镜头切换承接。原节点保留没动，逐段点「生成这一段」即可`,
+      );
+    },
+    onError: (e) => {
+      setSmartError(
+        `落画布没成功：${e instanceof Error ? e.message : "再试一次"}。没有建半成品节点，可以重试确认，或取消改用机械一键拆段。`,
+      );
+    },
+  });
+
+  // Any generation in flight on this node (either mode, or a video
+  // segment): used only to disable controls, never to spin a button —
+  // spinners are mode-specific below. inFlightMode is the App registry,
+  // so a request started from the card disables the panel and vice versa
+  // before the server status flips.
+  const generating =
+    node.status === "generating" ||
+    queueItem != null ||
+    inFlightMode != null ||
+    generateImage.isPending ||
+    requestGeneration.isPending;
+  // Mode-specific pending for the two image buttons: only the button that
+  // was actually clicked spins and says 正在…; the other stays disabled
+  // (no concurrent overwrite of the same node) with its plain label plus
+  // a waiting note. genMode covers reopening the panel mid-generation and
+  // the built-in 图生图 background phase after its request has returned;
+  // the mutation flags + registry cover the synchronous request itself,
+  // whichever surface started it. A node found "generating" with no
+  // known mode (started elsewhere) spins neither.
+  const textGenPending =
+    node.kind === "image" &&
+    (inFlightMode === "text" ||
+      generateImage.isPending ||
+      (genMode === "text" && node.status === "generating"));
+  const imageGenPending =
+    node.kind === "image" &&
+    (inFlightMode === "image" ||
+      requestGeneration.isPending ||
+      (genMode === "image" && node.status === "generating"));
+  const unknownGenPending =
+    node.kind === "image" &&
+    node.status === "generating" &&
+    !textGenPending &&
+    !imageGenPending;
+  const videoGenPending =
+    node.kind === "video" &&
+    (inFlightMode === "video" ||
+      requestGeneration.isPending ||
+      node.status === "generating");
+
+  const beginTextImage = () => {
+    onImageGenModeChange(node.id, "text");
+    onGenInFlightChange(node.id, "text");
+    generateImage.mutate();
+  };
+  const startTextImage = () => {
+    if (generating) return;
+    // Brief/preset guards first: an empty prompt or an incomplete
+    // preset reports itself directly instead of stacking behind the
+    // ignore-references confirmation.
+    if (!guardBriefReady() || !guardPresetReady()) return;
+    if (node.kind === "image" && refCount > 0) {
+      if (onTextIgnoreRefs) onTextIgnoreRefs();
+      else setShowTextIgnoreConfirm(true);
+      return;
+    }
+    beginTextImage();
+  };
+  const confirmTextImage = () => {
+    // Re-check at confirm time (the brief may have changed while the
+    // dialog was open); a failed guard closes the dialog and reports
+    // itself, so the two never stack.
+    if (generating || !guardBriefReady() || !guardPresetReady()) {
+      setShowTextIgnoreConfirm(false);
+      return;
+    }
+    setShowTextIgnoreConfirm(false);
+    beginTextImage();
+  };
+  const startImageImage = () => {
+    if (generating || refWithMediaCount === 0) return;
+    if (!guardBriefReady() || !guardPresetReady()) return;
+    onImageGenModeChange(node.id, "image");
+    onGenInFlightChange(node.id, "image");
+    requestGeneration.mutate();
+  };
+  const startVideoGeneration = () => {
+    if (generating) return;
+    onGenInFlightChange(node.id, "video");
+    requestGeneration.mutate();
+  };
+  const startVideo = () => {
+    if (queueItem) {
+      onNotice(
+        queueItem.status === "running"
+          ? "这一段正在批量队列中生成，等它完成或在详情面板队列区取消队列"
+          : "这一段已在批量队列中排队，等前面段生成完会自动开始；想单独生成先在详情面板队列区取消队列",
+      );
+      return;
+    }
+    if (generating) return;
+    if (!guardBriefReady()) return;
+    // Over-10-second briefs get one explicit reminder before generating,
+    // instead of silently compressing into ~10s. Recomputed at click
+    // time so an unsaved panel draft counts from the card too.
+    const warning = warningFor(draftNow());
+    if (warning) {
+      if (onOverlong) onOverlong(warning);
+      else setShowSplitConfirm(true);
+    } else {
+      startVideoGeneration();
+    }
+  };
+  const splitOverlongSegment = () => {
+    if (!durationWarning || nextSegment.isPending || planSmart.isPending) return;
+    setShowSplitConfirm(false);
+    nextSegment.mutate({
+      splitOverlong: true,
+      detectedSeconds: durationWarning.seconds,
+    });
+  };
+  const startSmartStoryboard = () => {
+    if (!durationWarning || planSmart.isPending) return;
+    if (!guardBriefReady()) return;
+    setSmartError(null);
+    planSmart.mutate();
+  };
+
+  const dialogs = (
+    <>
+      {showTextIgnoreConfirm && node.kind === "image" && refCount > 0 && (
+        <div
+          className="fixed inset-0 z-[60] flex items-end justify-center bg-black/40 sm:items-center sm:p-6"
+          role="presentation"
+          onClick={() => setShowTextIgnoreConfirm(false)}
+        >
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="文生图会忽略参考图提醒"
+            className="w-full max-w-md rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="flex items-center gap-2 text-base font-semibold text-[var(--amber)]">
+              <AlertTriangle size={18} className="shrink-0" />
+              文生图会忽略已连的参考图
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              文生图只按文字生成，会忽略已连的 {refCount}{" "}
+              张参考图，人物、服装、背景的一致性不保留。确定继续？
+            </p>
+            <ul className="mt-3 space-y-1.5">
+              {linkedRefs.map(({ edge, from }, i) => (
+                <li
+                  key={edge.id}
+                  className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-sm"
+                >
+                  <span className="shrink-0 text-xs text-[var(--dim)]">图{i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {from.title || KIND_LABEL[from.kind]}
+                  </span>
+                  <span className="shrink-0 rounded-full bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                    {refRoleOf(edge, from)}
+                  </span>
+                  {!from.mediaUrl && (
+                    <span className="shrink-0 text-[11px] text-[var(--amber)]">还没图</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {refWithMediaCount < refCount && (
+              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+                其中 {refCount - refWithMediaCount} 张还没图，图生图暂时也带不上。
+              </p>
+            )}
+            <div className="mt-4 space-y-2 pb-safe">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setShowTextIgnoreConfirm(false)}
+                className="flex w-full items-center justify-center gap-2 rounded-full border border-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--accent)]"
+              >
+                <Play size={16} /> 取消，改用图生图
+              </button>
+              <button
+                type="button"
+                onClick={confirmTextImage}
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)]"
+              >
+                <Sparkles size={16} /> 仍要文生图
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {showSplitConfirm && durationWarning && (
+        <div
+          className="fixed inset-0 z-[60] flex items-end justify-center bg-black/40 sm:items-center sm:p-6"
+          role="presentation"
+          onClick={() => {
+            if (!planSmart.isPending) setShowSplitConfirm(false);
+          }}
+        >
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="超过10秒拆段提醒"
+            className="w-full max-w-md rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="flex items-center gap-2 text-base font-semibold text-[var(--amber)]">
+              <AlertTriangle size={18} className="shrink-0" />
+              这一段超过10秒，先拆段？
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              检测到{durationWarning.reasons.join("；")}。一次生成只有约10秒，
+              不会自动拆成两段；没指定首帧的镜头切换承接是段与段之间的接法，
+              不能把超过10秒的内容装进一段。现在硬生成，后半段容易被压赶或截掉。
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              智能分镜按长镜头拆段的承接方式：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复，没指定首帧时后段镜头切换承接。先预览，确认后才建节点，不会直接生成视频。
+            </p>
+            {smartError && (
+              <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
+                {smartError}
+              </p>
+            )}
+            <div className="mt-4 space-y-2 pb-safe">
+              <SmartStoryboardButton
+                large
+                pending={planSmart.isPending}
+                disabled={nextSegment.isPending}
+                onClick={startSmartStoryboard}
+              />
+              {nextSegmentNode ? (
+                <button
+                  type="button"
+                  disabled={planSmart.isPending}
+                  onClick={() => {
+                    setShowSplitConfirm(false);
+                    onSelectNode(nextSegmentNode.id);
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--amber)] px-4 py-3 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+                >
+                  <Scissors size={16} /> 去下一段检查拆分
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={nextSegment.isPending || planSmart.isPending}
+                  onClick={splitOverlongSegment}
+                  className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--amber)] px-4 py-3 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+                >
+                  {nextSegment.isPending ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <Scissors size={16} />
+                  )}
+                  一键拆段：本段前10秒，新建下一段
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={planSmart.isPending || generating}
+                onClick={() => {
+                  setShowSplitConfirm(false);
+                  startVideoGeneration();
+                }}
+                className="w-full rounded-full border border-[var(--border)] px-4 py-3 text-sm font-medium disabled:opacity-60"
+              >
+                仍按约10秒生成这一段
+              </button>
+              <button
+                type="button"
+                disabled={planSmart.isPending}
+                onClick={() => {
+                  setShowSplitConfirm(false);
+                  onReturnToEdit?.();
+                }}
+                className="w-full rounded-full px-4 py-2.5 text-sm text-[var(--dim)] disabled:opacity-60"
+              >
+                返回修改提示词
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {smartPlan && (
+        <div
+          className="fixed inset-0 z-[70] flex items-end justify-center bg-black/45 sm:items-center sm:p-6"
+          role="presentation"
+          onClick={() => {
+            if (!applySmart.isPending) setSmartPlan(null);
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-label="智能分镜预览"
+            className="flex max-h-[92%] w-full max-w-2xl flex-col rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl sm:rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 pb-3 pt-5">
+              <p className="flex items-center gap-2 text-base font-semibold">
+                <Clapperboard size={18} className="shrink-0 text-[var(--cyan)]" />
+                智能分镜预览：共{smartPlan.segments.length}段，约
+                {formatSec(smartPlan.totalDurationSec)}秒
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                原节点「{smartPlan.sourceTitle || node.title || "这一段"}」和连入的提示词节点都保留原样、不覆盖。
+                新段提示词已独立改写，不连原提示词节点，生成时不会再拼入完整原稿。确认后才在原节点旁建新节点，不会直接生成视频；取消则什么都不建。
+              </p>
+              {smartError && (
+                <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
+                  {smartError}
+                </p>
+              )}
+            </div>
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 pb-4">
+              {smartPlan.segments.map((seg, i) => (
+                <article
+                  key={`${seg.title}-${i}`}
+                  className="rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3.5"
+                >
+                  <h3 className="font-display text-base leading-snug">{seg.title}</h3>
+                  <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-[var(--dim)]">
+                    <span className="rounded-full bg-[var(--surface)] px-2 py-0.5">
+                      原稿{formatSec(seg.startSec)}-{formatSec(seg.endSec)}秒 · 本段约
+                      {formatSec(seg.durationSec)}秒
+                    </span>
+                    <span className="rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 font-semibold text-[var(--cyan)]">
+                      {seg.seamLabel}
+                    </span>
+                  </div>
+                  <dl className="mt-3 space-y-2 text-sm leading-relaxed">
+                    <div>
+                      <dt className="text-xs font-medium text-[var(--dim)]">切点理由</dt>
+                      <dd>{seg.cutReason}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-xs font-medium text-[var(--dim)]">开头状态</dt>
+                      <dd>{seg.openingState}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-xs font-medium text-[var(--dim)]">结尾状态</dt>
+                      <dd>{seg.endingState}</dd>
+                    </div>
+                    {seg.dialogue && (
+                      <div>
+                        <dt className="text-xs font-medium text-[var(--dim)]">台词（逐字保留）</dt>
+                        <dd>{seg.dialogue}</dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt className="text-xs font-medium text-[var(--dim)]">完整提示词</dt>
+                      <dd className="mt-1 whitespace-pre-wrap rounded-xl bg-[var(--surface)] px-3 py-2.5 text-[13px] leading-relaxed">
+                        {seg.prompt}
+                      </dd>
+                    </div>
+                  </dl>
+                </article>
+              ))}
+            </div>
+            <div className="space-y-2 border-t border-[var(--border)] px-5 py-4 pb-safe">
+              <button
+                type="button"
+                disabled={applySmart.isPending}
+                onClick={() => applySmart.mutate()}
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226] disabled:opacity-60"
+              >
+                {applySmart.isPending ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <Check size={16} />
+                )}
+                {applySmart.isPending
+                  ? "正在建分镜节点…"
+                  : `确认建${smartPlan.segments.length}段到画布`}
+              </button>
+              <button
+                type="button"
+                disabled={applySmart.isPending}
+                onClick={() => {
+                  setSmartPlan(null);
+                  setSmartError(null);
+                }}
+                className="w-full rounded-full border border-[var(--border)] px-4 py-3 text-sm font-medium disabled:opacity-60"
+              >
+                取消，不建节点
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+    </>
+  );
+
+  return {
+    incoming,
+    refCount,
+    refWithMediaCount,
+    linkedPrompts,
+    linkedPromptsWithText,
+    reversedPrompts,
+    durationWarning,
+    nextSegmentNode,
+    selectedPresetId,
+    selectedPreset,
+    presetMissing,
+    presetIncomplete,
+    generating,
+    textGenPending,
+    imageGenPending,
+    unknownGenPending,
+    videoGenPending,
+    queueItem: queueItem ?? null,
+    startTextImage,
+    startImageImage,
+    startVideo,
+    splitOverlongSegment,
+    startSmartStoryboard,
+    nextSegment,
+    planSmart,
+    dialogs,
+    dialogVisible:
+      showTextIgnoreConfirm ||
+      (showSplitConfirm && !!durationWarning) ||
+      smartPlan != null,
+    anyDialogMutationPending:
+      planSmart.isPending ||
+      applySmart.isPending ||
+      nextSegment.isPending ||
+      requestGeneration.isPending ||
+      generateImage.isPending,
+  };
+}
+
+/**
+ * Generate buttons pinned to the bottom of an image/video card, so
+ * generating doesn't require opening the detail panel first. Same
+ * useNodeGeneration logic, guards, and pending state as the panel —
+ * clicking here never selects the node, opens the panel, or drags the
+ * card (the canvas pointer handler ignores presses starting on buttons).
+ */
+function CardGenerateBar(
+  props: GenerationWiring & {
+    onRequestSplitDialog: (warning: DurationWarning) => void;
+    onRequestTextIgnoreDialog: () => void;
+  },
+) {
+  const { node, onRequestSplitDialog, onRequestTextIgnoreDialog } = props;
+  const gen = useNodeGeneration({
+    ...props,
+    draft: null,
+    onOverlong: onRequestSplitDialog,
+    onTextIgnoreRefs: onRequestTextIgnoreDialog,
+  });
+  const stop = (e: ReactPointerEvent | React.MouseEvent) => e.stopPropagation();
+
+  if (node.kind === "video") {
+    if (isStitchedOutput(node)) {
+      return (
+        <div className="shrink-0 px-3.5 pb-3 pt-1">
+          <div className="flex gap-1.5">
+            {node.mediaUrl ? (
+              <a
+                href={node.mediaUrl}
+                download={node.meta.stitchFileName ?? segmentDownloadName(node)}
+                aria-label={`下载拼接成片 MP4（${node.title || "拼接成片"}）`}
+                onPointerDown={stop}
+                onClick={stop}
+                style={{ minHeight: 42 }}
+                className="flex min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--cyan)] px-3 py-2 text-[13px] font-semibold text-[#0b2226]"
+              >
+                <Download size={15} className="shrink-0" />
+                <span className="truncate">下载成片</span>
+              </a>
+            ) : (
+              <span className="flex min-w-0 flex-1 items-center justify-center rounded-full bg-[var(--surface-2)] px-3 py-2 text-[13px] font-medium text-[var(--dim)]">
+                成片无当前版
+              </span>
+            )}
+            <button
+              type="button"
+              aria-label={`打开拼接成片详情（${node.title || "拼接成片"}）`}
+              title="打开详情：看组成、版本历史，或重新拼接"
+              onPointerDown={stop}
+              onClick={(e) => {
+                stop(e);
+                props.onSelectNode(node.id);
+              }}
+              style={{ minHeight: 42 }}
+              className="flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--cyan)] px-3 py-2 text-[13px] font-semibold text-[var(--cyan)]"
+            >
+              详情
+            </button>
+          </div>
+        </div>
+      );
+    }
+    const label =
+      gen.queueItem?.status === "queued"
+        ? `排队中 · 第${gen.queueItem.position}段`
+        : gen.queueItem?.status === "running"
+          ? "队列生成中…"
+          : gen.videoGenPending
+            ? "正在生成这一段…"
+            : node.mediaUrl
+              ? "重新生成这一段"
+              : "生成这一段";
+    return (
+      <div className="shrink-0 px-3.5 pb-3 pt-1">
+        <div className="flex gap-1.5">
+          <button
+            type="button"
+            disabled={gen.generating}
+            aria-label={`${label}（${node.title || "视频段"}）`}
+            title={
+              gen.queueItem
+                ? gen.queueItem.status === "running"
+                  ? "这一段正在批量队列中生成，单段生成已禁用，避免双开"
+                  : "这一段已在批量队列中排队，单段生成已禁用，避免双开"
+                : gen.durationWarning && !gen.generating
+                  ? "超过10秒，点后会先提醒拆段，不会直接生成"
+                  : undefined
+            }
+            onPointerDown={stop}
+            onClick={(e) => {
+              stop(e);
+              gen.startVideo();
+            }}
+            style={{ minHeight: 42 }}
+            className="flex min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--cyan)] px-3 py-2 text-[13px] font-semibold text-[#0b2226] disabled:opacity-60"
+          >
+            {gen.videoGenPending ? (
+              <Loader2 size={15} className="shrink-0 animate-spin" />
+            ) : (
+              <Clapperboard size={15} className="shrink-0" />
+            )}
+            <span className="truncate">{label}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={`拼接导出（${node.title || "视频段"}）`}
+            title="打开详情面板：整链排队生成和拼接导出都在里面"
+            onPointerDown={stop}
+            onClick={(e) => {
+              stop(e);
+              props.onSelectNode(node.id);
+            }}
+            style={{ minHeight: 42 }}
+            className="flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--cyan)] px-3 py-2 text-[13px] font-semibold text-[var(--cyan)]"
+          >
+            <Download size={14} className="shrink-0" />
+            拼接导出
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const noUsableRef = gen.refWithMediaCount === 0;
+  const refReason =
+    gen.refCount === 0
+      ? "图生图需先连入参考图（锁脸/锁服装等），连好再点"
+      : "连入的参考图还没图，图生图暂时带不上，先给参考图上传图片";
+  const textLabel = gen.textGenPending
+    ? "正在文生图…"
+    : gen.imageGenPending
+      ? "文生图 · 等图生图"
+      : gen.unknownGenPending
+        ? "文生图 · 等生成完成"
+        : node.mediaUrl
+          ? "重新文生图"
+          : "文生图 · 只按文字";
+  const imageLabel = gen.imageGenPending
+    ? "正在图生图…"
+    : gen.textGenPending
+      ? "图生图 · 等文生图"
+      : gen.unknownGenPending
+        ? "图生图 · 等生成完成"
+        : node.mediaUrl
+          ? "重新图生图"
+          : "图生图 · 带参考图";
+  return (
+    <div className="shrink-0 px-3.5 pb-3 pt-1">
+      <div className="flex gap-1.5">
+        <button
+          type="button"
+          disabled={gen.generating}
+          aria-label={`${textLabel}（${node.title || "图片"}）`}
+          title={
+            gen.refCount > 0
+              ? `只按文字出图，会忽略已连的 ${gen.refCount} 张参考图，点后先提醒确认`
+              : "只按文字出图，不带参考图"
+          }
+          onPointerDown={stop}
+          onClick={(e) => {
+            stop(e);
+            gen.startTextImage();
+          }}
+          style={{ minHeight: 42 }}
+          className="flex min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-full bg-[var(--accent)] px-1.5 py-2 text-[13px] font-semibold text-[var(--on-accent)] disabled:opacity-60"
+        >
+          {gen.textGenPending ? (
+            <Loader2 size={15} className="shrink-0 animate-spin" />
+          ) : (
+            <Sparkles size={15} className="shrink-0" />
+          )}
+          <span className="truncate">{textLabel}</span>
+        </button>
+        <button
+          type="button"
+          disabled={gen.generating || noUsableRef}
+          aria-label={`${imageLabel}（${node.title || "图片"}）`}
+          title={
+            noUsableRef
+              ? refReason
+              : `带上连入的 ${gen.refWithMediaCount} 张参考图，按锁定职责生成`
+          }
+          onPointerDown={stop}
+          onClick={(e) => {
+            stop(e);
+            gen.startImageImage();
+          }}
+          style={{ minHeight: 42 }}
+          className="flex min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent)] px-1.5 py-2 text-[13px] font-semibold text-[var(--accent)] disabled:opacity-60"
+        >
+          {gen.imageGenPending ? (
+            <Loader2 size={15} className="shrink-0 animate-spin" />
+          ) : (
+            <Play size={15} className="shrink-0" />
+          )}
+          <span className="truncate">{imageLabel}</span>
+        </button>
+      </div>
+      {noUsableRef && !gen.generating && (
+        <p className="mt-1.5 px-1 text-[11px] leading-snug text-[var(--amber)]">{refReason}</p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The over-10-second split dialog for a generation started from a video
+ * card: same dialog and actions as the panel's, rendered at App level
+ * (outside the scaled canvas) so the panel stays closed. Stays mounted
+ * until its dialog is dismissed AND any mutation it started has settled,
+ * so settle callbacks (notices, in-flight clearing) are never lost to
+ * an early unmount.
+ */
+function SplitDialogHost(
+  props: GenerationWiring & {
+    warning: DurationWarning;
+    onReturnToEdit: () => void;
+    onFinished: () => void;
+  },
+) {
+  const { warning, onReturnToEdit, onFinished } = props;
+  const gen = useNodeGeneration({
+    ...props,
+    draft: null,
+    autoOpenSplitDialog: true,
+    initialWarning: warning,
+    onReturnToEdit,
+  });
+  const { dialogVisible, anyDialogMutationPending } = gen;
+  useEffect(() => {
+    if (!dialogVisible && !anyDialogMutationPending) onFinished();
+  }, [dialogVisible, anyDialogMutationPending, onFinished]);
+  return gen.dialogs;
+}
+
+/**
+ * The 「文生图会忽略参考图」 confirmation for a 文生图 started from an
+ * image card: same dialog and actions as the panel's, rendered at App
+ * level (outside the scaled canvas) so the panel stays closed. Stays
+ * mounted until the dialog is dismissed AND a confirmed generation has
+ * settled, so its notice and in-flight clearing are never lost to an
+ * early unmount; cancelling simply unmounts with nothing changed.
+ */
+function TextIgnoreDialogHost(
+  props: GenerationWiring & { onFinished: () => void },
+) {
+  const { onFinished, inFlightMode } = props;
+  const gen = useNodeGeneration({
+    ...props,
+    draft: null,
+    autoOpenTextIgnoreConfirm: true,
+  });
+  const { dialogVisible, anyDialogMutationPending } = gen;
+  useEffect(() => {
+    if (!dialogVisible && !anyDialogMutationPending && inFlightMode == null) {
+      onFinished();
+    }
+  }, [dialogVisible, anyDialogMutationPending, inFlightMode, onFinished]);
+  return gen.dialogs;
+}
+
+const VERSION_METHOD_LABEL: Record<NodeVersion["method"], string> = {
+  text: "文生图",
+  image: "图生图",
+  video: "视频生成",
+  upload: "上传",
+  existing: "已有结果",
+  stitch: "拼接导出",
+};
+
+function formatVersionTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function versionMethodText(version: NodeVersion): string {
+  if (version.method === "existing") return "已有结果 · 方式/模型未记录";
+  if (version.method === "upload") return "上传";
+  return version.modelName
+    ? `${VERSION_METHOD_LABEL[version.method]} · ${version.modelName}`
+    : VERSION_METHOD_LABEL[version.method];
+}
+
+/**
+ * 生成结果版本历史 for an image/video node (and a reference converted
+ * from one, which keeps its history): every successful generation or
+ * upload appends a version instead of overwriting, so regenerating is
+ * safe. Clicking a version previews it large; switching between it and
+ * 「预览当前版」 compares against the current version. 设为当前 repoints
+ * the node (card, panel, frame extraction, convert-to-reference and
+ * downstream reference feeding all follow). Restore/delete are disabled
+ * while generating so they cannot race the incoming result's write-back.
+ */
+function VersionHistorySection({
+  node,
+  generating,
+  onNotice,
+}: {
+  node: CanvasNode;
+  generating: boolean;
+  onNotice: NoticeFn;
+}) {
+  const queryClient = useQueryClient();
+  const [previewId, setPreviewId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const versionsQuery = useQuery({
+    // Keyed by count/current so a finished generation, a restore, or a
+    // deletion refetches the list without waiting for a manual reload.
+    queryKey: ["nodeVersions", node.id, node.versionCount, node.currentVersionNumber],
+    queryFn: () => api.listNodeVersions({ nodeId: node.id }),
+    placeholderData: (previous) => previous,
+  });
+  const versions = versionsQuery.data?.versions ?? [];
+  const current = versions.find((v) => v.isCurrent);
+  const preview = versions.find((v) => v.id === previewId) ?? null;
+  const busy = generating || node.status === "generating";
+
+  const onError = (e: unknown) =>
+    onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+  const restore = useMutation({
+    mutationFn: (version: NodeVersion) =>
+      api.restoreNodeVersion({ nodeId: node.id, versionId: version.id }),
+    onSuccess: (r) => {
+      queryClient.invalidateQueries();
+      setConfirmDeleteId(null);
+      onNotice(
+        `已设为当前：第${r.versionNumber}版。卡片和面板预览都用这一版${
+          node.kind === "video"
+            ? "，取首帧/当前帧/尾帧也从这一版取"
+            : node.kind === "reference"
+              ? "，它喂给下游节点的画面也换成这一版"
+              : "，转为参考图也用这一版"
+        }`,
+      );
+    },
+    onError,
+  });
+  const remove = useMutation({
+    mutationFn: (version: NodeVersion) =>
+      api.deleteNodeVersion({ nodeId: node.id, versionId: version.id }),
+    onSuccess: (r, version) => {
+      queryClient.invalidateQueries();
+      setConfirmDeleteId(null);
+      if (previewId === version.id) setPreviewId(null);
+      onNotice(r.message, { trashId: r.trashId });
+    },
+    onError,
+  });
+  const actionPending = restore.isPending || remove.isPending;
+
+  return (
+    <div className="mt-4 rounded-2xl border border-[var(--border)] p-3.5">
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <History
+          size={15}
+          className={`shrink-0 ${node.kind === "video" ? "text-[var(--cyan)]" : "text-[var(--accent)]"}`}
+        />
+        版本历史
+        <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
+          {node.versionCount > 0
+            ? `共${node.versionCount}版${
+                node.currentVersionNumber != null
+                  ? ` · 当前第${node.currentVersionNumber}版`
+                  : ""
+              }`
+            : "还没有结果"}
+        </span>
+      </p>
+      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+        {node.kind === "reference"
+          ? "这是转为参考图时保留的版本历史。设为当前会改变这张参考图喂给下游的画面；「换一张图」也会新增一版，不覆盖旧版。"
+          : isStitchedOutput(node)
+            ? "每次重新拼接同一条链都保存为新版本，旧成片保留、不自动清理。点任意一版播放对比，设为当前后卡片播放、取帧和下载都用那一版。"
+            : `每次${node.kind === "video" ? "生成或上传视频" : "文生图、图生图或上传"}都保存为新版本，重新生成不会覆盖旧版，也不会自动清理。点任意一版预览大图${
+              node.kind === "video" ? "/播放" : ""
+            }，再点「预览当前版」来回切换，就能和当前版对比。${
+              node.kind === "video" ? "取帧用当前版。" : "转为参考图用当前版。"
+            }`}
+      </p>
+      {busy && versions.length > 0 && (
+        <p className="mt-2 rounded-xl bg-[var(--cyan)]/10 px-3 py-2 text-xs leading-relaxed text-[var(--cyan)]">
+          正在生成中：新结果好了会保存为新版本。生成完成前不能恢复或删除版本，避免和生成写回冲突。
+        </p>
+      )}
+
+      {versionsQuery.isPending ? (
+        <p className="mt-2.5 flex items-center gap-1.5 text-xs text-[var(--dim)]">
+          <Loader2 size={13} className="animate-spin" /> 正在加载版本历史…
+        </p>
+      ) : versionsQuery.isError ? (
+        <div className="mt-2.5">
+          <p role="alert" className="text-xs leading-relaxed text-[var(--accent)]">
+            版本历史没加载出来，节点当前结果不受影响。
+          </p>
+          <button
+            type="button"
+            onClick={() => void versionsQuery.refetch()}
+            className="mt-1.5 rounded-full border border-[var(--border)] px-3.5 py-1.5 text-xs font-semibold"
+          >
+            重新加载版本历史
+          </button>
+        </div>
+      ) : versions.length === 0 ? (
+        <p className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+          还没有生成结果。{node.kind === "video" ? "生成或上传" : "生成"}后会保存为第1版，
+          之后每次重新生成都新增一版，旧版保留在这里可恢复。
+        </p>
+      ) : (
+        <>
+          {preview && (
+            <div className="mt-3">
+              <div className="flex items-center gap-2">
+                <p className="text-xs font-semibold">
+                  预览第{preview.versionNumber}版
+                  <span
+                    className={`ml-1.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold ${
+                      preview.isCurrent
+                        ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                        : "bg-[var(--surface-2)] text-[var(--dim)]"
+                    }`}
+                  >
+                    {preview.isCurrent ? "当前版" : "旧版 · 不是当前版"}
+                  </span>
+                </p>
+                <span className="ml-auto flex shrink-0 gap-1.5">
+                  {!preview.isCurrent && current && (
+                    <button
+                      type="button"
+                      aria-label={`预览当前版（第${current.versionNumber}版）`}
+                      onClick={() => setPreviewId(current.id)}
+                      className="rounded-full border border-[var(--border)] px-2.5 py-1 text-[11px] font-semibold"
+                      style={{ minHeight: 30 }}
+                    >
+                      预览当前版
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="关闭版本预览"
+                    onClick={() => setPreviewId(null)}
+                    className="rounded-full border border-[var(--border)] px-2.5 py-1 text-[11px] font-semibold text-[var(--dim)]"
+                    style={{ minHeight: 30 }}
+                  >
+                    关闭预览
+                  </button>
+                </span>
+              </div>
+              <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
+                {preview.contentType?.startsWith("video/") ? (
+                  <video
+                    key={preview.id}
+                    src={preview.mediaUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="max-h-64 w-full object-contain"
+                    aria-label={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
+                  />
+                ) : (
+                  <img
+                    key={preview.id}
+                    src={preview.mediaUrl}
+                    alt={`${node.title || KIND_LABEL[node.kind]} 第${preview.versionNumber}版`}
+                    className="max-h-64 w-full object-contain"
+                    draggable={false}
+                  />
+                )}
+              </div>
+              <p className="mt-1 px-0.5 text-[11px] text-[var(--dim)]">
+                {formatVersionTime(preview.createdAt)} · {versionMethodText(preview)}
+                {!preview.isCurrent && current
+                  ? `。点「预览当前版」切回第${current.versionNumber}版对比；满意这一版就点下面它的「设为当前」。`
+                  : ""}
+              </p>
+            </div>
+          )}
+
+          <ul className="mt-3 max-h-[360px] space-y-2 overflow-y-auto pr-0.5">
+            {versions.map((version) => {
+              const confirming = confirmDeleteId === version.id;
+              const remaining = versions.filter((v) => v.id !== version.id);
+              const nextCurrent = remaining[0];
+              return (
+                <li
+                  key={version.id}
+                  className={`rounded-xl border p-2.5 ${
+                    version.isCurrent
+                      ? "border-[var(--accent)]/60 bg-[var(--accent)]/5"
+                      : "border-[var(--border)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      aria-label={`预览第${version.versionNumber}版`}
+                      onClick={() => setPreviewId(version.id)}
+                      className="shrink-0 overflow-hidden rounded-lg bg-black/85"
+                      style={{ minHeight: 56 }}
+                    >
+                      {version.contentType?.startsWith("video/") ? (
+                        <video
+                          src={version.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="h-14 w-14 object-cover"
+                          aria-hidden
+                        />
+                      ) : (
+                        <img
+                          src={version.mediaUrl}
+                          alt=""
+                          className="h-14 w-14 object-cover"
+                          draggable={false}
+                        />
+                      )}
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <p className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+                        第{version.versionNumber}版
+                        {version.isCurrent && (
+                          <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--on-accent)]">
+                            当前版
+                          </span>
+                        )}
+                        {previewId === version.id && (
+                          <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--dim)]">
+                            预览中
+                          </span>
+                        )}
+                      </p>
+                      <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+                        {formatVersionTime(version.createdAt)}
+                        <br />
+                        {versionMethodText(version)}
+                      </p>
+                    </div>
+                  </div>
+                  {confirming ? (
+                    <div className="mt-2.5 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5">
+                      <p className="text-xs leading-relaxed text-[var(--accent)]">
+                        确定删除第{version.versionNumber}版？
+                        {version.isCurrent
+                          ? nextCurrent
+                            ? `这是当前版，删除后自动切到剩余最新一版：第${nextCurrent.versionNumber}版。`
+                            : "这是唯一一版，删除后这个节点回到无结果状态。"
+                          : "只删这一版，其余版本和节点连线都不受影响。"}
+                        删除后进回收站，可撤销恢复这一版；彻底删除在顶栏「回收站」里。
+                      </p>
+                      <div className="mt-2 flex gap-2">
+                        <button
+                          type="button"
+                          aria-label={`确认删除第${version.versionNumber}版`}
+                          disabled={busy || actionPending}
+                          onClick={() => remove.mutate(version)}
+                          className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-[var(--on-accent)] disabled:opacity-60"
+                        >
+                          {remove.isPending ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <Trash2 size={13} />
+                          )}
+                          确认删除第{version.versionNumber}版
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="取消删除版本"
+                          disabled={actionPending}
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-full border border-[var(--border)] px-3.5 py-2 text-xs font-semibold disabled:opacity-60"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-2.5 flex gap-2">
+                      <button
+                        type="button"
+                        aria-label={`预览第${version.versionNumber}版大图`}
+                        onClick={() => setPreviewId(version.id)}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-xs font-semibold"
+                      >
+                        <Eye size={13} /> 预览
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={
+                          version.isCurrent
+                            ? `第${version.versionNumber}版已是当前版`
+                            : `把第${version.versionNumber}版设为当前`
+                        }
+                        title={
+                          busy
+                            ? "生成中不能恢复版本，等新结果保存后再操作"
+                            : version.isCurrent
+                              ? "这一版已经是当前版"
+                              : undefined
+                        }
+                        disabled={busy || actionPending || version.isCurrent}
+                        onClick={() => restore.mutate(version)}
+                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold disabled:opacity-60 ${
+                          version.isCurrent
+                            ? "bg-[var(--surface-2)] text-[var(--dim)]"
+                            : "bg-[var(--accent)] text-[var(--on-accent)]"
+                        }`}
+                      >
+                        {restore.isPending && restore.variables?.id === version.id ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <Check size={13} />
+                        )}
+                        {version.isCurrent ? "当前版" : "设为当前"}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`删除第${version.versionNumber}版`}
+                        title={busy ? "生成中不能删除版本，等新结果保存后再操作" : undefined}
+                        disabled={busy || actionPending}
+                        onClick={() => setConfirmDeleteId(version.id)}
+                        className="flex items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-xs font-semibold text-[var(--accent)] disabled:opacity-60"
+                      >
+                        <Trash2 size={13} /> 删除
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+type StitchExportResult = ApiResponse<typeof api, "exportStitchedVideo">;
+
+function formatClockSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "—";
+  if (sec < 60) return `${sec.toFixed(1).replace(/\.0$/, "")}秒`;
+  const minutes = Math.floor(sec / 60);
+  const rest = Math.round(sec - minutes * 60);
+  return `${minutes}分${String(rest).padStart(2, "0")}秒`;
+}
+
+/**
+ * 分段拼接导出 for a video segment (or a 拼接成片 re-exporting its source
+ * chain): resolves the whole 接上一段 chain from whichever segment is
+ * open, lists every segment's current version / probed duration /
+ * state, previews the seams by playing the current versions back to
+ * back, and hard-cut stitches them into one MP4 on export. Forks need
+ * an explicit path choice, cycles and missing/generating segments
+ * block export with the culprits named, and per-segment downloads stay
+ * available as the fallback if server stitching ever fails.
+ */
+function StitchExportSection({
+  node,
+  nodes,
+  edges,
+  onSelectNode,
+  onNotice,
+}: {
+  node: CanvasNode;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  onSelectNode: (id: number) => void;
+  onNotice: NoticeFn;
+}) {
+  const queryClient = useQueryClient();
+  const view = stitchChainView(node, nodes, edges);
+  const pathKey = (path: CanvasNode[]) => path.map((n) => n.id).join("-");
+  const [selectedPathKey, setSelectedPathKey] = useState<string | null>(null);
+  const chosenPath =
+    view.paths.find((p) => pathKey(p) === selectedPathKey) ??
+    (view.paths.length === 1 ? view.paths[0] : undefined);
+  const displaySegments = chosenPath ?? view.paths[0] ?? [];
+  const displayKey = displaySegments.map((n) => n.id).join("-");
+  const ambiguous = view.paths.length > 1 && !chosenPath;
+  const blockers = displaySegments.filter(
+    (n) => stitchSegmentState(n) !== "ready",
+  );
+  const existingOutput = chosenPath
+    ? nodes.find(
+        (n) =>
+          isStitchedOutput(n) && n.meta.stitchChainKey === pathKey(chosenPath),
+      )
+    : undefined;
+
+  const [probed, setProbed] = useState<
+    Record<string, { durationSec: number; width: number; height: number }>
+  >({});
+  const probeKey = (n: CanvasNode) => `${n.id}:${n.mediaUrl ?? ""}`;
+  const recordProbe = (n: CanvasNode, video: HTMLVideoElement) => {
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+    const key = probeKey(n);
+    setProbed((prev) =>
+      prev[key]?.durationSec === video.duration
+        ? prev
+        : {
+            ...prev,
+            [key]: {
+              durationSec: video.duration,
+              width: video.videoWidth,
+              height: video.videoHeight,
+            },
+          },
+    );
+  };
+  const probedDurations = displaySegments.map(
+    (n) => probed[probeKey(n)]?.durationSec,
+  );
+  const totalProbedSec = probedDurations.every((d) => d != null)
+    ? probedDurations.reduce((sum, d) => sum + (d ?? 0), 0)
+    : null;
+  const totalEstimatedSec = displaySegments.reduce(
+    (sum, n) => sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
+    0,
+  );
+
+  const [previewIndex, setPreviewIndex] = useState(0);
+  const [previewAutoplay, setPreviewAutoplay] = useState(false);
+  const [playNonce, setPlayNonce] = useState(0);
+  useEffect(() => {
+    setPreviewIndex(0);
+    setPreviewAutoplay(false);
+  }, [displayKey]);
+  const previewSegment =
+    displaySegments[Math.min(previewIndex, displaySegments.length - 1)];
+  const previewAt = (index: number, autoplay: boolean) => {
+    setPreviewIndex(index);
+    setPreviewAutoplay(autoplay);
+    setPlayNonce((n) => n + 1);
+  };
+
+  const [result, setResult] = useState<StitchExportResult | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const exportMutation = useMutation({
+    mutationFn: () =>
+      api.exportStitchedVideo({
+        nodeId: node.id,
+        pathNodeIds: chosenPath?.map((n) => n.id),
+      }),
+    onSuccess: (r) => {
+      queryClient.invalidateQueries();
+      setResult(r);
+      setFailure(null);
+      onNotice(
+        r.reusedExistingOutput
+          ? `拼接好了：${r.segmentCount}段硬切成 ${formatClockSec(r.durationSec)}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
+          : `拼接好了：${r.segmentCount}段硬切成 ${formatClockSec(r.durationSec)}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
+      );
+    },
+    onError: (e) => {
+      const message = e instanceof Error ? e.message : "拼接失败，再试一次";
+      setFailure(message);
+      onNotice(`拼接没完成：${message}`);
+    },
+  });
+  const canExport =
+    !!chosenPath &&
+    blockers.length === 0 &&
+    !view.cyclic &&
+    !view.sourceMissing &&
+    !exportMutation.isPending;
+
+  const outputNode = isStitchedOutput(node) ? node : existingOutput;
+
+  return (
+    <div className="mt-4 rounded-2xl border border-[var(--cyan)]/50 p-3.5">
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <Download size={15} className="shrink-0 text-[var(--cyan)]" />
+        拼接导出
+        <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
+          {view.sourceMissing
+            ? "原分段已不在画布"
+            : view.cyclic
+              ? "链成环"
+              : `${displaySegments.length}段 · ${
+                  totalProbedSec != null
+                    ? `共${formatClockSec(totalProbedSec)}`
+                    : `约${formatClockSec(totalEstimatedSec)}`
+                }`}
+        </span>
+      </p>
+      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+        {isStitchedOutput(node)
+          ? "这是拼接成片节点，不属于分段链。下面是它来源链的当前状态；重新拼接会用各段现在的当前版更新这个节点为新版本，旧成片保留在版本历史里。"
+          : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版硬切拼接（镜头切换承接的切法，不加转场、不改内容）成一条 MP4，统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。"}
+      </p>
+
+      {isStitchedOutput(node) && (node.meta.stitchedFrom?.length ?? 0) > 0 && (
+        <p className="mt-2 rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+          当前成片由{" "}
+          {(node.meta.stitchedFrom ?? [])
+            .map(
+              (s, i) =>
+                `${i + 1}.「${s.title}」${
+                  s.versionNumber != null ? `第${s.versionNumber}版` : "当前版"
+                }`,
+            )
+            .join("、")}{" "}
+          拼成
+          {node.meta.stitchWidth && node.meta.stitchHeight
+            ? `，${node.meta.stitchWidth}×${node.meta.stitchHeight}`
+            : ""}
+          {node.meta.durationSec
+            ? `，总时长 ${formatClockSec(node.meta.durationSec)}`
+            : ""}
+          。
+        </p>
+      )}
+
+      {view.sourceMissing ? (
+        <div className="mt-2.5">
+          <p role="alert" className="text-xs leading-relaxed text-[var(--amber)]">
+            原分段已经不在这张画布上了，不能重新拼接；当前成片还可以直接下载。
+          </p>
+          {node.mediaUrl && (
+            <a
+              href={node.mediaUrl}
+              download={node.meta.stitchFileName ?? segmentDownloadName(node)}
+              aria-label="下载当前拼接成片 MP4"
+              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--cyan)] px-4 py-2.5 text-sm font-semibold text-[#0b2226]"
+            >
+              <Download size={15} /> 下载当前成片 MP4
+            </a>
+          )}
+        </div>
+      ) : view.cyclic ? (
+        <p
+          role="alert"
+          className="mt-2.5 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--amber)]"
+        >
+          {view.issues.join("；")}理顺之前不能导出，也不会任选一条顺序硬拼。
+        </p>
+      ) : (
+        <>
+          {view.issues.length > 0 && (
+            <div
+              role="alert"
+              className="mt-2.5 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5"
+            >
+              <p className="text-xs leading-relaxed text-[var(--amber)]">
+                这条链顺序不唯一：{view.issues.join("；")}。不会任选一条硬拼——
+                选一条路径再导出，或先整理「接上一段」连线。
+                {ambiguous ? "下面预览的是路径1，选定后才按所选路径导出。" : ""}
+              </p>
+              <div className="mt-2 space-y-1.5" role="group" aria-label="选择拼接路径">
+                {view.paths.map((path, i) => {
+                  const key = pathKey(path);
+                  const selected = chosenPath != null && pathKey(chosenPath) === key;
+                  const pathBlockers = path.filter(
+                    (n) => stitchSegmentState(n) !== "ready",
+                  ).length;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={selected}
+                      aria-label={`选择拼接路径${i + 1}：${path.map((n) => n.title || "未命名视频段").join("到")}`}
+                      onClick={() => setSelectedPathKey(key)}
+                      className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs leading-relaxed ${
+                        selected
+                          ? "bg-[var(--cyan)] font-semibold text-[#0b2226]"
+                          : "border border-[var(--border)] bg-[var(--surface)]"
+                      }`}
+                    >
+                      <span className="shrink-0 font-semibold">路径{i + 1}</span>
+                      <span className="min-w-0 flex-1">
+                        {path.map((n) => n.title || "未命名视频段").join(" → ")}
+                      </span>
+                      <span className="shrink-0">
+                        {path.length}段
+                        {pathBlockers > 0 ? ` · 缺${pathBlockers}段` : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {previewSegment && (
+            <div className="mt-3">
+              <div className="flex items-center gap-2">
+                <p className="text-xs font-semibold">
+                  接缝预览：第{Math.min(previewIndex, displaySegments.length - 1) + 1}/
+                  {displaySegments.length}段「
+                  {previewSegment.title || "未命名视频段"}」
+                  {previewSegment.currentVersionNumber != null
+                    ? ` · 当前第${previewSegment.currentVersionNumber}版`
+                    : ""}
+                </p>
+                <button
+                  type="button"
+                  aria-label="从头连续预览整条链"
+                  onClick={() => previewAt(0, true)}
+                  className="ml-auto shrink-0 rounded-full border border-[var(--cyan)] px-2.5 py-1 text-[11px] font-semibold text-[var(--cyan)]"
+                  style={{ minHeight: 30 }}
+                >
+                  从头连播看接缝
+                </button>
+              </div>
+              <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
+                {stitchSegmentState(previewSegment) === "ready" &&
+                previewSegment.mediaUrl ? (
+                  <video
+                    key={`${previewSegment.id}-${previewSegment.currentVersionNumber ?? 0}-${playNonce}`}
+                    src={previewSegment.mediaUrl}
+                    controls
+                    playsInline
+                    autoPlay={previewAutoplay}
+                    preload="metadata"
+                    className="max-h-56 w-full object-contain"
+                    aria-label={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
+                    onLoadedMetadata={(e) =>
+                      recordProbe(previewSegment, e.currentTarget)
+                    }
+                    onEnded={() => {
+                      if (previewIndex + 1 < displaySegments.length) {
+                        previewAt(previewIndex + 1, true);
+                      } else {
+                        setPreviewAutoplay(false);
+                        onNotice("接缝预览播完了：每段播完自动硬切到下一段，就是导出成片的切法");
+                      }
+                    }}
+                  />
+                ) : (
+                  <div className="flex min-h-32 items-center justify-center px-4 py-6 text-center text-xs leading-relaxed text-white/80">
+                    第{previewIndex + 1}段「{previewSegment.title || "未命名视频段"}」
+                    {stitchSegmentStateText(previewSegment)}，这一段还没有可预览的当前版。
+                    补齐前不能导出，不会跳过它拼出缺段成片。
+                  </div>
+                )}
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="预览上一段"
+                  disabled={previewIndex <= 0}
+                  onClick={() => previewAt(previewIndex - 1, false)}
+                  className="flex-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                >
+                  上一段
+                </button>
+                <span className="shrink-0 px-1 text-[11px] text-[var(--dim)]">
+                  {previewIndex + 1 < displaySegments.length
+                    ? `播完硬切 → 第${previewIndex + 2}段`
+                    : "最后一段"}
+                </span>
+                <button
+                  type="button"
+                  aria-label="预览下一段"
+                  disabled={previewIndex + 1 >= displaySegments.length}
+                  onClick={() => previewAt(previewIndex + 1, false)}
+                  className="flex-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                >
+                  下一段
+                </button>
+              </div>
+            </div>
+          )}
+
+          <ol className="mt-3 space-y-0" aria-label="拼接链分段列表">
+            {displaySegments.map((segment, i) => {
+              const state = stitchSegmentState(segment);
+              const probe = probed[probeKey(segment)];
+              return (
+                <li key={segment.id}>
+                  {i > 0 && (
+                    <p className="flex items-center gap-2 px-2 py-1 text-[11px] font-medium text-[var(--cyan)]">
+                      <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
+                      接缝：硬切 → 第{i + 1}段
+                      <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
+                    </p>
+                  )}
+                  <div
+                    className={`flex items-center gap-2.5 rounded-xl border p-2.5 ${
+                      segment.id === node.id
+                        ? "border-[var(--cyan)]/70 bg-[var(--cyan)]/5"
+                        : "border-[var(--border)]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      aria-label={`预览第${i + 1}段「${segment.title || "未命名视频段"}」`}
+                      onClick={() => previewAt(i, true)}
+                      className="relative shrink-0 overflow-hidden rounded-lg bg-black/85"
+                      style={{ minHeight: 52 }}
+                    >
+                      {state === "ready" && segment.mediaUrl ? (
+                        <video
+                          src={segment.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="h-[52px] w-[52px] object-cover"
+                          aria-hidden
+                          onLoadedMetadata={(e) =>
+                            recordProbe(segment, e.currentTarget)
+                          }
+                        />
+                      ) : (
+                        <span className="flex h-[52px] w-[52px] items-center justify-center text-[11px] text-white/70">
+                          无结果
+                        </span>
+                      )}
+                      <span className="absolute bottom-0.5 left-0.5 rounded bg-black/70 px-1 text-[10px] font-semibold text-white">
+                        {i + 1}
+                      </span>
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <button
+                        type="button"
+                        aria-label={`打开第${i + 1}段「${segment.title || "未命名视频段"}」`}
+                        onClick={() => onSelectNode(segment.id)}
+                        className="block max-w-full truncate text-left text-sm font-semibold"
+                        style={{ minHeight: 24 }}
+                      >
+                        第{i + 1}段 · {segment.title || "未命名视频段"}
+                        {segment.id === node.id ? "（当前打开）" : ""}
+                      </button>
+                      <p
+                        className={`mt-0.5 text-xs leading-relaxed ${
+                          state === "ready"
+                            ? "text-[var(--dim)]"
+                            : "font-medium text-[var(--amber)]"
+                        }`}
+                      >
+                        {segment.currentVersionNumber != null
+                          ? `当前第${segment.currentVersionNumber}版`
+                          : state === "ready"
+                            ? "当前版"
+                            : "无当前版"}
+                        {" · "}
+                        {probe
+                          ? `${formatClockSec(probe.durationSec)}${
+                              probe.width && probe.height
+                                ? ` · ${probe.width}×${probe.height}`
+                                : ""
+                            }`
+                          : `约${formatClockSec(segment.meta.durationSec ?? 10)}（设置时长）`}
+                        {" · "}
+                        {stitchSegmentStateText(segment)}
+                      </p>
+                    </div>
+                    {state === "ready" && segment.mediaUrl && (
+                      <a
+                        href={segment.mediaUrl}
+                        download={segmentDownloadName(segment)}
+                        aria-label={`下载第${i + 1}段「${segment.title || "未命名视频段"}」原文件`}
+                        title="下载本段当前版原文件"
+                        className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--dim)]"
+                        style={{ minHeight: 32 }}
+                      >
+                        <Download size={12} /> 本段
+                      </a>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+
+          {blockers.length > 0 && (
+            <p
+              role="alert"
+              className="mt-2.5 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--amber)]"
+            >
+              还不能导出：缺{" "}
+              {blockers
+                .map((n) => {
+                  const index = displaySegments.findIndex((s) => s.id === n.id);
+                  return `第${index + 1}段「${n.title || "未命名视频段"}」（${stitchSegmentStateText(n)}）`;
+                })
+                .join("、")}
+              。补齐或等生成完成后再拼接，不会拼出缺段的成片。
+            </p>
+          )}
+
+          {outputNode && !result && (
+            <div className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
+              <p className="text-xs leading-relaxed text-[var(--dim)]">
+                已有成片「{outputNode.title || "拼接成片"}」
+                {outputNode.currentVersionNumber != null
+                  ? `（当前第${outputNode.currentVersionNumber}版）`
+                  : ""}
+                。再次导出同一条链会更新它为新版本，不会再堆一个同名节点。
+              </p>
+              <div className="mt-2 flex gap-2">
+                {outputNode.mediaUrl && (
+                  <a
+                    href={outputNode.mediaUrl}
+                    download={
+                      outputNode.meta.stitchFileName ??
+                      segmentDownloadName(outputNode)
+                    }
+                    aria-label={`下载已有成片「${outputNode.title || "拼接成片"}」MP4`}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--cyan)] px-3 py-2 text-xs font-semibold text-[var(--cyan)]"
+                  >
+                    <Download size={13} /> 下载已有成片
+                  </a>
+                )}
+                {outputNode.id !== node.id && (
+                  <button
+                    type="button"
+                    aria-label={`查看成片节点「${outputNode.title || "拼接成片"}」`}
+                    onClick={() => onSelectNode(outputNode.id)}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-xs font-semibold"
+                  >
+                    查看成片节点
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <button
+            type="button"
+            aria-label={
+              displaySegments.length <= 1
+                ? "导出当前段为 MP4"
+                : `拼接 ${displaySegments.length} 段并导出 MP4`
+            }
+            disabled={!canExport}
+            onClick={() => {
+              setFailure(null);
+              exportMutation.mutate();
+            }}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226] disabled:opacity-50"
+          >
+            {exportMutation.isPending ? (
+              <Loader2 size={16} className="animate-spin" />
+            ) : (
+              <Download size={16} />
+            )}
+            {exportMutation.isPending
+              ? "正在拼接…硬切合并中，别重复点"
+              : ambiguous
+                ? "先选一条路径再拼接"
+                : blockers.length > 0
+                  ? "缺段，补齐后才能拼接"
+                  : displaySegments.length <= 1
+                    ? "导出当前段为 MP4"
+                    : `拼接 ${displaySegments.length} 段并导出 MP4`}
+          </button>
+          <p className="mt-1.5 px-1 text-[11px] leading-relaxed text-[var(--dim)]">
+            拼接用每段现在的当前版（恢复过旧版就用恢复后的那版）。分辨率以最大一段为准等比缩放补边、不拉伸；总时长约等于各段之和。
+          </p>
+
+          {exportMutation.isPending && (
+            <p className="mt-2 flex items-center gap-1.5 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]">
+              <Loader2 size={13} className="animate-spin" />
+              拼接中：正在统一分辨率/帧率并硬切合并 {displaySegments.length}{" "}
+              段，好了会存成成片节点并给出下载。
+            </p>
+          )}
+
+          {failure && !exportMutation.isPending && (
+            <div
+              role="alert"
+              className="mt-2 rounded-xl border border-[var(--accent)]/50 bg-[var(--accent)]/8 px-3 py-2.5"
+            >
+              <p className="text-xs leading-relaxed text-[var(--accent)]">
+                拼接失败：{failure}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                没有建半成品节点，原段和已有成片都不受影响。降级办法：用上面每段的「本段」按钮逐段下载当前版原文件，手动拼接。
+              </p>
+            </div>
+          )}
+
+          {result && !exportMutation.isPending && (
+            <div className="mt-2 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3 py-2.5">
+              <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--cyan)]">
+                <Check size={15} /> 拼接完成
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                {result.segmentCount}段硬切成 {formatClockSec(result.durationSec)} ·{" "}
+                {result.width}×{result.height} · {result.fps}fps · H.264/AAC。
+                {result.reusedExistingOutput
+                  ? `已更新已有成片「${result.outputTitle}」为第${result.versionNumber}版（共${result.versionCount}版）。`
+                  : `成片节点「${result.outputTitle}」已建在链旁（第${result.versionNumber}版），可以在画布里播放和取帧。`}
+              </p>
+              <div className="mt-2 flex gap-2">
+                <a
+                  href={result.mediaUrl}
+                  download={result.fileName}
+                  aria-label={`下载拼接成片 MP4（${result.fileName}）`}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--cyan)] px-3 py-2.5 text-sm font-semibold text-[#0b2226]"
+                >
+                  <Download size={15} /> 下载 MP4
+                </a>
+                <button
+                  type="button"
+                  aria-label={`查看成片节点「${result.outputTitle}」`}
+                  onClick={() => onSelectNode(result.outputNodeId)}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--cyan)] px-3 py-2.5 text-sm font-semibold text-[var(--cyan)]"
+                >
+                  查看成片节点
+                </button>
+              </div>
+              <p className="mt-1.5 break-all px-0.5 text-[11px] text-[var(--dim)]">
+                文件名：{result.fileName}
+              </p>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 生成前拼词预览： what generation would actually send right now,
+ * assembled on the server by the same functions generation uses
+ * (previewGeneration — no preview-only copy of the assembly). Image
+ * nodes preview 文生图 and 图生图 separately; video segments show the
+ * seam mode, duration and linked-prompt inclusion. The panel variant
+ * always shows the summary line (model, references with roles, seam,
+ * warning count) and expands to the full prompt, the reference
+ * send-list and concentrated warnings; the queue variant is a
+ * per-segment expander in the batch precheck that only fetches when
+ * opened. Unsaved panel edits are passed as a debounced draft, and
+ * canvas mutations invalidate the query, so the preview follows body /
+ * link / order / role / model changes instead of showing a stale
+ * assembly. Generation itself is unchanged — no confirmation gate.
+ */
+function GenerationPreviewSection({
+  nodeId,
+  draft,
+  onNotice,
+  variant,
+  ariaContext,
+}: {
+  nodeId: number;
+  draft?: NodeDraft;
+  onNotice: NoticeFn;
+  variant: "panel" | "queue";
+  ariaContext?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [selectedMode, setSelectedMode] = useState<PreviewMode["mode"] | null>(
+    null,
+  );
+  // Debounce the unsaved draft so typing refreshes the preview shortly
+  // after a pause, without a request per keystroke.
+  const draftKey = draft ? JSON.stringify(draft) : "";
+  const [debouncedDraft, setDebouncedDraft] = useState<NodeDraft | undefined>(
+    draft,
+  );
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedDraft(draft), 400);
+    return () => window.clearTimeout(timer);
+    // draft identity changes every render; only its content matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
+  const draftPending = (debouncedDraft ? JSON.stringify(debouncedDraft) : "") !== draftKey;
+
+  const preview = useQuery({
+    queryKey: [
+      "generationPreview",
+      nodeId,
+      debouncedDraft ? JSON.stringify(debouncedDraft) : "",
+    ],
+    queryFn: () => api.previewGeneration({ nodeId, draft: debouncedDraft }),
+    enabled: variant === "panel" || expanded,
+    placeholderData: (prev) => prev,
+  });
+  const data = preview.data;
+  const defaultMode: PreviewMode["mode"] =
+    data?.kind === "image"
+      ? data.modes.some((m) => m.mode === "image" && m.sentCount > 0)
+        ? "image"
+        : "text"
+      : "video";
+  const activeMode =
+    data?.modes.find((m) => m.mode === (selectedMode ?? defaultMode)) ??
+    data?.modes[0];
+  const refreshing = preview.isFetching || draftPending;
+
+  const seamText =
+    data?.kind !== "video"
+      ? null
+      : data.seam === "first-frame"
+        ? "首帧锁定 · 不切镜"
+        : data.seam === "shot-cut"
+          ? "镜头切换承接"
+          : "无上一段承接";
+  const orientationText =
+    data?.orientation === "portrait"
+      ? "竖图 9:16"
+      : data?.orientation === "square"
+        ? "方图 1:1"
+        : data?.orientation === "landscape"
+          ? "横图 16:9"
+          : null;
+  const refsSummary = activeMode
+    ? activeMode.references.length === 0
+      ? "没有连入参考图"
+      : `参考图 ${activeMode.references.length} 张（${activeMode.references
+          .map((r) => `图${r.linkedIndex}「${r.title}」${r.role}`)
+          .join("、")}）`
+    : "";
+  const sentSummary = activeMode
+    ? activeMode.mode === "text"
+      ? "文生图不发送参考图"
+      : `发送 ${activeMode.sentCount} 张参考图`
+    : "";
+
+  const copyPreviewPrompt = async () => {
+    if (!activeMode) return;
+    const ok = await copyText(activeMode.promptText);
+    onNotice(
+      ok
+        ? `已复制${activeMode.label}实际发送的提示词全文`
+        : "复制没成功，展开预览长按文本手动复制",
+    );
+  };
+
+  const header = (
+    <div className="flex items-center gap-1.5">
+      <Eye
+        size={15}
+        className={`shrink-0 ${data?.kind === "video" ? "text-[var(--cyan)]" : "text-[var(--accent)]"}`}
+      />
+      <p className="text-sm font-semibold">生成前预览</p>
+      {activeMode && (
+        <span
+          className={`ml-1 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+            activeMode.warnings.length > 0
+              ? "bg-[var(--amber)]/15 text-[var(--amber)]"
+              : "bg-[var(--cyan)]/12 text-[var(--cyan)]"
+          }`}
+        >
+          {activeMode.warnings.length > 0
+            ? `${activeMode.warnings.length} 条警告`
+            : "无警告"}
+        </span>
+      )}
+      {refreshing && data && (
+        <span className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--dim)]" role="status">
+          <Loader2 size={11} className="animate-spin" /> 刷新中
+        </span>
+      )}
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={
+          ariaContext
+            ? expanded
+              ? `收起${ariaContext}的生成前预览`
+              : `查看${ariaContext}的生成前预览`
+            : expanded
+              ? "收起生成前预览"
+              : "展开生成前预览，看最终拼词"
+        }
+        onClick={() => setExpanded((v) => !v)}
+        className="ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-2)]"
+      >
+        {expanded ? "收起" : "展开看拼词"}
+        <ChevronDown
+          size={13}
+          className={expanded ? "rotate-180 transition-transform" : "transition-transform"}
+        />
+      </button>
+    </div>
+  );
+
+  const body = (
+    <>
+      {preview.isPending && !data ? (
+        <p className="mt-2 flex items-center gap-1.5 text-xs text-[var(--dim)]" role="status">
+          <Loader2 size={13} className="animate-spin" /> 正在按实际生成方式组装预览…
+        </p>
+      ) : preview.isError && !data ? (
+        <div role="alert" className="mt-2 rounded-xl border border-[var(--accent)]/50 bg-[var(--accent)]/8 px-3 py-2.5">
+          <p className="text-xs leading-relaxed text-[var(--accent)]">
+            生成前预览没组装出来：
+            {preview.error instanceof Error ? preview.error.message : "再试一次"}
+          </p>
+          <button
+            type="button"
+            aria-label="重新组装生成前预览"
+            onClick={() => void preview.refetch()}
+            className="mt-2 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-semibold"
+          >
+            重新组装预览
+          </button>
+        </div>
+      ) : data && activeMode ? (
+        <>
+          <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+            模型：{data.model.label}
+            {data.model.presetModel ? `（${data.model.presetModel}）` : ""}
+            {data.model.complete ? "" : " · 配置不完整"}
+            {orientationText ? ` · 画幅 ${orientationText}` : ""}
+            {seamText ? ` · 承接：${seamText}` : ""}
+            {data.kind === "video" && data.durationSec != null
+              ? ` · 约${formatSec(Math.min(data.durationSec, 10))}秒${data.durationSec > 10 ? `（设定${formatSec(data.durationSec)}秒，超过单段上限）` : ""}`
+              : ""}
+            {" · "}
+            {refsSummary} · {sentSummary}
+            {activeMode.warnings.length > 0
+              ? ` · ${activeMode.warnings.length} 条警告（展开看）`
+              : " · 无警告"}
+          </p>
+
+          {data.kind === "image" && (
+            <div className="mt-2 flex gap-1.5" role="group" aria-label="预览哪种生成方式">
+              {data.modes.map((m) => (
+                <button
+                  key={m.mode}
+                  type="button"
+                  aria-pressed={activeMode.mode === m.mode}
+                  aria-label={`预览${m.label}的拼词`}
+                  onClick={() => setSelectedMode(m.mode)}
+                  className={`rounded-full px-3 py-1.5 text-xs font-semibold ${
+                    activeMode.mode === m.mode
+                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "border border-[var(--border)] text-[var(--dim)]"
+                  }`}
+                >
+                  {m.mode === "text" ? "文生图预览" : "图生图预览"}
+                  {m.warnings.length > 0 ? ` · ${m.warnings.length}警告` : ""}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {expanded && (
+            <div className="mt-2.5 space-y-2.5">
+              {data.status === "generating" && (
+                <p role="status" className="rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+                  正在生成中：下面是按当前画布内容组装的预览；正在生成的那一次用的是它开始时的组装，
+                  如果开始后改过正文、连线或参考顺序，下面可能和那一次不同。
+                </p>
+              )}
+
+              {activeMode.warnings.length > 0 ? (
+                <div role="alert" className="rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--amber)]">
+                    <AlertTriangle size={13} className="shrink-0" />
+                    {activeMode.label}的警告（{activeMode.warnings.length} 条）
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {activeMode.warnings.map((w) => (
+                      <li key={w.code + w.message} className="text-xs leading-relaxed text-[var(--amber)]">
+                        · {w.message}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p role="status" className="flex items-center gap-1.5 rounded-xl border border-[var(--cyan)]/40 bg-[var(--cyan)]/8 px-3 py-2.5 text-xs font-medium text-[var(--cyan)]">
+                  <Check size={13} className="shrink-0" />
+                  无警告：提示词、连线方向、参考图、模型配置{data.kind === "video" ? "、时长和承接方式" : ""}都没发现问题。
+                </p>
+              )}
+
+              <div className="rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
+                <p className="text-xs font-semibold">拼词来源</p>
+                <ul className="mt-1 space-y-0.5 text-xs leading-relaxed text-[var(--dim)]">
+                  {data.linkedPrompts.length === 0 ? (
+                    <li>没有连入提示词节点。</li>
+                  ) : (
+                    data.linkedPrompts.map((p) => (
+                      <li key={p.nodeId}>
+                        提示词节点「{p.title}」：{p.note}
+                        {p.included ? "。" : "。"}
+                      </li>
+                    ))
+                  )}
+                  <li>
+                    本节点框里的文字：
+                    {!data.ownBody.hasText
+                      ? "没有写。"
+                      : data.ownBody.included
+                        ? data.linkedPrompts.some((p) => p.included)
+                          ? "已作为补充包含在拼词里。"
+                          : "已包含在拼词里。"
+                        : "与连入提示词内容相同，未重复包含。"}
+                  </li>
+                  {data.reversedPrompts.map((p) => (
+                    <li key={p.nodeId} className="font-medium text-[var(--amber)]">
+                      反向连着提示词节点「{p.title}」：方向反了，{p.hasText ? "它的全文不会被带入。" : "里面也没有文字。"}
+                    </li>
+                  ))}
+                  {data.kind === "video" && (
+                    <li>
+                      承接方式：{seamText}
+                      {data.prevSegmentTitle ? `（上一段「${data.prevSegmentTitle}」）` : ""}
+                      ；时长约{formatSec(Math.min(data.durationSec ?? 10, 10))}秒。
+                    </li>
+                  )}
+                </ul>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold">
+                  参考图（{activeMode.mode === "text" ? "文生图全部不发送" : "按发送顺序"}）
+                </p>
+                {activeMode.references.length === 0 ? (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                    没有连入参考图，{activeMode.label}只按文字生成。
+                  </p>
+                ) : (
+                  <ul className="mt-1.5 space-y-1.5">
+                    {activeMode.references.map((ref) => (
+                      <li
+                        key={ref.nodeId}
+                        className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 ${
+                          ref.sent
+                            ? "border-[var(--border)]"
+                            : "border-dashed border-[var(--border)] opacity-75"
+                        }`}
+                      >
+                        <RefThumb mediaUrl={ref.mediaUrl} missing={!ref.hasImage} title={ref.title} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block break-words text-sm font-medium">
+                            {ref.sent ? `发送图${ref.sendIndex}` : `连入图${ref.linkedIndex}`} · {ref.title}
+                          </span>
+                          <span className="mt-0.5 flex flex-wrap gap-1 text-[11px] text-[var(--dim)]">
+                            <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5">{ref.role}</span>
+                            {ref.sent && ref.sendIndex !== ref.linkedIndex && (
+                              <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5">
+                                连入顺序第{ref.linkedIndex}张
+                              </span>
+                            )}
+                            {!ref.hasFile && (
+                              <span className="rounded-full bg-[var(--amber)]/15 px-1.5 py-0.5 font-semibold text-[var(--amber)]">
+                                还没图
+                              </span>
+                            )}
+                            {ref.hasFile && !ref.hasImage && (
+                              <span className="rounded-full bg-[var(--amber)]/15 px-1.5 py-0.5 font-semibold text-[var(--amber)]">
+                                不是图片文件
+                              </span>
+                            )}
+                          </span>
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            ref.sent
+                              ? "bg-[var(--cyan)]/15 text-[var(--cyan)]"
+                              : "bg-[var(--amber)]/15 text-[var(--amber)]"
+                          }`}
+                        >
+                          {ref.sent ? "发送" : "不发送"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div>
+                <div className="flex items-center gap-2">
+                  <p className="text-xs font-semibold">
+                    最终提示词全文（{activeMode.label}实际发送）
+                  </p>
+                  <button
+                    type="button"
+                    aria-label={`复制${activeMode.label}实际发送的提示词全文`}
+                    onClick={() => void copyPreviewPrompt()}
+                    className="ml-auto flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--surface-2)]"
+                  >
+                    <Copy size={11} /> 复制这份拼词
+                  </button>
+                </div>
+                <pre className="mt-1.5 max-h-72 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-[var(--surface-2)] px-3 py-2.5 font-sans text-xs leading-relaxed text-[var(--text)]">
+                  {activeMode.promptText || "（拼词是空的）"}
+                </pre>
+                <p className="mt-1 px-0.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                  {activeMode.copyPromptMatches
+                    ? "与「复制完整提示词」复制的是同一份文字。"
+                    : "这是预设接口实际收到的文字，与「复制完整提示词」不完全一样：预设发送时会加上画幅等行，文生图不带参考图锁定行、图生图按实际发送的图编号。"}
+                  {" "}组装于 {new Date(data.assembledAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                  {refreshing ? "，正在按最新编辑刷新…" : "，改正文、连线、顺序或模型后会自动刷新。"}
+                </p>
+              </div>
+            </div>
+          )}
+        </>
+      ) : null}
+    </>
+  );
+
+  if (variant === "queue") {
+    return (
+      <div className="mt-2 border-t border-[var(--border)] pt-2">
+        {header}
+        {expanded && body}
+      </div>
+    );
+  }
+  return (
+    <div className="mt-4 rounded-2xl border border-[var(--border)] p-3.5">
+      {header}
+      {body}
+    </div>
+  );
+}
+
+/**
+ * 批量生成队列 panel section, next to 拼接导出： the whole 接上一段
+ * chain queued for generation in order, one segment at a time. The
+ * precheck (server previewGenerationQueue, the same logic that runs
+ * again at start and at each segment's launch) lists every segment as
+ * 将排队 / 跳过（已有结果）/ 预检未通过·已排除 with reasons before
+ * anything starts. Default mode queues only missing + failed segments;
+ * 全部重新生成 is an explicit checkbox. While a queue runs this shows
+ * its persisted per-segment state and the cancel entry; after it ends,
+ * the summary and 只重试失败段. Forks need a path choice and cycles
+ * block, exactly like stitch export.
+ */
+function queueItemStatusText(item: QueueItem): string {
+  switch (item.status) {
+    case "queued":
+      return "排队中";
+    case "running":
+      return "生成中";
+    case "done":
+      return item.versionNumber != null
+        ? `已完成 · 第${item.versionNumber}版`
+        : "已完成";
+    case "failed":
+      return "失败";
+    case "skipped":
+      return "已跳过";
+    case "cancelled":
+      return "已取消";
+  }
+}
+
+function queueSummaryText(queue: GenerationQueue): string {
+  const c = queue.counts;
+  return `成功 ${c.done} 段 · 失败 ${c.failed} 段 · 跳过 ${c.skipped} 段${c.cancelled > 0 ? ` · 取消 ${c.cancelled} 段` : ""}${c.queued > 0 ? ` · 排队中 ${c.queued} 段` : ""}${c.running > 0 ? ` · 生成中 ${c.running} 段` : ""}`;
+}
+
+function GenerationQueueSection({
+  node,
+  nodes,
+  edges,
+  queues,
+  onSelectNode,
+  onNotice,
+  flushDraft,
+  draft,
+}: {
+  node: CanvasNode;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  queues: GenerationQueue[];
+  onSelectNode: (id: number) => void;
+  onNotice: NoticeFn;
+  flushDraft: () => Promise<void>;
+  /** Unsaved panel draft of the opened segment, for its preview. */
+  draft: NodeDraft;
+}) {
+  const queryClient = useQueryClient();
+  const invalidate = useCallback(() => queryClient.invalidateQueries(), [queryClient]);
+  const view = stitchChainView(node, nodes, edges, "queue");
+  const pathKey = (path: CanvasNode[]) => path.map((n) => n.id).join("-");
+  const [selectedPathKey, setSelectedPathKey] = useState<string | null>(null);
+  const chosenPath =
+    view.paths.find((p) => pathKey(p) === selectedPathKey) ??
+    (view.paths.length === 1 ? view.paths[0] : undefined);
+  const displaySegments = chosenPath ?? view.paths[0] ?? [];
+  const chosenKey = chosenPath ? pathKey(chosenPath) : null;
+  const ambiguous = view.paths.length > 1 && !chosenPath;
+  const [includeCompleted, setIncludeCompleted] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+
+  const chainSegmentIds = useMemo(
+    () => new Set(view.paths.flatMap((p) => p.map((n) => n.id))),
+    [view.paths],
+  );
+  const activeQueue = queues.find(
+    (q) =>
+      (q.status === "running" || q.status === "cancelling") &&
+      q.items.some((i) => chainSegmentIds.has(i.nodeId)),
+  );
+  const latestQueue =
+    !activeQueue && chosenKey
+      ? queues.find(
+          (q) =>
+            q.chainKey === chosenKey &&
+            (q.status === "done" || q.status === "cancelled"),
+        )
+      : undefined;
+
+  // Precheck preview from the server (same logic as start). The
+  // signature covers node saves/status/media and link changes, so the
+  // preview refreshes itself after autosave or a queue state change.
+  const previewSignature = useMemo(
+    () =>
+      [
+        nodes
+          .map((n) => `${n.id}:${n.updatedAt}:${n.status}:${n.mediaUrl ? 1 : 0}`)
+          .join("|"),
+        edges.map((e) => `${e.fromId}>${e.toId}:${e.label}`).join("|"),
+        queues
+          .map((q) => `${q.id}:${q.status}:${q.items.map((i) => i.status).join(",")}`)
+          .join("|"),
+      ].join("#"),
+    [nodes, edges, queues],
+  );
+  const preview = useQuery({
+    queryKey: ["queuePreview", node.id, chosenKey, includeCompleted, previewSignature],
+    queryFn: () =>
+      api.previewGenerationQueue({
+        nodeId: node.id,
+        pathNodeIds: chosenPath?.map((n) => n.id),
+        includeCompleted,
+      }),
+    enabled: !!chosenPath && !activeQueue && !view.cyclic && !view.sourceMissing,
+  });
+
+  const onError = (e: unknown) =>
+    onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+  const startQueue = useMutation({
+    mutationFn: async () => {
+      await flushDraft();
+      return api.startGenerationQueue({
+        nodeId: node.id,
+        pathNodeIds: chosenPath?.map((n) => n.id),
+        includeCompleted,
+      });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      const q = r.queue;
+      const running = q.items.find((i) => i.status === "running");
+      onNotice(
+        q.status === "done" || q.status === "cancelled"
+          ? `队列已结束：${queueSummaryText(q)}。${q.counts.failed > 0 ? "失败段可以在队列区只重试失败段。" : ""}`
+          : `已开始整链排队生成：${q.counts.queued + q.counts.running} 段将按链顺序逐段生成${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，跳过 ${q.counts.skipped} 段。某段失败不会卡住后面的段，结束后可以只重试失败段。`,
+      );
+    },
+    onError,
+  });
+  const cancelQueue = useMutation({
+    mutationFn: () => api.cancelGenerationQueue({ queueId: activeQueue?.id ?? 0 }),
+    onSuccess: (r) => {
+      invalidate();
+      setConfirmCancel(false);
+      const running = r.queue.items.find((i) => i.status === "running");
+      onNotice(
+        r.queue.status === "cancelling" && running
+          ? `已取消队列：还没开始的段不再启动；正在生成的第${running.position}段「${running.title}」没法真正取消，会生成完并保存为新版本，之后队列结束。`
+          : `队列已取消：${queueSummaryText(r.queue)}。可以重新排队。`,
+      );
+    },
+    onError,
+  });
+  const retryFailed = useMutation({
+    mutationFn: () => api.retryFailedQueue({ queueId: latestQueue?.id ?? 0 }),
+    onSuccess: (r) => {
+      invalidate();
+      const q = r.queue;
+      const running = q.items.find((i) => i.status === "running");
+      onNotice(
+        q.status === "done" || q.status === "cancelled"
+          ? `重试队列已结束：${queueSummaryText(q)}。`
+          : `已只重试失败段：${q.counts.queued + q.counts.running} 段按原顺序排队${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，已成功的段不会重跑。`,
+      );
+    },
+    onError,
+  });
+
+  const runningItem = activeQueue?.items.find((i) => i.status === "running");
+  const settledCount = activeQueue
+    ? activeQueue.counts.done +
+      activeQueue.counts.failed +
+      activeQueue.counts.skipped +
+      activeQueue.counts.cancelled
+    : 0;
+
+  return (
+    <div className="mt-4 rounded-2xl border border-[var(--cyan)]/50 p-3.5">
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <ListVideo size={15} className="shrink-0 text-[var(--cyan)]" />
+        批量生成队列
+        <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
+          {view.sourceMissing
+            ? "原分段已不在画布"
+            : view.cyclic
+              ? "链成环"
+              : activeQueue
+                ? activeQueue.status === "cancelling"
+                  ? "取消中"
+                  : `进行中 ${settledCount}/${activeQueue.counts.total}`
+                : `${displaySegments.length}段链`}
+        </span>
+      </p>
+      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+        整链排队生成：按「接上一段」的顺序逐段生成，一段完成再启动下一段，提示词组装、参考图顺序和承接方式与单段生成相同，每段结果照常进版本历史。默认只排未生成和失败的段，已有结果的跳过；某段失败会记录原因并继续后面的段，结束后可以只重试失败段。队列状态保存在服务端，刷新或重开画布还在。
+      </p>
+
+      {view.sourceMissing ? (
+        <p role="alert" className="mt-2.5 text-xs leading-relaxed text-[var(--amber)]">
+          原分段已经不在这张画布上了，不能整链排队。
+        </p>
+      ) : view.cyclic ? (
+        <p
+          role="alert"
+          className="mt-2.5 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--amber)]"
+        >
+          {view.issues.join("；")}理顺之前不能排队，也不会任选一条顺序生成。
+        </p>
+      ) : activeQueue ? (
+        <>
+          <p className="mt-2.5 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]" role="status">
+            {activeQueue.status === "cancelling"
+              ? `队列取消中：还没开始的段已取消、不再启动${runningItem ? `；正在生成的第${runningItem.position}段「${runningItem.title}」会生成完并保存，之后队列结束` : ""}。`
+              : `队列进行中：${queueSummaryText(activeQueue)}。${runningItem ? `当前生成第${runningItem.position}段「${runningItem.title}」，好了自动开始下一段。` : ""}排队中/生成中的段，单段生成按钮已禁用，避免双开。`}
+          </p>
+          <ol className="mt-2.5 space-y-1.5" aria-label="生成队列分段状态">
+            {activeQueue.items.map((item) => (
+              <li
+                key={item.id}
+                className={`rounded-xl border p-2.5 ${
+                  item.status === "running"
+                    ? "border-[var(--cyan)]/70 bg-[var(--cyan)]/5"
+                    : "border-[var(--border)]"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label={`打开第${item.position}段「${item.title}」`}
+                    onClick={() => onSelectNode(item.nodeId)}
+                    className="min-w-0 flex-1 truncate text-left text-sm font-semibold"
+                    style={{ minHeight: 24 }}
+                  >
+                    第{item.position}段 · {item.title}
+                    {item.nodeId === node.id ? "（当前打开）" : ""}
+                  </button>
+                  <span
+                    className={`flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      item.status === "running" || item.status === "queued"
+                        ? "bg-[var(--cyan)]/15 text-[var(--cyan)]"
+                        : item.status === "failed"
+                          ? "bg-[var(--accent)]/12 text-[var(--accent)]"
+                          : "bg-[var(--surface-2)] text-[var(--dim)]"
+                    }`}
+                  >
+                    {(item.status === "running" || item.status === "queued") && (
+                      <span className="generating-dot h-1.5 w-1.5 rounded-full bg-[var(--cyan)]" aria-hidden />
+                    )}
+                    {queueItemStatusText(item)}
+                  </span>
+                </div>
+                {item.reason && (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{item.reason}</p>
+                )}
+              </li>
+            ))}
+          </ol>
+          {activeQueue.status === "running" &&
+            (confirmCancel ? (
+              <div className="mt-3 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5">
+                <p className="text-xs leading-relaxed text-[var(--amber)]">
+                  确认取消队列？
+                  {runningItem
+                    ? `正在生成的第${runningItem.position}段「${runningItem.title}」没法真正取消，会生成完并保存为新版本；还没开始的 ${activeQueue.counts.queued} 段将取消、不再启动。`
+                    : `还没开始的 ${activeQueue.counts.queued} 段将全部取消、不再启动。`}
+                  已完成和已失败的段保持原样，之后可以重新排队。
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    aria-label="确认取消队列"
+                    disabled={cancelQueue.isPending}
+                    onClick={() => cancelQueue.mutate()}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2.5 text-xs font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                  >
+                    {cancelQueue.isPending ? <Loader2 size={13} className="animate-spin" /> : null}
+                    确认取消队列
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="继续队列"
+                    disabled={cancelQueue.isPending}
+                    onClick={() => setConfirmCancel(false)}
+                    className="flex flex-1 items-center justify-center rounded-full border border-[var(--border)] px-3 py-2.5 text-xs font-semibold disabled:opacity-50"
+                  >
+                    继续队列
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                aria-label="取消队列"
+                onClick={() => setConfirmCancel(true)}
+                className="mt-3 flex w-full items-center justify-center gap-2 rounded-full border border-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--accent)]"
+              >
+                取消队列
+              </button>
+            ))}
+        </>
+      ) : (
+        <>
+          {view.issues.length > 0 && (
+            <div
+              role="alert"
+              className="mt-2.5 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5"
+            >
+              <p className="text-xs leading-relaxed text-[var(--amber)]">
+                这条链顺序不唯一：{view.issues.join("；")}。不会任选一条生成——选一条路径再排队，或先整理「接上一段」连线。
+                {ambiguous ? "下面预览的是路径1，选定后才按所选路径排队。" : ""}
+              </p>
+              <div className="mt-2 space-y-1.5" role="group" aria-label="选择队列路径">
+                {view.paths.map((path, i) => {
+                  const key = pathKey(path);
+                  const selected = chosenPath != null && pathKey(chosenPath) === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={selected}
+                      aria-label={`选择队列路径${i + 1}：${path.map((n) => n.title || "未命名视频段").join("到")}`}
+                      onClick={() => setSelectedPathKey(key)}
+                      className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs leading-relaxed ${
+                        selected
+                          ? "bg-[var(--cyan)] font-semibold text-[#0b2226]"
+                          : "border border-[var(--border)] bg-[var(--surface)]"
+                      }`}
+                    >
+                      <span className="shrink-0 font-semibold">路径{i + 1}</span>
+                      <span className="min-w-0 flex-1">
+                        {path.map((n) => n.title || "未命名视频段").join(" → ")}
+                      </span>
+                      <span className="shrink-0">{path.length}段</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {latestQueue && (
+            <div className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
+              <p className="text-xs leading-relaxed text-[var(--dim)]" role="status">
+                上次队列{latestQueue.status === "cancelled" ? "已取消" : "已结束"}
+                {latestQueue.mode === "retry"
+                  ? "（只重试失败段）"
+                  : latestQueue.mode === "all"
+                    ? "（全部重新生成）"
+                    : ""}
+                ：{queueSummaryText(latestQueue)}。
+                {latestQueue.items
+                  .filter((i) => i.status === "failed")
+                  .map((i) => `第${i.position}段「${i.title}」失败：${i.reason}`)
+                  .join("；")}
+              </p>
+              {latestQueue.counts.failed > 0 && (
+                <button
+                  type="button"
+                  aria-label={`只重试失败段（${latestQueue.counts.failed}段）`}
+                  disabled={retryFailed.isPending || ambiguous}
+                  onClick={() => retryFailed.mutate()}
+                  className="mt-2 flex w-full items-center justify-center gap-2 rounded-full border border-[var(--cyan)] px-4 py-2.5 text-sm font-semibold text-[var(--cyan)] disabled:opacity-50"
+                >
+                  {retryFailed.isPending ? <Loader2 size={15} className="animate-spin" /> : null}
+                  只重试失败段（{latestQueue.counts.failed}段）
+                </button>
+              )}
+            </div>
+          )}
+
+          <label className="mt-3 flex items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5">
+            <input
+              type="checkbox"
+              checked={includeCompleted}
+              disabled={startQueue.isPending}
+              onChange={(e) => setIncludeCompleted(e.target.checked)}
+              aria-label="全部重新生成，包含已有结果段"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--cyan)]"
+            />
+            <span className="text-xs leading-relaxed">
+              <span className="font-semibold">全部重新生成</span>
+              <span className="text-[var(--dim)]">
+                （包含已有结果段；不勾选时已有结果段默认跳过。重新生成的结果进版本历史，不覆盖旧版，不满意可恢复。）
+              </span>
+            </span>
+          </label>
+
+          {ambiguous ? (
+            <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]" role="status">
+              先在上面选一条路径，再看这条路径的预检并排队。
+            </p>
+          ) : preview.isPending ? (
+            <p className="mt-2.5 flex items-center gap-1.5 text-xs text-[var(--dim)]" role="status">
+              <Loader2 size={13} className="animate-spin" /> 正在整链预检…
+            </p>
+          ) : preview.isError ? (
+            <div role="alert" className="mt-2.5 rounded-xl border border-[var(--accent)]/50 bg-[var(--accent)]/8 px-3 py-2.5">
+              <p className="text-xs leading-relaxed text-[var(--accent)]">
+                预检没完成：{preview.error instanceof Error ? preview.error.message : "再试一次"}
+              </p>
+              <button
+                type="button"
+                aria-label="重新预检"
+                onClick={() => void preview.refetch()}
+                className="mt-2 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-semibold"
+              >
+                重新预检
+              </button>
+            </div>
+          ) : preview.data ? (
+            <>
+              <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]" role="status">
+                预检：可排队 {preview.data.queueCount} 段 · 跳过 {preview.data.skipCount} 段
+                （已有结果）· 预检未通过 {preview.data.blockedCount} 段（已排除，不会排到一半才弹窗）。
+              </p>
+              <ol className="mt-2 space-y-1.5" aria-label="整链排队预检列表">
+                {preview.data.segments.map((segment) => (
+                  <li key={segment.nodeId} className="rounded-xl border border-[var(--border)] p-2.5">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-label={`打开第${segment.position}段「${segment.title}」`}
+                        onClick={() => onSelectNode(segment.nodeId)}
+                        className="min-w-0 flex-1 truncate text-left text-sm font-semibold"
+                        style={{ minHeight: 24 }}
+                      >
+                        第{segment.position}段 · {segment.title}
+                        {segment.nodeId === node.id ? "（当前打开）" : ""}
+                      </button>
+                      <span
+                        className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          segment.disposition === "queue"
+                            ? "bg-[var(--cyan)]/15 text-[var(--cyan)]"
+                            : segment.disposition === "blocked"
+                              ? "bg-[var(--amber)]/15 text-[var(--amber)]"
+                              : "bg-[var(--surface-2)] text-[var(--dim)]"
+                        }`}
+                      >
+                        {segment.disposition === "queue"
+                          ? "将排队"
+                          : segment.disposition === "blocked"
+                            ? "预检未通过 · 已排除"
+                            : "跳过"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--dim)]">
+                      {segment.hasResult
+                        ? `已有结果${segment.currentVersionNumber != null ? `（当前第${segment.currentVersionNumber}版）` : ""}`
+                        : segment.nodeStatus === "failed"
+                          ? "上次生成失败 · 无当前结果"
+                          : "未生成"}
+                    </p>
+                    {segment.reasons.map((reason) => (
+                      <p
+                        key={reason}
+                        className={`mt-1 text-xs leading-relaxed ${
+                          segment.disposition === "blocked"
+                            ? "font-medium text-[var(--amber)]"
+                            : "text-[var(--dim)]"
+                        }`}
+                      >
+                        {reason}
+                      </p>
+                    ))}
+                    {segment.notes.map((note) => (
+                      <p key={note} className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                        {note}
+                      </p>
+                    ))}
+                    <GenerationPreviewSection
+                      nodeId={segment.nodeId}
+                      draft={segment.nodeId === node.id ? draft : undefined}
+                      onNotice={onNotice}
+                      variant="queue"
+                      ariaContext={`第${segment.position}段「${segment.title}」`}
+                    />
+                  </li>
+                ))}
+              </ol>
+            </>
+          ) : null}
+
+          <button
+            type="button"
+            aria-label={
+              ambiguous
+                ? "先选一条路径再整链排队生成"
+                : preview.data
+                  ? `开始整链排队生成（${preview.data.queueCount}段）`
+                  : "开始整链排队生成"
+            }
+            disabled={
+              ambiguous ||
+              !preview.data ||
+              preview.data.queueCount === 0 ||
+              startQueue.isPending
+            }
+            onClick={() => startQueue.mutate()}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226] disabled:opacity-50"
+          >
+            {startQueue.isPending ? (
+              <Loader2 size={16} className="animate-spin" />
+            ) : (
+              <ListVideo size={16} />
+            )}
+            {startQueue.isPending
+              ? "正在建队列并启动第一段…"
+              : ambiguous
+                ? "先选一条路径再排队"
+                : preview.data && preview.data.queueCount === 0
+                  ? "没有可排队的段（见上面预检）"
+                  : `开始整链排队生成${preview.data ? `（${preview.data.queueCount}段）` : ""}`}
+          </button>
+          <p className="mt-1.5 px-1 text-[11px] leading-relaxed text-[var(--dim)]">
+            开始前预检已排除有阻碍的段；排队期间改了某段的提示词或参考图，它轮到时还会再预检一次，过不了会记为失败并继续后面的段。
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function Inspector({
+  node,
+  genMode,
+  onImageGenModeChange,
+  inFlightMode,
+  onGenInFlightChange,
+  onDraftChange,
+  autoFocusBody,
+  onAutoFocusBodyDone,
+  nodes,
+  edges,
+  generationQueues,
+  referenceGroups,
+  onOpenReferenceGroups,
+  imageModelPresets,
+  presetsLoaded,
+  onOpenModelPresets,
+  onClose,
+  onNotice,
+  onConnectStart,
+  onDelete,
+  onSelectNode,
+}: {
+  node: CanvasNode;
+  genMode: ImageGenMode | null;
+  onImageGenModeChange: (
+    nodeId: number,
+    mode: ImageGenMode | null,
+    phase?: "starting" | "running",
+  ) => void;
+  inFlightMode: GenInFlightMode | null;
+  onGenInFlightChange: (nodeId: number, mode: GenInFlightMode | null) => void;
+  onDraftChange: (
+    reg: { nodeId: number; get: () => NodeDraft; flush: () => Promise<void> } | null,
+    nodeId: number,
+  ) => void;
+  autoFocusBody: boolean;
+  onAutoFocusBodyDone: () => void;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  generationQueues: GenerationQueue[];
+  referenceGroups: ReferenceGroup[];
+  onOpenReferenceGroups: () => void;
+  imageModelPresets: ImageModelPreset[];
+  presetsLoaded: boolean;
+  onOpenModelPresets: () => void;
+  onClose: () => void;
+  onNotice: NoticeFn;
+  onConnectStart: () => void;
+  onDelete: () => void;
+  onSelectNode: (id: number) => void;
+}) {
+  const queryClient = useQueryClient();
+  const invalidate = useCallback(() => queryClient.invalidateQueries(), [queryClient]);
+  const [title, setTitle] = useState(node.title);
+  const [body, setBody] = useState(node.body);
+  const [meta, setMeta] = useState<Meta>(node.meta);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const previewRef = useRef<HTMLVideoElement>(null);
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const seamMode = seamModeFor(node, nodes, edges);
+  const tailFrameReady = nodes.some(
+    (n) => n.meta.frameOf === node.id && n.meta.role === "尾帧",
+  );
+  // Generation writes meta.error / meta.modelResponseText on the server
+  // while this panel is open; fold those server-only fields into the
+  // local copy (keeping any unsaved edits) so autosave cannot wipe the
+  // model-returned text or resurrect a cleared error.
+  useEffect(() => {
+    setMeta((m) =>
+      m.modelResponseText === node.meta.modelResponseText && m.error === node.meta.error
+        ? m
+        : { ...m, modelResponseText: node.meta.modelResponseText, error: node.meta.error },
+    );
+  }, [node.meta.modelResponseText, node.meta.error]);
+  const metaKey = (value: Meta) =>
+    JSON.stringify(
+      Object.entries(value)
+        .filter(([, v]) => v !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b)),
+    );
+  const dirty =
+    title !== node.title || body !== node.body || metaKey(meta) !== metaKey(node.meta);
+
+  const onError = (e: unknown) => onNotice(e instanceof Error ? e.message : "操作失败，再试一次");
+
+  const save = useMutation({
+    mutationFn: () => api.updateNode({ id: node.id, title, body, meta }),
+    onSuccess: invalidate,
+    onError,
+  });
+  // Edits save themselves shortly after typing stops; the button below is
+  // only a status readout / manual flush.
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    if (!dirty) return;
+    const timer = window.setTimeout(() => {
+      if (!saveRef.current.isPending) saveRef.current.mutate();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [dirty, title, body, meta]);
+  // Switching nodes unmounts this panel and cancels the debounce above;
+  // flush unsaved edits on the way out so text typed into a prompt node
+  // is really saved before the user clicks the image node and generates
+  // (otherwise the server still sees an empty prompt node and blocks).
+  const latestEditRef = useRef({ dirty, title, body, meta });
+  latestEditRef.current = { dirty, title, body, meta };
+  useEffect(() => {
+    const nodeId = node.id;
+    return () => {
+      const edit = latestEditRef.current;
+      if (!edit.dirty) return;
+      void api
+        .updateNode({ id: nodeId, title: edit.title, body: edit.body, meta: edit.meta })
+        .then(() => queryClient.invalidateQueries())
+        .catch(() => undefined);
+    };
+    // Unmount only: node.id is fixed for this panel instance (keyed).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const flushDraft = async () => {
+    const edit = latestEditRef.current;
+    if (edit.dirty) {
+      await api.updateNode({ id: node.id, title: edit.title, body: edit.body, meta: edit.meta });
+    }
+  };
+  const saveThen = flushDraft;
+  // Register the unsaved draft with App so this node's card buttons
+  // validate and save exactly what the panel would (see App).
+  useEffect(() => {
+    onDraftChange(
+      {
+        nodeId: node.id,
+        get: () => {
+          const edit = latestEditRef.current;
+          return { title: edit.title, body: edit.body, meta: edit.meta };
+        },
+        flush: flushDraft,
+      },
+      node.id,
+    );
+    return () => onDraftChange(null, node.id);
+    // flushDraft reads latestEditRef, so the first registration stays fresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.id, onDraftChange]);
+  // 「返回修改」 from a card-triggered split dialog lands here.
+  useEffect(() => {
+    if (!autoFocusBody) return;
+    bodyRef.current?.scrollIntoView({ block: "center" });
+    bodyRef.current?.focus();
+    onAutoFocusBodyDone();
+  }, [autoFocusBody, onAutoFocusBodyDone]);
+  // Generation (guards, mutations, pending state, split dialogs) is the
+  // shared useNodeGeneration logic the card buttons use too; the panel
+  // passes its unsaved draft so warnings and labels stay live.
+  const queueItem =
+    generationQueues
+      .filter((q) => q.status === "running" || q.status === "cancelling")
+      .flatMap((q) => q.items)
+      .find(
+        (i) => i.nodeId === node.id && (i.status === "queued" || i.status === "running"),
+      ) ?? null;
+  const gen = useNodeGeneration({
+    node,
+    queueItem,
+    nodes,
+    edges,
+    imageModelPresets,
+    presetsLoaded,
+    genMode,
+    inFlightMode,
+    onGenInFlightChange,
+    onImageGenModeChange,
+    onNotice,
+    onOpenModelPresets,
+    onSelectNode,
+    resolveDraft: () => ({ title, body, meta }),
+    flushDraft,
+    draft: { title, body, meta },
+    onReturnToEdit: () => {
+      bodyRef.current?.scrollIntoView({ block: "center" });
+      bodyRef.current?.focus();
+    },
+  });
+  const {
+    incoming,
+    refCount,
+    refWithMediaCount,
+    linkedPrompts,
+    linkedPromptsWithText,
+    reversedPrompts,
+    durationWarning,
+    nextSegmentNode,
+    selectedPresetId,
+    selectedPreset,
+    presetMissing,
+    presetIncomplete,
+    generating,
+    textGenPending,
+    imageGenPending,
+    unknownGenPending,
+    splitOverlongSegment,
+    startSmartStoryboard,
+    nextSegment,
+    planSmart,
+  } = gen;
+  const prevSegment = incoming.find(
+    (r) => r.from.kind === "video" && !isStitchedOutput(r.from),
+  )?.from;
+  const stitchedOutput = isStitchedOutput(node);
+  const firstFrameRef = incoming.find(
+    (r) =>
+      (r.from.kind === "reference" || r.from.kind === "image") &&
+      (r.from.meta.role === "首帧" ||
+        r.from.meta.role === "尾帧" ||
+        r.edge.label === "首帧" ||
+        r.edge.label === "尾帧"),
+  )?.from;
+  const upload = useMutation({
+    mutationFn: async (file: File) => {
+      if (file.size > 60 * 1024 * 1024) throw new Error("文件太大了，换一个 60MB 以内的");
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      return api.uploadMedia({ nodeId: node.id, dataBase64, mimeType });
+    },
+    onSuccess: (r) => {
+      invalidate();
+      onNotice(
+        r.versionNumber != null
+          ? `已放到这个节点上${versionSavedText(r.versionNumber, r.versionCount)}`
+          : "已放到这个节点上",
+      );
+    },
+    onError,
+  });
+  const copyPrompt = useMutation({
+    mutationFn: async () => {
+      await saveThen();
+      const { text } = await api.composePrompt({ nodeId: node.id });
+      return copyText(text);
+    },
+    onSuccess: (ok) => {
+      invalidate();
+      onNotice(
+        !ok
+          ? "复制没成功，长按文本手动复制"
+          : durationWarning
+            ? `完整提示词已复制。注意：${durationWarning.reasons.join("；")}，超过单段约10秒，建议先拆段再生成`
+            : "完整提示词已复制，粘贴到对话里就能生成",
+      );
+    },
+    onError,
+  });
+  const duplicate = useMutation({
+    mutationFn: () =>
+      api.createNode({
+        canvasId: node.canvasId,
+        kind: node.kind,
+        title: `${node.title} 副本`.slice(0, 200),
+        body: node.body,
+        x: node.x + 48,
+        y: node.y + 48,
+        w: node.w,
+        h: node.h,
+        // A duplicate never inherits a 拼接成片 identity (server strips
+        // it too); only the node an export wrote may claim a chain.
+        meta: {
+          ...node.meta,
+          isStitchedOutput: undefined,
+          stitchChainKey: undefined,
+          stitchedFrom: undefined,
+          stitchWidth: undefined,
+          stitchHeight: undefined,
+          stitchFps: undefined,
+          stitchFileName: undefined,
+        },
+      }),
+    onSuccess: (r) => {
+      invalidate();
+      onSelectNode(r.id);
+      onNotice("已复制节点（不带生成结果）");
+    },
+    onError,
+  });
+
+  const setMetaField = (patch: Partial<Meta>) => setMeta((m) => ({ ...m, ...patch }));
+  // The brief is already split by hand (or the mention is historical):
+  // scope this segment to the first 10 seconds so it stops reminding and
+  // generation only plays that slice.
+  const scopeToFirstTenSeconds = () => {
+    setMetaField({ durationSec: 10, splitScope: "完整原稿的0-10秒" });
+    onNotice("已标记：本段只演完整原稿的前10秒，不再提醒拆段");
+  };
+
+  return (
+    <section
+      aria-label={`${KIND_LABEL[node.kind]}节点设置`}
+      className="absolute z-40 flex max-h-full flex-col border-[var(--border)] bg-[var(--surface)] shadow-2xl max-md:inset-x-0 max-md:bottom-0 max-md:max-h-[72%] max-md:rounded-t-3xl max-md:border-t md:bottom-0 md:right-0 md:top-0 md:w-[360px] md:border-l"
+    >
+      <div className="flex items-center gap-2 px-5 pb-2 pt-4">
+        <span
+          className="h-2 w-2 rounded-full"
+          style={{ background: KIND_COLOR[node.kind] }}
+          aria-hidden
+        />
+        <span className="text-xs font-medium tracking-wide text-[var(--dim)]">
+          {stitchedOutput ? "拼接成片" : KIND_LABEL[node.kind]}
+          {queueItem
+            ? queueItem.status === "running"
+              ? ` · 队列生成中（第${queueItem.position}段）`
+              : ` · 排队中（第${queueItem.position}段）`
+            : (node.status === "generating" || genMode != null) &&
+              (genMode === "text"
+                ? " · 文生图生成中"
+                : genMode === "image"
+                  ? " · 图生图生成中"
+                  : " · 生成中")}
+          {node.status === "failed" && genMode == null && !queueItem && " · 生成失败"}
+        </span>
+        <button
+          type="button"
+          aria-label="关闭节点设置"
+          className="ml-auto flex h-9 w-9 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+          onClick={onClose}
+        >
+          <X size={18} />
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5">
+        <label className="block text-xs font-medium text-[var(--dim)]" htmlFor="node-title">
+          标题
+        </label>
+        <input
+          id="node-title"
+          {...FIELDS.updateNode.title}
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          className="font-display mt-1.5 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-base outline-none focus:border-[var(--accent)]"
+        />
+
+        {node.kind === "video" && node.mediaUrl && node.contentType?.startsWith("video/") && (
+          <div className="mt-4">
+            <div className="overflow-hidden rounded-xl bg-black/85">
+              <video
+                key={node.mediaUrl}
+                ref={previewRef}
+                src={node.mediaUrl}
+                controls
+                playsInline
+                preload="metadata"
+                className="max-h-56 w-full object-contain"
+                aria-label={`${node.title} 预览`}
+              />
+            </div>
+            <div className="mt-2">
+              <FrameButtons
+                node={node}
+                variant="panel"
+                getCurrentTime={() => previewRef.current?.currentTime ?? 0}
+                onNotice={onNotice}
+                onExtracted={(id) => onSelectNode(id)}
+              />
+            </div>
+            <p className="mt-2 px-1 text-xs leading-relaxed text-[var(--dim)]">
+              上面播放和取帧用的都是当前版
+              {node.versionCount > 1 && node.currentVersionNumber != null
+                ? `（第${node.currentVersionNumber}版）`
+                : ""}
+              。
+              {stitchedOutput
+                ? "取出的帧会变成参考图节点放在成片右边，可以连到新的图片或视频段上用。"
+                : "取出的帧会变成参考图节点放在视频右边。拖进度条到想要的位置再点「取当前帧」；尾帧会自动连到下一段作首帧、无切镜接续（还没有下一段的话，新建下一段时也会带上）。不取尾帧、没指定首帧时，下一段默认镜头切换承接。"}
+            </p>
+          </div>
+        )}
+
+        {(node.kind === "image" || node.kind === "video" || node.versionCount > 0) && (
+          <VersionHistorySection node={node} generating={generating} onNotice={onNotice} />
+        )}
+
+        {node.kind === "video" && (
+          <StitchExportSection
+            node={node}
+            nodes={nodes}
+            edges={edges}
+            onSelectNode={onSelectNode}
+            onNotice={onNotice}
+          />
+        )}
+
+        {node.kind === "video" && !stitchedOutput && (
+          <GenerationQueueSection
+            node={node}
+            nodes={nodes}
+            edges={edges}
+            queues={generationQueues}
+            onSelectNode={onSelectNode}
+            onNotice={onNotice}
+            flushDraft={flushDraft}
+            draft={{ title, body, meta }}
+          />
+        )}
+
+        {node.kind === "reference" && (
+          <Field label="这张图只锁什么">
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="锁定职责">
+              {ROLE_OPTIONS.map((role) => (
+                <button
+                  key={role}
+                  type="button"
+                  aria-pressed={meta.role === role}
+                  onClick={() => setMetaField({ role })}
+                  className={`rounded-full px-3 py-1.5 text-sm ${
+                    meta.role === role
+                      ? "bg-[var(--amber)] font-semibold text-[#241a08]"
+                      : "border border-[var(--border)] text-[var(--dim)]"
+                  }`}
+                >
+                  {role}
+                </button>
+              ))}
+            </div>
+          </Field>
+        )}
+
+        {node.kind === "image" && (
+          <Field label="生图模型（这个节点用哪个模型生成）">
+            <div className="flex gap-2">
+              <select
+                aria-label="生图模型"
+                value={selectedPresetId != null ? String(selectedPresetId) : ""}
+                onChange={(e) =>
+                  setMetaField({
+                    imageModelPresetId: e.target.value ? Number(e.target.value) : undefined,
+                  })
+                }
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--accent)]"
+              >
+                <option value="">自带模型（默认）</option>
+                {presetMissing && (
+                  <option value={String(selectedPresetId)}>已删除的预设（请重新选择）</option>
+                )}
+                {imageModelPresets.map((preset) => (
+                  <option key={preset.id} value={String(preset.id)}>
+                    {preset.name}
+                    {preset.model ? ` · ${preset.model}` : ""}
+                    {preset.complete ? "" : "（未填完整）"}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={onOpenModelPresets}
+                className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm font-medium hover:bg-[var(--surface-2)]"
+              >
+                <Cpu size={15} className="text-[var(--accent)]" />
+                管理预设
+              </button>
+            </div>
+            {selectedPresetId == null ? (
+              <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+                现在走自带模型，和以前一样。想用自己的接口，先在「管理预设」里录入配置，
+                再在这里选它；选择只影响这个图片节点，并会保存。
+              </p>
+            ) : presetMissing ? (
+              <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--accent)]">
+                这个节点选的预设已被删除，生成前请重新选择自带模型或其它预设。
+              </p>
+            ) : presetIncomplete && selectedPreset ? (
+              <div className="mt-2 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3 py-2.5">
+                <p className="text-xs leading-relaxed text-[var(--amber)]">
+                  预设「{selectedPreset.name}」还没填完整（缺
+                  {selectedPreset.missingFields.join("、")}），补齐前不能用它生成，
+                  也不会改用自带模型冒充。
+                </p>
+                <button
+                  type="button"
+                  onClick={onOpenModelPresets}
+                  className="mt-2 rounded-full bg-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[#241a08]"
+                >
+                  去补配置
+                </button>
+              </div>
+            ) : selectedPreset ? (
+              <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+                这个节点的文生图、图生图都会调用预设「{selectedPreset.name}」
+                {selectedPreset.model ? `（${selectedPreset.model}）` : ""}，
+                由服务端带 Key 请求你录入的接口；视频节点不受影响，仍用自带模型。
+              </p>
+            ) : null}
+          </Field>
+        )}
+
+        {node.kind === "image" && (
+          <Field label="画幅">
+            <div className="flex gap-1.5" role="group" aria-label="图片画幅">
+              {(
+                [
+                  ["landscape", "横图"],
+                  ["portrait", "竖图"],
+                  ["square", "方图"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={(meta.orientation ?? "landscape") === value}
+                  onClick={() => setMetaField({ orientation: value })}
+                  className={`rounded-full px-3 py-1.5 text-sm ${
+                    (meta.orientation ?? "landscape") === value
+                      ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                      : "border border-[var(--border)] text-[var(--dim)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </Field>
+        )}
+
+        {node.kind === "video" && !stitchedOutput && (
+          <Field label="时长（秒，每段最长约10秒）">
+            <input
+              aria-label="视频段时长秒数"
+              type="number"
+              min={1}
+              max={60}
+              value={meta.durationSec ?? 10}
+              onChange={(e) =>
+                setMetaField({ durationSec: Math.max(1, Math.min(60, Number(e.target.value) || 10)) })
+              }
+              className={`w-24 rounded-xl border bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--cyan)] ${
+                (meta.durationSec ?? 10) > SEGMENT_LIMIT_SEC
+                  ? "border-[var(--amber)]"
+                  : "border-[var(--border)]"
+              }`}
+            />
+          </Field>
+        )}
+        {stitchedOutput && (
+          <Field label="成片时长">
+            <p className="rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-sm">
+              {meta.durationSec ? formatClockSec(meta.durationSec) : "—"}
+              {meta.stitchWidth && meta.stitchHeight
+                ? ` · ${meta.stitchWidth}×${meta.stitchHeight}`
+                : ""}
+              {meta.stitchFps ? ` · ${meta.stitchFps}fps` : ""} · H.264/AAC
+            </p>
+          </Field>
+        )}
+
+        {node.kind === "video" && durationWarning && (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3.5 py-3"
+          >
+            <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--amber)]">
+              <AlertTriangle size={15} className="shrink-0" />
+              超过10秒，建议拆段
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              检测到{durationWarning.reasons.join("；")}。一个视频节点一次只生成约10秒，
+              不会自动拆成两段；没指定首帧的镜头切换承接是段与段之间的接法，
+              也不能把超过10秒的内容装进一段。硬生成容易把动作压赶，或截掉后半段。
+            </p>
+            {nextSegmentNode ? (
+              <>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  已经有下一段「{nextSegmentNode.title || "下一段"}」，
+                  检查一下后半段是不是写在那里；本段只演前10秒的话，点下面标记后就不再提醒。
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  也可以智能分镜：按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接），先预览确认才建新节点，不会直接生成视频，原节点保留不动。
+                </p>
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  <SmartStoryboardButton
+                    pending={planSmart.isPending}
+                    disabled={generating || nextSegment.isPending}
+                    onClick={startSmartStoryboard}
+                  />
+                  <button
+                    type="button"
+                    disabled={planSmart.isPending}
+                    onClick={() => onSelectNode(nextSegmentNode.id)}
+                    className="flex items-center gap-1.5 rounded-full bg-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[#241a08] disabled:opacity-60"
+                  >
+                    <Scissors size={13} /> 去下一段检查拆分
+                  </button>
+                  <button
+                    type="button"
+                    disabled={planSmart.isPending}
+                    onClick={scopeToFirstTenSeconds}
+                    className="rounded-full border border-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[var(--amber)] disabled:opacity-60"
+                  >
+                    本段只演前10秒，不再提醒
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  智能分镜会按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接，像长镜头拆段那样），先预览确认才建新节点，不会直接生成视频，原节点保留不动。一键拆段是机械拆法：把本段设为只演前10秒，并在旁边建好下一段承接后半（参考图和骨架都带过去）。
+                </p>
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  <SmartStoryboardButton
+                    pending={planSmart.isPending}
+                    disabled={generating || nextSegment.isPending}
+                    onClick={startSmartStoryboard}
+                  />
+                  <button
+                    type="button"
+                    disabled={generating || nextSegment.isPending || planSmart.isPending}
+                    onClick={splitOverlongSegment}
+                    className="flex items-center gap-1.5 rounded-full bg-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[#241a08] disabled:opacity-60"
+                  >
+                    {nextSegment.isPending ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Scissors size={13} />
+                    )}
+                    一键拆段：新建下一段
+                  </button>
+                  <button
+                    type="button"
+                    disabled={planSmart.isPending}
+                    onClick={scopeToFirstTenSeconds}
+                    className="rounded-full border border-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[var(--amber)] disabled:opacity-60"
+                  >
+                    本段只演前10秒，不再提醒
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {node.kind === "video" && meta.splitScope && !durationWarning && (
+          <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
+            <p className="text-sm font-semibold text-[var(--cyan)]">
+              拆段范围：本段只生成{meta.splitScope}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              {meta.splitScope.startsWith("智能分镜")
+                ? "这一段的提示词已独立改写，不连原提示词节点，生成时只演本段，不会再拼入完整原稿。"
+                : "完整原稿保留作上下文，生成时只演这一段的范围，不会把后面的动作提前或压缩进来。"}
+            </p>
+            <button
+              type="button"
+              onClick={() => setMetaField({ splitScope: undefined })}
+              className="mt-2 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
+            >
+              取消拆段范围标记
+            </button>
+          </div>
+        )}
+
+        {node.kind === "video" && seamMode === "shot-cut" && (
+          <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
+            <p className="text-sm font-semibold text-[var(--cyan)]">
+              承接方式：镜头切换承接（默认）
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              这一段没指定首帧画面，生成时会切到新镜头、新构图继续
+              {prevSegment ? `「${prevSegment.title || "上一段"}」` : "上一段"}
+              的叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧。
+              复制完整提示词和后台生成都会按这个方式写。想无切镜接续，就回上一段取尾帧连过来作首帧。
+            </p>
+            {prevSegment && (
+              <button
+                type="button"
+                onClick={() => onSelectNode(prevSegment.id)}
+                className="mt-2 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
+              >
+                去上一段取尾帧
+              </button>
+            )}
+          </div>
+        )}
+        {node.kind === "video" && seamMode === "first-frame" && (
+          <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
+            <p className="text-sm font-semibold text-[var(--cyan)]">
+              承接方式：首帧锁定 · 不切镜
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              已指定{firstFrameRef ? `「${firstFrameRef.title || "首帧"}」` : "首帧画面"}
+              作首帧，这一段开头与那一帧状态一致，从那里继续。
+              {firstFrameRef && !firstFrameRef.mediaUrl
+                ? "注意：这张首帧图还没上传，生成前先补上。"
+                : ""}
+            </p>
+          </div>
+        )}
+
+        {linkedPrompts.length > 0 && node.kind !== "prompt" && (
+          <div
+            className={`mt-4 rounded-xl border px-3.5 py-3 ${
+              linkedPromptsWithText.length > 0
+                ? "border-[var(--accent)]/50 bg-[var(--accent)]/8"
+                : "border-[var(--amber)]/60 bg-[var(--amber)]/10"
+            }`}
+          >
+            <p
+              className={`text-sm font-semibold ${
+                linkedPromptsWithText.length > 0
+                  ? "text-[var(--accent)]"
+                  : "text-[var(--amber)]"
+              }`}
+            >
+              已连提示词：{linkedPrompts.map((r) => `「${r.from.title || "提示词"}」`).join("、")}
+              {linkedPromptsWithText.length === 0 && "（里面还没有文字）"}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              {linkedPromptsWithText.length > 0 ? (
+                <>
+                  生成和「复制完整提示词」都会把提示词节点的全文作为
+                  {node.kind === "video" ? "这一段" : "这里"}
+                  的画面要求
+                  {body.trim()
+                    ? "，下面框里写的内容会作为补充一起遵守。"
+                    : "，下面框里可以不写，直接生成。"}
+                </>
+              ) : (
+                <>
+                  提示词节点里是空的，
+                  {body.trim()
+                    ? "生成只会按下面框里写的内容。"
+                    : "下面框里也是空的，还不能生成。在提示词节点里写好，或直接在下面框里写。"}
+                </>
+              )}
+            </p>
+          </div>
+        )}
+
+        {reversedPrompts.length > 0 &&
+          linkedPromptsWithText.length === 0 &&
+          (node.kind === "image" || node.kind === "video") && (
+            <div className="mt-4 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-3.5 py-3">
+              <p className="text-sm font-semibold text-[var(--amber)]">
+                连线方向反了：提示词节点
+                {reversedPrompts.map((n) => `「${n.title || "提示词"}」`).join("、")}
+                没有连进来
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                现在是{node.kind === "video" ? "视频段" : "图片节点"}连到提示词节点，
+                提示词的文字不会被带入生成
+                {body.trim()
+                  ? "，生成只会按下面框里写的内容。"
+                  : "，下面框里也是空的，还不能生成。"}
+                点那条线删掉它，再从提示词节点连到这个
+                {node.kind === "video" ? "视频段" : "图片节点"}（提示词 →{" "}
+                {node.kind === "video" ? "视频段" : "图片节点"}），提示词全文就会带入，
+                下面框里可以不写。
+              </p>
+            </div>
+          )}
+
+        {(node.kind === "image" || (node.kind === "video" && !stitchedOutput)) && (
+          <ReferenceOrderSection
+            node={node}
+            incoming={incoming}
+            referenceGroups={referenceGroups}
+            onSelectNode={onSelectNode}
+            onNotice={onNotice}
+            onOpenReferenceGroups={onOpenReferenceGroups}
+          />
+        )}
+
+        <Field
+          label={
+            stitchedOutput
+              ? "拼接组成（重新拼接时自动更新）"
+              : node.kind === "video"
+                ? "这一段的画面与分秒剧情"
+              : node.kind === "reference"
+                ? "这张参考图的说明"
+                : node.kind === "note"
+                  ? "内容"
+                  : node.kind === "frame"
+                    ? "分组说明（可空）"
+                    : "提示词"
+          }
+        >
+          <textarea
+            ref={bodyRef}
+            aria-label="节点内容"
+            {...FIELDS.updateNode.body}
+            value={body}
+            rows={node.kind === "frame" ? 2 : 7}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder={
+              node.kind === "video"
+                ? "0-3秒：…\n3-7秒：…\n7-10秒：…"
+                : node.kind === "image" && refCount > 0
+                  ? "写想把参考图改成什么样：换服装、换背景、换姿势…（参考图按锁定职责带入）"
+                  : "把风格、人物、场景、动作写在这里"
+            }
+            className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm leading-relaxed outline-none focus:border-[var(--accent)]"
+          />
+        </Field>
+
+        {node.kind === "video" && !stitchedOutput && (
+          <>
+            <TextField
+              label="对白"
+              value={meta.dialogue ?? ""}
+              placeholder="「我们出发吧。」"
+              onChange={(v) => setMetaField({ dialogue: v })}
+            />
+            <TextField
+              label="声音"
+              value={meta.sound ?? ""}
+              placeholder="环境声；不要背景音乐"
+              onChange={(v) => setMetaField({ sound: v })}
+            />
+            <TextField
+              label="不要（禁止项，每段都重复）"
+              value={meta.negative ?? ""}
+              placeholder="字幕、水印、logo"
+              onChange={(v) => setMetaField({ negative: v })}
+            />
+            <TextField
+              label={
+                seamMode === "shot-cut"
+                  ? "上一段结尾与本段切入（镜头切换承接）"
+                  : seamMode === "first-frame"
+                    ? "开头状态（与首帧一致，不切镜）"
+                    : "开头状态"
+              }
+              value={meta.openingState ?? ""}
+              placeholder={
+                seamMode === "shot-cut"
+                  ? "上一段停在…；切到新镜头后保留…锚点（人物/场景/光线/声音）"
+                  : "人物站在画面左侧，离镜头两步，光线稳定"
+              }
+              onChange={(v) => setMetaField({ openingState: v })}
+              multiline
+            />
+            <TextField
+              label="结尾状态（供下一段承接，停在动作停顿处）"
+              value={meta.endingState ?? ""}
+              placeholder="人物停在画面中央，动作自然收住"
+              onChange={(v) => setMetaField({ endingState: v })}
+              multiline
+            />
+          </>
+        )}
+        {(node.kind === "image" || node.kind === "prompt") && (
+          <TextField
+            label="不要（禁止项）"
+            value={meta.negative ?? ""}
+            placeholder="文字、水印、logo"
+            onChange={(v) => setMetaField({ negative: v })}
+          />
+        )}
+
+        {incoming.length > 0 && node.kind !== "image" && node.kind !== "video" && (
+          <Field label="连进来的节点（参考图顺序就是图1、图2、图3）">
+            <ul className="space-y-1.5">
+              {incoming.map(({ edge, from }) => (
+                <li key={edge.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode(from.id)}
+                    className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-left text-sm hover:bg-[var(--surface-2)]"
+                  >
+                    <span className="text-xs text-[var(--dim)]">
+                      {from.kind === "video"
+                        ? "上一段"
+                        : from.kind === "prompt"
+                          ? "提示词"
+                          : `图${
+                              incoming
+                                .filter(
+                                  (r) =>
+                                    r.from.kind === "reference" || r.from.kind === "image",
+                                )
+                                .findIndex((r) => r.edge.id === edge.id) + 1
+                            }`}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{from.title || KIND_LABEL[from.kind]}</span>
+                    <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                      {from.kind === "prompt"
+                        ? "提示词"
+                        : from.kind === "reference" || from.kind === "image"
+                          ? refRoleOf(edge, from)
+                          : edge.label || KIND_LABEL[from.kind]}
+                    </span>
+                    {(from.kind === "reference" || from.kind === "image") && !from.mediaUrl && (
+                      <span className="shrink-0 text-[11px] text-[var(--amber)]">还没图</span>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </Field>
+        )}
+
+        {node.meta.error && node.status === "failed" && (
+          <p className="mt-4 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
+            上次生成失败：{node.meta.error}
+          </p>
+        )}
+
+        {node.kind === "image" && node.meta.modelResponseText && (
+          <div className="mt-4 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
+            <p className="text-xs font-medium text-[var(--dim)]">模型返回文字</p>
+            <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-[var(--text)]">
+              {node.meta.modelResponseText}
+            </p>
+          </div>
+        )}
+
+        {(node.kind === "image" || (node.kind === "video" && !stitchedOutput)) && (
+          <GenerationPreviewSection
+            nodeId={node.id}
+            draft={{ title, body, meta }}
+            onNotice={onNotice}
+            variant="panel"
+          />
+        )}
+
+        <div className="mt-5 space-y-2">
+          <button
+            type="button"
+            disabled={!dirty || save.isPending}
+            onClick={() => save.mutate()}
+            className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--text)] px-4 py-3 text-sm font-semibold text-[var(--bg)] disabled:opacity-40"
+          >
+            {dirty ? <SquarePen size={16} /> : <Check size={16} />}{" "}
+            {save.isPending ? "保存中…" : dirty ? "保存修改" : "已自动保存"}
+          </button>
+
+          {node.kind === "reference" && (
+            <>
+              <DeriveImageButton
+                node={node}
+                variant="panel"
+                onNotice={onNotice}
+                onCreated={onSelectNode}
+                beforeCreate={saveThen}
+              />
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                {node.mediaUrl
+                  ? `一键在旁边新建图片节点（不是新建参考图）并自动连线，按当前「${meta.role ?? "自由参考"}」职责带图；这张参考图本身不会被覆盖。写好提示词后，在新节点点「图生图（带参考图）」，生成满意了再把那个图片节点「转为参考图」。`
+                  : "先上传图片，才能以此图新建图片节点。"}
+              </p>
+            </>
+          )}
+
+          {node.kind === "image" && (
+            <>
+              <button
+                type="button"
+                disabled={generating}
+                onClick={gen.startTextImage}
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+              >
+                {textGenPending ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <Sparkles size={16} />
+                )}
+                {textGenPending
+                  ? selectedPreset
+                    ? `正在文生图（预设「${selectedPreset.name}」）…`
+                    : "正在文生图…"
+                  : imageGenPending
+                    ? "文生图（只按文字）· 等图生图完成"
+                    : unknownGenPending
+                      ? "文生图（只按文字）· 等当前生成完成"
+                      : node.mediaUrl
+                        ? "重新文生图（只按文字）"
+                        : "文生图（只按文字）"}
+              </button>
+              <button
+                type="button"
+                disabled={generating || refWithMediaCount === 0}
+                onClick={gen.startImageImage}
+                className="flex w-full items-center justify-center gap-2 rounded-full border border-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--accent)] disabled:opacity-60"
+              >
+                {imageGenPending ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <Play size={16} />
+                )}
+                {imageGenPending
+                  ? selectedPreset
+                    ? `正在图生图（预设「${selectedPreset.name}」）…`
+                    : "正在图生图（带参考图）…"
+                  : textGenPending
+                    ? "图生图（带参考图）· 等文生图完成"
+                    : unknownGenPending
+                      ? "图生图（带参考图）· 等当前生成完成"
+                      : node.mediaUrl
+                        ? "重新图生图（带参考图）"
+                        : "图生图（带参考图）"}
+              </button>
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                {selectedPreset
+                  ? `当前用预设「${selectedPreset.name}」生成：「文生图」把提示词作纯文本发送，不带参考图；「图生图」按连接顺序带上 ${refWithMediaCount} 张参考图（text + image_url），锁定职责写在文字里。${
+                      refCount > refWithMediaCount
+                        ? `另有 ${refCount - refWithMediaCount} 张参考图还没图，带不上。`
+                        : ""
+                    }`
+                  : refCount === 0
+                  ? "「文生图」只按文字出图，不带任何参考图。想锁脸、锁服装，先把参考图连进来，或在参考图节点上点「以此图新建图片节点」，再用「图生图」。"
+                  : refWithMediaCount === 0
+                    ? "连进来的参考图还没上传图片，「图生图」暂时带不上图，先给参考图上传图片。「文生图」只按文字，不带参考图锁定，脸可能会变。"
+                    : `「文生图」只按文字出图，不带参考图，脸可能会变；「图生图」会带上连进来的 ${refWithMediaCount} 张参考图，按锁定职责生成（锁脸/锁服装等）。${
+                        refCount > refWithMediaCount
+                          ? `另有 ${refCount - refWithMediaCount} 张参考图还没图，带不上。`
+                          : ""
+                      }`}
+              </p>
+              <ConvertToReferenceButton
+                node={node}
+                variant="panel"
+                onNotice={onNotice}
+                beforeConvert={saveThen}
+              />
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                {node.mediaUrl
+                  ? `重新生成会保存为新版本，旧版保留在上面的「版本历史」里，不满意可以恢复${
+                      node.currentVersionNumber != null
+                        ? `（当前是第${node.currentVersionNumber}版）`
+                        : ""
+                    }。`
+                  : "生成结果会保存为第1版，之后每次重新生成都新增一版，旧版保留可恢复。"}
+              </p>
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                {node.mediaUrl
+                  ? "对当前版满意、想拿它当下一张图或视频段的参考时，点「转为参考图」：原地变成参考图节点，当前版、版本历史和已有连线都不动，之后能选锁定职责（锁脸、锁服装、锁背景、首帧…）。转过去之后就不能再在这里文生图/图生图了。"
+                  : "先生成一张图，之后点上面的「转为参考图」，就能把这张图变成能选锁定职责的参考图节点。"}
+              </p>
+            </>
+          )}
+
+          {stitchedOutput && node.mediaUrl && (
+            <a
+              href={node.mediaUrl}
+              download={node.meta.stitchFileName ?? segmentDownloadName(node)}
+              aria-label="下载拼接成片 MP4"
+              className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226]"
+            >
+              <Download size={16} /> 下载拼接成片 MP4
+            </a>
+          )}
+
+          {node.kind === "video" && !stitchedOutput && (
+            <>
+              <button
+                type="button"
+                disabled={generating}
+                onClick={gen.startVideo}
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226] disabled:opacity-60"
+              >
+                {gen.videoGenPending || gen.queueItem ? <Loader2 size={16} className="animate-spin" /> : <Clapperboard size={16} />}
+                {gen.queueItem?.status === "queued"
+                  ? `排队中 · 第${gen.queueItem.position}段，等前面段生成完`
+                  : gen.queueItem?.status === "running"
+                    ? "队列生成中…"
+                    : gen.videoGenPending
+                      ? "正在生成这一段…"
+                      : node.mediaUrl
+                        ? "重新生成这一段"
+                        : "生成这一段"}
+              </button>
+              <button
+                type="button"
+                disabled={nextSegment.isPending}
+                onClick={() => nextSegment.mutate({})}
+                className="flex w-full items-center justify-center gap-2 rounded-full border border-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[var(--cyan)] disabled:opacity-60"
+              >
+                <Plus size={16} /> 新建下一段（带骨架和参考图）
+              </button>
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                {tailFrameReady
+                  ? "已取好这一段的尾帧：新建下一段时它会自动作首帧，无切镜接续。"
+                  : "没指定首帧时，下一段默认镜头切换承接（像长镜头拆段那样切新镜头）；想无切镜，先在上面取尾帧再新建下一段。"}
+              </p>
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                生成在后台进行，参考图按上面的顺序和分工传入；好了会自动出现在这个节点里并保存为新版本，
+                {node.mediaUrl
+                  ? `旧版保留在上面的「版本历史」里，不满意可以恢复（当前是第${node.currentVersionNumber ?? 1}版）。`
+                  : "之后每次重新生成都新增一版。"}
+                也可以把对话里生成好的视频上传进来，上传同样记为新版本，不覆盖旧版。
+              </p>
+            </>
+          )}
+
+          {/* Manual import lives on reference nodes (and existing videos
+              on video segments); image nodes only generate, so they have
+              no upload / 换一张图 entry that could overwrite a result. */}
+          {(node.kind === "reference" ||
+            (node.kind === "video" && !stitchedOutput)) && (
+            <>
+              <input
+                ref={fileRef}
+                type="file"
+                accept={node.kind === "video" ? "video/*" : "image/*"}
+                className="hidden"
+                aria-label={node.kind === "video" ? "上传视频文件" : "上传图片文件"}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) upload.mutate(file);
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                disabled={upload.isPending || generating}
+                title={generating ? "生成中不能上传，等新结果保存后再操作" : undefined}
+                onClick={() => fileRef.current?.click()}
+                className="flex w-full items-center justify-center gap-2 rounded-full border border-[var(--border)] px-4 py-3 text-sm font-medium disabled:opacity-60"
+              >
+                {upload.isPending ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <Upload size={16} />
+                )}
+                {generating
+                  ? "生成中，等好了再上传"
+                  : node.mediaUrl
+                    ? node.kind === "video"
+                      ? "上传视频（记为新版本）"
+                      : node.versionCount > 0
+                        ? "换一张图（记为新版本）"
+                        : "换一张图"
+                    : node.kind === "reference"
+                      ? "上传参考图"
+                      : "上传已有视频（记为第1版）"}
+              </button>
+            </>
+          )}
+
+          {node.kind !== "frame" && !stitchedOutput && (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={copyPrompt.isPending}
+                onClick={() => copyPrompt.mutate()}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2.5 text-sm disabled:opacity-60"
+              >
+                <Copy size={15} /> 复制完整提示词
+              </button>
+              {node.kind !== "note" && (
+                <button
+                  type="button"
+                  onClick={onConnectStart}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2.5 text-sm"
+                >
+                  <Link2 size={15} /> 连线到…
+                </button>
+              )}
+            </div>
+          )}
+          {confirmDelete && (
+            <p className="rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--accent)]">
+              删除「{node.title || KIND_LABEL[node.kind]}」后进回收站，可撤销恢复节点的位置、尺寸、正文、媒体、全部连线（原顺序）和版本历史；参考图组里会先显示缺失，恢复后自动变回正常。彻底删除在顶栏「回收站」里。
+            </p>
+          )}
+          <div className="flex gap-2 pb-safe">
+            <button
+              type="button"
+              disabled={duplicate.isPending}
+              onClick={() => duplicate.mutate()}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2.5 text-sm text-[var(--dim)] disabled:opacity-60"
+            >
+              <Copy size={15} /> 复制节点
+            </button>
+            {confirmDelete ? (
+              <button
+                type="button"
+                onClick={onDelete}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2.5 text-sm font-semibold text-[var(--on-accent)]"
+              >
+                <Trash2 size={15} /> 确认删除
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2.5 text-sm text-[var(--accent)]"
+              >
+                <Trash2 size={15} /> 删除节点
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {gen.dialogs}
+    </section>
+  );
+}
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="mt-4">
+      <p className="text-xs font-medium text-[var(--dim)]">{label}</p>
+      <div className="mt-1.5">{children}</div>
+    </div>
+  );
+}
+
+function TextField({
+  label,
+  value,
+  placeholder,
+  onChange,
+  multiline,
+}: {
+  label: string;
+  value: string;
+  placeholder?: string;
+  onChange: (v: string) => void;
+  multiline?: boolean;
+}) {
+  const id = `field-${label}`;
+  return (
+    <div className="mt-4">
+      <label className="block text-xs font-medium text-[var(--dim)]" htmlFor={id}>
+        {label}
+      </label>
+      {multiline ? (
+        <textarea
+          id={id}
+          value={value}
+          rows={2}
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+          className="mt-1.5 w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm leading-relaxed outline-none focus:border-[var(--accent)]"
+        />
+      ) : (
+        <input
+          id={id}
+          value={value}
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+          className="mt-1.5 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--accent)]"
+        />
+      )}
+    </div>
+  );
+}

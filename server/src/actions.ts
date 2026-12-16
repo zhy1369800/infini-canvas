@@ -1,0 +1,7917 @@
+// Actions for 图片视频无限画布.
+//
+// Canvas model: nodes (prompt / reference / image / video / note / frame)
+// placed in world coordinates, edges expressing reference-locking
+// (图1只锁脸…) and segment chaining (接上一段).
+//
+// Generation paths:
+// - 文生图 (text-to-image): image nodes generate directly via
+//   ctx.tool.generate_media from text only, no reference images attached.
+// - 图生图 (image-to-image): image nodes with linked reference images, and
+//   video segments, go to a background Muse task via ctx.agent.spawnTask;
+//   the task generates with the media tools (references passed in link
+//   order with their lock roles) and returns the file through
+//   completeGeneration ($file).
+// - Any node can also receive a manual upload (e.g. a result made in chat).
+// - Result version history: every successful generation (and manual
+//   upload onto an image/video node) appends a node_result_versions row
+//   and makes it current instead of overwriting; nodes.blobKey always
+//   mirrors the current version, so preview, frame extraction,
+//   convert-to-reference and reference feeding follow restores for free.
+//   Failed generations add no version and leave the current one alone.
+// - Preset image models: the user can save their own OpenAI-compatible
+//   /v1/chat/completions image endpoints (global presets, API key kept
+//   server-side only) and pick one per image node. Built-in generation
+//   stays the default and is untouched when no preset is selected; a
+//   selected preset is called from the server with the user's own
+//   endpoint/model/key — nothing about it is hardcoded here.
+// - 批量生成队列： a whole 接上一段 chain can be queued for generation
+//   in chain order (generation_queues + generation_queue_items,
+//   persisted server-side). A precheck excludes segments that cannot
+//   generate yet (empty brief, over-10-second unsplit, reference without
+//   a picture, reversed prompt link, declared first-frame lock without
+//   a tail-frame picture) and, by default, segments that already have a
+//   result; 全部重新生成 is an explicit opt-in. One segment generates at
+//   a time through the same background path as single-segment
+//   generation; completeGeneration marks the item done/failed and
+//   starts the next, a failure never stalls the rest, cancelling stops
+//   everything not yet started (the running segment finishes), and
+//   failed segments can be re-queued alone.
+// - 生成前拼词预览： a read-only preview assembles, per mode, the exact
+//   prompt text and reference send-list generation would use (same
+//   assembly functions, no preview-only copy), with model, seam,
+//   linked-prompt inclusion and concentrated warnings, so silent
+//   failures (reversed links, missing reference pictures, 文生图
+//   ignoring references) are visible before generating. Generation
+//   itself is unchanged and never gated on the preview.
+// - 删除撤销/回收站： deleting a node, edge, single result version,
+//   reference group or preset model soft-deletes it server-side
+//   (deletion_records + deletedAt) instead of destroying it: an undo
+//   toast and the top-bar 回收站 can restore it exactly (node geometry,
+//   body/meta, media, current + history versions, every link with its
+//   label and 图N order, group membership), across refresh/reopen.
+//   Deleted rows are invisible to canvas, groups, stitch chains and
+//   queue prechecks; media is only cleaned on 彻底删除 (purge), and
+//   nothing auto-empties the trash. Whole-canvas deletion stays
+//   immediate and irreversible, outside the trash.
+// - 分段拼接导出： from any segment, the 接上一段 chain is resolved
+//   (forks/merges need an explicit path choice, cycles and missing or
+//   still-generating segments block the export), then the host ffmpeg
+//   (server/src/privileged.ts) hard-cut concatenates each segment's
+//   current version into one H.264/AAC MP4. The result lands on a
+//   拼接成片 video node beside the chain — never linked into the chain —
+//   and re-exporting the same chain appends a new version there.
+
+import {
+  defineAction,
+  z,
+  type ActionsModule,
+  type Ctx,
+  type PrivilegedResponse,
+} from "@hatch/space-sdk";
+import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { privileged } from "@space/privileged";
+import * as schema from "./schema";
+
+const kindSchema = z.enum(["prompt", "reference", "image", "video", "note", "frame"]);
+const statusSchema = z.enum(["draft", "generating", "done", "failed"]);
+
+// Free-form per-kind fields kept as JSON in nodes.meta.
+const metaSchema = z
+  .object({
+    role: z.string().max(40).optional(), // reference lock role: 锁脸/锁服装/锁背景/首帧/自由参考
+    orientation: z.enum(["square", "landscape", "portrait"]).optional(),
+    // Segment brief length (≤~10s per generation); on a 拼接成片 node this
+    // is the stitched film's probed total, which can run past a minute.
+    durationSec: z.number().min(0.1).max(3600).optional(),
+    dialogue: z.string().max(2000).optional(),
+    sound: z.string().max(2000).optional(),
+    negative: z.string().max(2000).optional(),
+    // 本段开头状态：指定了首帧/上段尾帧时与那一帧一致（不切镜）；
+    // 没指定首帧时默认镜头切换承接，这里写上段结尾与本段切入的锚点。
+    openingState: z.string().max(2000).optional(),
+    endingState: z.string().max(2000).optional(), // 本段结尾状态（供下一段承接）
+    // 拆段范围：完整原稿超过10秒、已拆段时，本段只演其中哪一段
+    // （如「完整原稿的0-10秒」）。有它时不再对原稿总时长重复提醒拆段，
+    // 生成提示词也会明确只演本段范围。
+    splitScope: z.string().max(200).optional(),
+    // 生图模型选择（仅图片节点）：缺省/null = 自带模型（默认，现有流程）；
+    // 有值 = 用这个预设配置调用户自己的接口生成。
+    imageModelPresetId: z.number().int().nullable().optional(),
+    frameOf: z.number().int().optional(), // 取帧来源：视频节点 id
+    frameAtSec: z.number().min(0).optional(), // 取帧时间点（秒）
+    // 预设模型生成时伴随图片返回的纯文字（如「这是为您生成的图片：」）：
+    // 只作展示，绝不覆盖节点自己的提示词正文。
+    modelResponseText: z.string().max(2000).optional(),
+    // 分段拼接导出： a 拼接成片 node records which chain it came from so
+    // re-exporting that same chain appends a version here instead of
+    // stacking duplicate output nodes, and so the panel can name the
+    // exact segment versions the current film was cut from. The output
+    // node is never linked into the chain itself.
+    isStitchedOutput: z.boolean().optional(),
+    stitchChainKey: z.string().max(500).optional(), // ordered source node ids, "-"-joined
+    stitchedFrom: z
+      .array(
+        z.object({
+          nodeId: z.number().int(),
+          title: z.string().max(200),
+          versionNumber: z.number().int().nullable(),
+          durationSec: z.number().min(0).max(3600).optional(),
+        }),
+      )
+      .max(50)
+      .optional(),
+    stitchWidth: z.number().int().min(2).max(8192).optional(),
+    stitchHeight: z.number().int().min(2).max(8192).optional(),
+    stitchFps: z.number().min(1).max(120).optional(),
+    stitchFileName: z.string().max(300).optional(),
+    error: z.string().max(2000).optional(),
+  })
+  .strip();
+type Meta = z.infer<typeof metaSchema>;
+
+function parseMeta(raw: string): Meta {
+  try {
+    const parsed = metaSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : {};
+  } catch {
+    return {};
+  }
+}
+
+function isStitchedOutputNode(row: NodeRow): boolean {
+  return row.kind === "video" && parseMeta(row.meta).isStitchedOutput === true;
+}
+
+/**
+ * A copied node (duplicate, next segment) must not inherit a 拼接成片
+ * identity: only the node an export actually wrote may claim a chain,
+ * or re-export could update the copy instead of the real output.
+ */
+function stripStitchIdentity(meta: Meta): Meta {
+  return {
+    ...meta,
+    isStitchedOutput: undefined,
+    stitchChainKey: undefined,
+    stitchedFrom: undefined,
+    stitchWidth: undefined,
+    stitchHeight: undefined,
+    stitchFps: undefined,
+    stitchFileName: undefined,
+  };
+}
+
+const nodeOut = z.object({
+  id: z.number(),
+  canvasId: z.number(),
+  kind: kindSchema,
+  title: z.string(),
+  body: z.string(),
+  x: z.number(),
+  y: z.number(),
+  w: z.number(),
+  h: z.number(),
+  z: z.number(),
+  status: statusSchema,
+  mediaUrl: z.string().nullable(),
+  contentType: z.string().nullable(),
+  /** Saved result versions on this node (0 for non-generation nodes). */
+  versionCount: z.number(),
+  /** Version number mediaUrl currently points at, null when no result. */
+  currentVersionNumber: z.number().nullable(),
+  meta: metaSchema,
+  updatedAt: z.string(),
+});
+
+const versionMethodSchema = z.enum([
+  "text",
+  "image",
+  "video",
+  "upload",
+  "existing",
+  "stitch",
+]);
+type VersionMethod = z.infer<typeof versionMethodSchema>;
+
+const versionOut = z.object({
+  id: z.number(),
+  versionNumber: z.number(),
+  mediaUrl: z.string(),
+  contentType: z.string().nullable(),
+  method: versionMethodSchema,
+  modelName: z.string(),
+  createdAt: z.string(),
+  isCurrent: z.boolean(),
+});
+
+const edgeOut = z.object({
+  id: z.number(),
+  fromId: z.number(),
+  toId: z.number(),
+  label: z.string(),
+  sortOrder: z.number(),
+});
+
+const referenceGroupMemberOut = z.object({
+  id: z.number(),
+  nodeId: z.number(),
+  sortOrder: z.number(),
+  /** False when the reference node was deleted after joining the group. */
+  exists: z.boolean(),
+  title: z.string(),
+  role: z.string(),
+  kind: kindSchema.nullable(),
+  mediaUrl: z.string().nullable(),
+  hasImage: z.boolean(),
+});
+
+const referenceGroupOut = z.object({
+  id: z.number(),
+  canvasId: z.number(),
+  title: z.string(),
+  members: z.array(referenceGroupMemberOut),
+  updatedAt: z.string(),
+});
+
+type NodeRow = typeof schema.nodes.$inferSelect;
+
+async function toNodeOut(
+  ctx: Ctx,
+  row: NodeRow,
+  versionInfo: { count: number; currentNumber: number | null } = {
+    count: 0,
+    currentNumber: null,
+  },
+): Promise<z.infer<typeof nodeOut>> {
+  return {
+    id: row.id,
+    canvasId: row.canvasId,
+    kind: row.kind,
+    title: row.title,
+    body: row.body,
+    x: row.x,
+    y: row.y,
+    w: row.w,
+    h: row.h,
+    z: row.z,
+    status: row.status,
+    mediaUrl: row.blobKey ? await ctx.blobs.getUrl(row.blobKey) : null,
+    contentType: row.contentType,
+    versionCount: versionInfo.count,
+    currentVersionNumber: versionInfo.currentNumber,
+    meta: parseMeta(row.meta),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/** Live node only: a soft-deleted node is gone as far as the canvas is concerned. */
+async function getNode(ctx: Ctx, id: number): Promise<NodeRow> {
+  const row = await getNodeIncludingDeleted(ctx, id);
+  if (!row || row.deletedAt) throw new Error("节点不存在，可能已被删除");
+  return row;
+}
+
+/** Node row even in the trash (restore/purge, late generation write-back). */
+async function getNodeIncludingDeleted(
+  ctx: Ctx,
+  id: number,
+): Promise<NodeRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.nodes)
+    .where(eq(schema.nodes.id, id))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+type CanvasRow = typeof schema.canvases.$inferSelect;
+
+const canvasOut = z.object({
+  id: z.number(),
+  title: z.string(),
+  nodeCount: z.number(),
+  updatedAt: z.string(),
+});
+
+async function resolveCanvas(ctx: Ctx, canvasId?: number): Promise<CanvasRow> {
+  const db = ctx.db<typeof schema>();
+  const rows =
+    canvasId != null
+      ? await db.select().from(schema.canvases).where(eq(schema.canvases.id, canvasId)).limit(1)
+      : await db.select().from(schema.canvases).orderBy(asc(schema.canvases.id)).limit(1);
+  const row = rows[0];
+  if (!row) throw new Error(canvasId != null ? "这张画布不存在，可能已被删除" : "还没有画布");
+  return row;
+}
+
+async function touchCanvas(ctx: Ctx, canvasId: number) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.canvases)
+    .set({ updatedAt: new Date() })
+    .where(eq(schema.canvases.id, canvasId));
+}
+
+/**
+ * Duplicated canvases share media blobs, and every saved result version
+ * references its blob too; only delete a blob once no node and no
+ * version uses it, so deleting one version (or one canvas copy) can
+ * never pull the file out from under another version.
+ */
+async function deleteBlobIfUnreferenced(ctx: Ctx, key: string | null | undefined) {
+  if (!key) return;
+  const db = ctx.db<typeof schema>();
+  const nodeRefs = await db
+    .select({ id: schema.nodes.id })
+    .from(schema.nodes)
+    .where(eq(schema.nodes.blobKey, key))
+    .limit(1);
+  if (nodeRefs.length > 0) return;
+  const versionRefs = await db
+    .select({ id: schema.nodeResultVersions.id })
+    .from(schema.nodeResultVersions)
+    .where(eq(schema.nodeResultVersions.blobKey, key))
+    .limit(1);
+  if (versionRefs.length === 0) await ctx.blobs.delete(key).catch(() => undefined);
+}
+
+type VersionRow = typeof schema.nodeResultVersions.$inferSelect;
+
+/** Live saved versions of a node, oldest first （第1版 → 最新版）. */
+async function versionsOf(ctx: Ctx, nodeId: number): Promise<VersionRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db
+    .select()
+    .from(schema.nodeResultVersions)
+    .where(
+      and(
+        eq(schema.nodeResultVersions.nodeId, nodeId),
+        isNull(schema.nodeResultVersions.deletedAt),
+      ),
+    )
+    .orderBy(
+      asc(schema.nodeResultVersions.versionNumber),
+      asc(schema.nodeResultVersions.id),
+    );
+}
+
+/** Every version row including trash-held ones (purge / sequence checks). */
+async function allVersionsOf(ctx: Ctx, nodeId: number): Promise<VersionRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db
+    .select()
+    .from(schema.nodeResultVersions)
+    .where(eq(schema.nodeResultVersions.nodeId, nodeId))
+    .orderBy(
+      asc(schema.nodeResultVersions.versionNumber),
+      asc(schema.nodeResultVersions.id),
+    );
+}
+
+/**
+ * Append a successful result as the node's new current version. The old
+ * current version stays saved and restorable; nothing is overwritten,
+ * auto-cleaned, or capped. nodes.blobKey/contentType are repointed at
+ * the new version in the same write, so every existing reader (card,
+ * panel, frame extraction, convert-to-reference, reference feeding)
+ * follows the current version. Callers invalidate queries.
+ *
+ * A node that somehow holds a result with no version rows yet (created
+ * before version history by a path the migration could not see) gets
+ * that result recorded first as an "existing" version, so appending
+ * can never silently drop it.
+ */
+async function appendResultVersion(
+  ctx: Ctx,
+  nodeId: number,
+  input: {
+    blobKey: string;
+    contentType: string | null;
+    method: VersionMethod;
+    modelName: string;
+    metaPatch?: Partial<Meta>;
+  },
+): Promise<{ versionId: number; versionNumber: number; versionCount: number }> {
+  const db = ctx.db<typeof schema>();
+  // A result that lands after its node was deleted is kept on the
+  // trashed node (restoring the node reveals it); only a purge makes
+  // the write-back fail. Version numbers never reuse a trashed number.
+  const node = await getNodeIncludingDeleted(ctx, nodeId);
+  if (!node) throw new Error("节点不存在，可能已被彻底删除");
+  const existing = await versionsOf(ctx, nodeId);
+  const allExisting = await allVersionsOf(ctx, nodeId);
+  let seq = Math.max(
+    node.resultVersionSeq,
+    allExisting.reduce((m, v) => Math.max(m, v.versionNumber), 0),
+  );
+  let backfilled = 0;
+  if (
+    allExisting.length === 0 &&
+    node.blobKey &&
+    node.blobKey !== input.blobKey &&
+    (node.kind === "image" || node.kind === "video")
+  ) {
+    seq += 1;
+    await db.insert(schema.nodeResultVersions).values({
+      nodeId,
+      versionNumber: seq,
+      blobKey: node.blobKey,
+      contentType: node.contentType,
+      method: "existing",
+      modelName: "",
+      createdAt: node.updatedAt,
+    });
+    backfilled = 1;
+  }
+  seq += 1;
+  const [inserted] = await db
+    .insert(schema.nodeResultVersions)
+    .values({
+      nodeId,
+      versionNumber: seq,
+      blobKey: input.blobKey,
+      contentType: input.contentType,
+      method: input.method,
+      modelName: input.modelName,
+    })
+    .returning({ id: schema.nodeResultVersions.id });
+  if (!inserted) throw new Error("保存生成结果版本失败");
+  const meta: Meta = { ...parseMeta(node.meta), ...(input.metaPatch ?? {}) };
+  if (!input.metaPatch || !("error" in input.metaPatch)) meta.error = undefined;
+  await db
+    .update(schema.nodes)
+    .set({
+      blobKey: input.blobKey,
+      contentType: input.contentType,
+      currentVersionId: inserted.id,
+      resultVersionSeq: seq,
+      status: "done",
+      meta: JSON.stringify(meta),
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.nodes.id, nodeId));
+  await touchCanvas(ctx, node.canvasId);
+  return {
+    versionId: inserted.id,
+    versionNumber: seq,
+    versionCount: existing.length + backfilled + 1,
+  };
+}
+
+/**
+ * Incoming edges + their source nodes in persisted link order
+ * (edges.sortOrder, creation order as tiebreak): reference/image edges
+ * in this order are 图1、图2、图3… in the panel, the composed prompt,
+ * built-in and preset generation, and segment copying alike.
+ */
+async function incomingRefs(ctx: Ctx, nodeId: number) {
+  const db = ctx.db<typeof schema>();
+  const incoming = await db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.toId, nodeId), isNull(schema.edges.deletedAt)),
+    )
+    .orderBy(asc(schema.edges.sortOrder), asc(schema.edges.id));
+  const refs: { edge: typeof schema.edges.$inferSelect; node: NodeRow }[] = [];
+  for (const edge of incoming) {
+    const node = await getNodeIncludingDeleted(ctx, edge.fromId);
+    if (node && !node.deletedAt) refs.push({ edge, node });
+  }
+  return refs;
+}
+
+type IncomingRef = Awaited<ReturnType<typeof incomingRefs>>[number];
+
+function refRole(r: IncomingRef): string {
+  return parseMeta(r.node.meta).role || r.edge.label || "自由参考";
+}
+
+/**
+ * A first frame is only "specified" when a reference/image node linked into
+ * this segment carries the 首帧 or 尾帧 job (by its lock role or the edge
+ * label — an extracted tail frame is role 尾帧, edge label 首帧).
+ */
+function isFirstFrameRef(r: IncomingRef): boolean {
+  if (r.node.kind !== "reference" && r.node.kind !== "image") return false;
+  const role = refRole(r);
+  return role === "首帧" || role === "尾帧" || r.edge.label === "首帧" || r.edge.label === "尾帧";
+}
+
+/** Next free position among edges linked into a node (new links go last). */
+async function nextEdgeSortOrder(ctx: Ctx, toId: number): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ sortOrder: schema.edges.sortOrder })
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.toId, toId), isNull(schema.edges.deletedAt)),
+    );
+  return rows.reduce((m, r) => Math.max(m, r.sortOrder), -1) + 1;
+}
+
+/**
+ * Insert one edge. Without an explicit sortOrder it lands at the end of
+ * the target's incoming list, so a hand-made link becomes the last 图N.
+ * Callers copying an ordered set insert in that order and inherit it.
+ */
+async function insertEdge(
+  ctx: Ctx,
+  fromId: number,
+  toId: number,
+  label: string,
+  sortOrder?: number,
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  // Re-creating a link that sits in the trash resurrects that very edge
+  // (its trash entry is settled as restored) instead of stacking a
+  // duplicate pair; an already-live identical link is reused as-is.
+  const pairRows = await db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.fromId, fromId), eq(schema.edges.toId, toId)),
+    )
+    .orderBy(asc(schema.edges.id));
+  const live = pairRows.find((e) => !e.deletedAt);
+  if (live) return live.id;
+  const trashed = pairRows.find((e) => e.deletedAt);
+  if (trashed) {
+    await db
+      .update(schema.edges)
+      .set({
+        label,
+        sortOrder: sortOrder ?? (await nextEdgeSortOrder(ctx, toId)),
+        deletedAt: null,
+        deletionRecordId: null,
+      })
+      .where(eq(schema.edges.id, trashed.id));
+    if (trashed.deletionRecordId != null) {
+      await db
+        .update(schema.deletionRecords)
+        .set({ restoredAt: new Date() })
+        .where(
+          and(
+            eq(schema.deletionRecords.id, trashed.deletionRecordId),
+            eq(schema.deletionRecords.kind, "edge"),
+            isNull(schema.deletionRecords.restoredAt),
+            isNull(schema.deletionRecords.purgedAt),
+          ),
+        );
+    }
+    return trashed.id;
+  }
+  const [inserted] = await db
+    .insert(schema.edges)
+    .values({
+      fromId,
+      toId,
+      label,
+      sortOrder: sortOrder ?? (await nextEdgeSortOrder(ctx, toId)),
+    })
+    .returning({ id: schema.edges.id });
+  if (!inserted) throw new Error("连线失败");
+  return inserted.id;
+}
+
+/** Compact a target's incoming sortOrders to 0..n-1, keeping the order. */
+async function renormalizeIncoming(ctx: Ctx, toId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.toId, toId), isNull(schema.edges.deletedAt)),
+    )
+    .orderBy(asc(schema.edges.sortOrder), asc(schema.edges.id));
+  for (const [i, edge] of rows.entries()) {
+    if (edge.sortOrder !== i) {
+      await db
+        .update(schema.edges)
+        .set({ sortOrder: i })
+        .where(eq(schema.edges.id, edge.id));
+    }
+  }
+}
+
+/**
+ * Rewrite the reference/image order of a target to exactly
+ * orderedEdgeIds. The edges keep the sortOrder slots reference edges
+ * already occupied (extended past the end when new links joined), so
+ * prompt/video links into the same node keep their places and only the
+ * 图1、图2、图3… sequence changes.
+ */
+async function assignReferenceOrder(
+  ctx: Ctx,
+  toId: number,
+  orderedEdgeIds: number[],
+) {
+  const db = ctx.db<typeof schema>();
+  const incoming = await db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.toId, toId), isNull(schema.edges.deletedAt)),
+    )
+    .orderBy(asc(schema.edges.sortOrder), asc(schema.edges.id));
+  const byId = new Map(incoming.map((e) => [e.id, e]));
+  const refSlots: number[] = [];
+  for (const edge of incoming) {
+    const source = await db
+      .select({ kind: schema.nodes.kind, deletedAt: schema.nodes.deletedAt })
+      .from(schema.nodes)
+      .where(eq(schema.nodes.id, edge.fromId))
+      .limit(1);
+    if (
+      !source[0]?.deletedAt &&
+      (source[0]?.kind === "reference" || source[0]?.kind === "image")
+    ) {
+      refSlots.push(edge.sortOrder);
+    }
+  }
+  refSlots.sort((a, b) => a - b);
+  let nextSlot = incoming.reduce((m, e) => Math.max(m, e.sortOrder), -1) + 1;
+  while (refSlots.length < orderedEdgeIds.length) refSlots.push(nextSlot++);
+  for (const [i, edgeId] of orderedEdgeIds.entries()) {
+    const slot = refSlots[i];
+    if (slot == null || !byId.has(edgeId)) continue;
+    if (byId.get(edgeId)?.sortOrder !== slot) {
+      await db
+        .update(schema.edges)
+        .set({ sortOrder: slot })
+        .where(eq(schema.edges.id, edgeId));
+    }
+  }
+}
+
+// ── 分段拼接导出： chain resolution ─────────────────────────────────────
+//
+// A chain is the 接上一段 edges between video segment nodes on one
+// canvas. 拼接成片 output nodes are excluded even if someone hand-links
+// one, so an output can never be mistaken for a segment of its own
+// chain. From any segment the whole chain is resolved head→tail; a fork
+// (one segment feeding several next segments) or a merge (several
+// feeding one) is never silently resolved — the caller must pass the
+// path the user picked in the panel — and a cycle blocks export until
+// the links are tidied. Nothing here writes: opening the panel or
+// failing validation creates no nodes.
+
+interface StitchChain {
+  canvasId: number;
+  segments: NodeRow[];
+  chainKey: string;
+}
+
+async function resolveStitchChain(
+  ctx: Ctx,
+  nodeId: number,
+  pathNodeIds?: number[],
+  purpose: "stitch" | "queue" = "stitch",
+): Promise<StitchChain> {
+  const start = await getNode(ctx, nodeId);
+  if (start.kind !== "video")
+    throw new Error(
+      purpose === "queue"
+        ? "批量生成队列只能用在视频段节点上"
+        : "拼接导出只能用在视频段节点上",
+    );
+  const db = ctx.db<typeof schema>();
+  const canvasNodes = (
+    await db
+      .select()
+      .from(schema.nodes)
+      .where(eq(schema.nodes.canvasId, start.canvasId))
+      .orderBy(asc(schema.nodes.id))
+  ).filter((n) => !n.deletedAt);
+  const nodeById = new Map(canvasNodes.map((n) => [n.id, n]));
+  const segmentById = new Map(
+    canvasNodes
+      .filter((n) => n.kind === "video" && !isStitchedOutputNode(n))
+      .map((n) => [n.id, n]),
+  );
+
+  // Starting from a 拼接成片 node re-exports its source chain.
+  let anchorId = start.id;
+  if (isStitchedOutputNode(start)) {
+    const sourceIds = (parseMeta(start.meta).stitchedFrom ?? [])
+      .map((s) => s.nodeId)
+      .filter((id) => segmentById.has(id));
+    const first = sourceIds[0];
+    if (first == null) {
+      throw new Error(
+        purpose === "queue"
+          ? "这个拼接成片的原分段已经不在画布上了，不能整链排队生成。"
+          : "这个拼接成片的原分段已经不在画布上了，不能重新拼接；当前成片还可以直接下载。",
+      );
+    }
+    anchorId = first;
+  }
+
+  const edgeRows = (
+    await db.select().from(schema.edges).orderBy(asc(schema.edges.id))
+  ).filter((e) => !e.deletedAt);
+  const nextOf = new Map<number, number[]>();
+  const prevOf = new Map<number, number[]>();
+  for (const edge of edgeRows) {
+    if (edge.label !== "接上一段") continue;
+    if (!segmentById.has(edge.fromId) || !segmentById.has(edge.toId)) continue;
+    const next = nextOf.get(edge.fromId) ?? [];
+    if (!next.includes(edge.toId)) next.push(edge.toId);
+    nextOf.set(edge.fromId, next);
+    const prev = prevOf.get(edge.toId) ?? [];
+    if (!prev.includes(edge.fromId)) prev.push(edge.fromId);
+    prevOf.set(edge.toId, prev);
+  }
+
+  // The connected component around the anchor (undirected reachability).
+  const component = new Set<number>([anchorId]);
+  const queue = [anchorId];
+  while (queue.length > 0) {
+    const id = queue.shift() as number;
+    for (const other of [...(nextOf.get(id) ?? []), ...(prevOf.get(id) ?? [])]) {
+      if (!component.has(other)) {
+        component.add(other);
+        queue.push(other);
+      }
+    }
+  }
+  const titleOf = (id: number) => nodeById.get(id)?.title || "未命名视频段";
+
+  // Cycle check (directed DFS) inside the component.
+  const state = new Map<number, "visiting" | "done">();
+  const stack: number[] = [];
+  let cycle: number[] | null = null;
+  const visit = (id: number) => {
+    if (cycle) return;
+    state.set(id, "visiting");
+    stack.push(id);
+    for (const nextId of nextOf.get(id) ?? []) {
+      if (!component.has(nextId) || cycle) continue;
+      if (state.get(nextId) === "visiting") {
+        cycle = [...stack.slice(stack.indexOf(nextId)), nextId];
+        return;
+      }
+      if (!state.has(nextId)) visit(nextId);
+    }
+    stack.pop();
+    state.set(id, "done");
+  };
+  for (const id of component) {
+    if (!state.has(id)) visit(id);
+    if (cycle) break;
+  }
+  if (cycle) {
+    const names = (cycle as number[]).map((id) => `「${titleOf(id)}」`).join(" → ");
+    throw new Error(
+      purpose === "queue"
+        ? `这条链成环了：${names}。先删掉多余的「接上一段」连线，把顺序理成一条直线再排队生成；没有排队，也没有启动任何一段。`
+        : `这条链成环了：${names}。先删掉多余的「接上一段」连线，把顺序理成一条直线再拼接；没有拼接，也没有建节点。`,
+    );
+  }
+
+  const forks = [...component].filter((id) => (nextOf.get(id)?.length ?? 0) > 1);
+  const merges = [...component].filter((id) => (prevOf.get(id)?.length ?? 0) > 1);
+
+  let orderedIds: number[];
+  if (pathNodeIds && pathNodeIds.length > 0) {
+    // The user picked a route through a fork/merge in the panel: it must
+    // be a real, complete head→tail path through this chain.
+    if (pathNodeIds.length > 50)
+      throw new Error(purpose === "queue" ? "一次最多排队 50 段" : "一次最多拼接 50 段");
+    if (new Set(pathNodeIds).size !== pathNodeIds.length) {
+      throw new Error(
+        purpose === "queue"
+          ? "所选路径里有重复的分段，先整理连线再排队"
+          : "所选路径里有重复的分段，先整理连线再拼接",
+      );
+    }
+    if (!pathNodeIds.includes(anchorId)) {
+      throw new Error(
+        purpose === "queue"
+          ? "所选路径没有经过当前这一段，重新选一条路径再排队"
+          : "所选路径没有经过当前这一段，重新选一条路径再拼接",
+      );
+    }
+    for (const id of pathNodeIds) {
+      if (!component.has(id) || !segmentById.has(id)) {
+        throw new Error("所选路径里有不属于这条链的节点，刷新后再选");
+      }
+    }
+    for (let i = 0; i + 1 < pathNodeIds.length; i++) {
+      const from = pathNodeIds[i] as number;
+      const to = pathNodeIds[i + 1] as number;
+      if (!(nextOf.get(from) ?? []).includes(to)) {
+        throw new Error(
+          `「${titleOf(from)}」和「${titleOf(to)}」之间没有「接上一段」连线，所选路径不成立`,
+        );
+      }
+    }
+    const first = pathNodeIds[0] as number;
+    const last = pathNodeIds[pathNodeIds.length - 1] as number;
+    if ((prevOf.get(first)?.length ?? 0) > 0 || (nextOf.get(last)?.length ?? 0) > 0) {
+      throw new Error(
+        "所选路径没有从链头走到链尾，会漏掉分段。选一条完整的路径，或先整理连线再拼接。",
+      );
+    }
+    orderedIds = pathNodeIds;
+  } else if (forks.length > 0 || merges.length > 0) {
+    const parts: string[] = [];
+    for (const id of forks) {
+      const names = (nextOf.get(id) ?? []).map((n) => `「${titleOf(n)}」`).join("、");
+      parts.push(`「${titleOf(id)}」后面分叉接了 ${names}`);
+    }
+    for (const id of merges) {
+      const names = (prevOf.get(id) ?? []).map((n) => `「${titleOf(n)}」`).join("、");
+      parts.push(`「${titleOf(id)}」前面有 ${names} 一起接进来`);
+    }
+    throw new Error(
+      purpose === "queue"
+        ? `这条链顺序不唯一：${parts.join("；")}。请在队列区选一条路径再排队，或先整理「接上一段」连线；没有排队，也没有启动任何一段。`
+        : `这条链顺序不唯一：${parts.join("；")}。请在拼接区选一条路径再导出，或先整理「接上一段」连线；没有拼接，也没有建节点。`,
+    );
+  } else {
+    let head = anchorId;
+    while ((prevOf.get(head)?.length ?? 0) === 1) {
+      head = (prevOf.get(head) as number[])[0] as number;
+    }
+    orderedIds = [];
+    let current: number | undefined = head;
+    while (current != null) {
+      orderedIds.push(current);
+      current = (nextOf.get(current) ?? [])[0];
+    }
+  }
+
+  const segments = orderedIds
+    .map((id) => segmentById.get(id))
+    .filter((n): n is NodeRow => !!n);
+  if (segments.length === 0)
+    throw new Error(purpose === "queue" ? "没有找到可排队的视频段" : "没有找到可拼接的视频段");
+  if (segments.length > 50)
+    throw new Error(
+      purpose === "queue"
+        ? "一次最多排队 50 段，先拆成两条链再排队"
+        : "一次最多拼接 50 段，先拆成两条链再导出",
+    );
+  return {
+    canvasId: start.canvasId,
+    segments,
+    chainKey: orderedIds.join("-"),
+  };
+}
+
+/** The node's current result file, following version restores. */
+async function currentVideoResult(
+  ctx: Ctx,
+  node: NodeRow,
+): Promise<{
+  blobKey: string | null;
+  contentType: string | null;
+  versionNumber: number | null;
+}> {
+  const versions = await versionsOf(ctx, node.id);
+  const current = versions.find((v) => v.id === node.currentVersionId);
+  if (current) {
+    return {
+      blobKey: current.blobKey,
+      contentType: current.contentType,
+      versionNumber: current.versionNumber,
+    };
+  }
+  return {
+    blobKey: node.blobKey,
+    contentType: node.contentType,
+    versionNumber: null,
+  };
+}
+
+/** Chains currently being stitched in this process (double-click guard). */
+const stitchInFlight = new Set<string>();
+
+function stitchFileName(headTitle: string, durationSec: number): string {
+  const clean =
+    headTitle
+      .replace(/[\\/:*?"<>|]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 60) || "视频";
+  const seconds = Number.isInteger(durationSec)
+    ? String(durationSec)
+    : durationSec.toFixed(1);
+  return `${clean}-拼接成片-${seconds}秒.mp4`;
+}
+
+// ── Reference groups （参考图组） ─────────────────────────────────────────
+//
+// A group is a named, ordered set of reference nodes on one canvas —
+// the 人物/服装/背景三视图 the user links into every image/video node
+// by hand today. Applying a group links its members into a target in
+// group order (roles read live from each reference node), reuses links
+// that already exist, keeps group-external first/tail frames in front
+// and other group-external references after the group, and skips (with
+// a report) members whose reference node was deleted.
+
+type ReferenceGroupRow = typeof schema.referenceGroups.$inferSelect;
+type ReferenceGroupMemberRow = typeof schema.referenceGroupMembers.$inferSelect;
+
+async function groupMembers(
+  ctx: Ctx,
+  groupId: number,
+): Promise<ReferenceGroupMemberRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db
+    .select()
+    .from(schema.referenceGroupMembers)
+    .where(
+      and(
+        eq(schema.referenceGroupMembers.groupId, groupId),
+        isNull(schema.referenceGroupMembers.deletedAt),
+      ),
+    )
+    .orderBy(
+      asc(schema.referenceGroupMembers.sortOrder),
+      asc(schema.referenceGroupMembers.id),
+    );
+}
+
+async function toReferenceGroupOut(
+  ctx: Ctx,
+  group: ReferenceGroupRow,
+  nodeById: Map<number, NodeRow>,
+): Promise<z.infer<typeof referenceGroupOut>> {
+  const members = await groupMembers(ctx, group.id);
+  return {
+    id: group.id,
+    canvasId: group.canvasId,
+    title: group.title,
+    members: await Promise.all(
+      members.map(async (m) => {
+        const node = nodeById.get(m.nodeId);
+        const exists =
+          !!node &&
+          !node.deletedAt &&
+          node.canvasId === group.canvasId &&
+          (node.kind === "reference" || node.kind === "image");
+        return {
+          id: m.id,
+          nodeId: m.nodeId,
+          sortOrder: m.sortOrder,
+          exists,
+          title: exists
+            ? node.title || "参考图"
+            : m.titleSnapshot || "已删除的参考图",
+          role: exists
+            ? parseMeta(node.meta).role || m.roleSnapshot || "自由参考"
+            : m.roleSnapshot || "自由参考",
+          kind: exists ? node.kind : null,
+          mediaUrl:
+            exists && node.blobKey ? await ctx.blobs.getUrl(node.blobKey) : null,
+          hasImage:
+            exists &&
+            !!node.blobKey &&
+            !!node.contentType?.startsWith("image/"),
+        };
+      }),
+    ),
+    updatedAt: group.updatedAt.toISOString(),
+  };
+}
+
+async function loadReferenceGroups(
+  ctx: Ctx,
+  canvasId: number,
+  canvasNodes: NodeRow[],
+): Promise<z.infer<typeof referenceGroupOut>[]> {
+  const db = ctx.db<typeof schema>();
+  const groups = (
+    await db
+      .select()
+      .from(schema.referenceGroups)
+      .where(eq(schema.referenceGroups.canvasId, canvasId))
+      .orderBy(asc(schema.referenceGroups.id))
+  ).filter((g) => !g.deletedAt);
+  const nodeById = new Map(canvasNodes.map((n) => [n.id, n]));
+  return Promise.all(groups.map((g) => toReferenceGroupOut(ctx, g, nodeById)));
+}
+
+async function getReferenceGroup(
+  ctx: Ctx,
+  groupId: number,
+): Promise<ReferenceGroupRow> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.referenceGroups)
+    .where(eq(schema.referenceGroups.id, groupId))
+    .limit(1);
+  const group = rows[0];
+  if (!group || group.deletedAt)
+    throw new Error("这个参考图组不存在，可能已被删除");
+  return group;
+}
+
+/**
+ * Validate a proposed member list for a group on canvasId. Existing
+ * members whose node was deleted may stay (they render as missing);
+ * anything else must be a reference/image node on the same canvas.
+ */
+async function resolveGroupMemberEntries(
+  ctx: Ctx,
+  canvasId: number,
+  nodeIds: number[],
+  existing: ReferenceGroupMemberRow[] = [],
+): Promise<
+  { nodeId: number; titleSnapshot: string; roleSnapshot: string }[]
+> {
+  const db = ctx.db<typeof schema>();
+  const existingByNode = new Map(existing.map((m) => [m.nodeId, m]));
+  const seen = new Set<number>();
+  const entries: {
+    nodeId: number;
+    titleSnapshot: string;
+    roleSnapshot: string;
+  }[] = [];
+  for (const nodeId of nodeIds) {
+    if (seen.has(nodeId)) continue;
+    seen.add(nodeId);
+    const rows = await db
+      .select()
+      .from(schema.nodes)
+      .where(eq(schema.nodes.id, nodeId))
+      .limit(1);
+    const node = rows[0];
+    if (!node || node.deletedAt) {
+      const kept = existingByNode.get(nodeId);
+      if (!kept) throw new Error("组里有一张参考图已经不存在了，刷新后再试");
+      entries.push({
+        nodeId,
+        titleSnapshot: kept.titleSnapshot,
+        roleSnapshot: kept.roleSnapshot,
+      });
+      continue;
+    }
+    if (node.canvasId !== canvasId)
+      throw new Error("参考图组只能收同一张画布上的参考图");
+    if (node.kind !== "reference" && node.kind !== "image")
+      throw new Error(`「${node.title || "这个节点"}」不是参考图，不能进参考图组`);
+    entries.push({
+      nodeId,
+      titleSnapshot: node.title || "参考图",
+      roleSnapshot: parseMeta(node.meta).role || "自由参考",
+    });
+  }
+  return entries;
+}
+
+async function writeGroupMembers(
+  ctx: Ctx,
+  groupId: number,
+  entries: { nodeId: number; titleSnapshot: string; roleSnapshot: string }[],
+) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .delete(schema.referenceGroupMembers)
+    .where(
+      and(
+        eq(schema.referenceGroupMembers.groupId, groupId),
+        isNull(schema.referenceGroupMembers.deletedAt),
+      ),
+    );
+  for (const [i, entry] of entries.entries()) {
+    await db.insert(schema.referenceGroupMembers).values({
+      groupId,
+      nodeId: entry.nodeId,
+      sortOrder: i,
+      titleSnapshot: entry.titleSnapshot,
+      roleSnapshot: entry.roleSnapshot,
+    });
+  }
+  await db
+    .update(schema.referenceGroups)
+    .set({ updatedAt: new Date() })
+    .where(eq(schema.referenceGroups.id, groupId));
+}
+
+async function createReferenceGroupRow(
+  ctx: Ctx,
+  canvasId: number,
+  title: string,
+  memberNodeIds: number[],
+): Promise<ReferenceGroupRow> {
+  const db = ctx.db<typeof schema>();
+  let name = title.trim();
+  if (!name) {
+    const existing = (
+      await db
+        .select({
+          title: schema.referenceGroups.title,
+          deletedAt: schema.referenceGroups.deletedAt,
+        })
+        .from(schema.referenceGroups)
+        .where(eq(schema.referenceGroups.canvasId, canvasId))
+    ).filter((g) => !g.deletedAt);
+    name = "参考图组";
+    let n = 2;
+    while (existing.some((g) => g.title === name)) name = `参考图组 ${n++}`;
+  }
+  const entries = await resolveGroupMemberEntries(ctx, canvasId, memberNodeIds);
+  const [inserted] = await db
+    .insert(schema.referenceGroups)
+    .values({ canvasId, title: name.slice(0, 80) })
+    .returning();
+  if (!inserted) throw new Error("新建参考图组失败");
+  await writeGroupMembers(ctx, inserted.id, entries);
+  return { ...inserted, title: name.slice(0, 80) };
+}
+
+/**
+ * Seam rule for long videos split into segments: with a specified first
+ * frame (or the previous segment's tail frame) the next segment locks to
+ * that exact frame and continues without a cut; without one it defaults to
+ * shot-cut continuation （镜头切换承接， as in the hologram split) — a new
+ * shot/composition carrying narrative, character, scene anchors, light,
+ * style and sound across the cut, not a pretend-continuous frame.
+ */
+function seamModeOf(refs: IncomingRef[]): "first-frame" | "shot-cut" | null {
+  if (!refs.some((r) => r.node.kind === "video")) return null;
+  return refs.some(isFirstFrameRef) ? "first-frame" : "shot-cut";
+}
+
+/** Prompt nodes linked into a node supply its generation brief, in link order. */
+function linkedPromptRefs(refs: IncomingRef[]): IncomingRef[] {
+  return refs.filter((r) => r.node.kind === "prompt" && r.node.body.trim());
+}
+
+/** Prompt nodes this node links OUT to — the reversed direction. */
+async function outgoingPromptNodes(ctx: Ctx, nodeId: number): Promise<NodeRow[]> {
+  const db = ctx.db<typeof schema>();
+  const outgoing = await db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.fromId, nodeId), isNull(schema.edges.deletedAt)),
+    )
+    .orderBy(asc(schema.edges.id));
+  const prompts: NodeRow[] = [];
+  for (const edge of outgoing) {
+    const target = await getNodeIncludingDeleted(ctx, edge.toId);
+    if (target && !target.deletedAt && target.kind === "prompt")
+      prompts.push(target);
+  }
+  return prompts;
+}
+
+/**
+ * Why this node cannot generate yet, or null when it can. A brief counts
+ * from either source: the node's own body, or any prompt node linked
+ * INTO it (提示词 → 图片/视频段） with text — the image node's own box
+ * may stay empty then, and its text, when present, is a supplement.
+ * When neither source has text, say exactly which case it is: a reversed
+ * link （图片 → 提示词， whose text is never carried in), a linked-in
+ * prompt node that is itself empty, or no prompt at all.
+ */
+async function generationBriefError(ctx: Ctx, node: NodeRow): Promise<string | null> {
+  if (node.body.trim()) return null;
+  const refs = await incomingRefs(ctx, node.id);
+  if (linkedPromptRefs(refs).length > 0) return null;
+  const selfLabel = node.kind === "video" ? "视频段" : "图片节点";
+  const reversed = (await outgoingPromptNodes(ctx, node.id)).filter((n) => n.body.trim());
+  if (reversed.length > 0) {
+    const names = reversed.map((n) => `「${n.title || "提示词"}」`).join("、");
+    return `连线方向反了：现在是${selfLabel}连到提示词节点${names}，提示词不会被带入生成。请删掉这条线，改成从提示词节点连到这个${selfLabel}（提示词 → ${selfLabel}），或直接在本节点框里写提示词。`;
+  }
+  const emptyLinked = refs.filter((r) => r.node.kind === "prompt");
+  if (emptyLinked.length > 0) {
+    const names = emptyLinked.map((r) => `「${r.node.title || "提示词"}」`).join("、");
+    return `连入的提示词节点${names}里还没有文字，这个节点自己的框也是空的。在提示词节点里写好，或直接在本节点框里写，再生成。`;
+  }
+  return node.kind === "video"
+    ? "这一段还没有提示词：在本节点框里写，或把一个有内容的提示词节点连到这一段（从提示词节点连到视频段），再生成。"
+    : "还没有提示词：在本节点框里写，或把一个有内容的提示词节点连到这里（从提示词节点连到图片节点），再生成。";
+}
+
+/**
+ * Assemble the full generation prompt for a node: reference-lock rules first
+ * (same order every segment), then the seam rule, the brief (linked prompt
+ * nodes first, then the node's own text), dialogue, sound, negatives and
+ * the seam states. This is the text the user can paste into chat, and the
+ * text handed to the background generation task.
+ */
+async function composePrompt(
+  ctx: Ctx,
+  node: NodeRow,
+  opts?: {
+    /**
+     * Which linked pictures the lock-role lines describe. Default "all"
+     * (the copyable prompt and built-in flow, unchanged). A preset-model
+     * 文生图 sends text only, so it uses "none" — no lock lines pointing
+     * at pictures that are not attached. A preset-model 图生图 attaches
+     * exactly the references that have a picture, in link order, so it
+     * uses "with-media" and 图1/图2 numbering matches the attachments.
+     */
+    mediaRefs?: "all" | "with-media" | "none";
+  },
+): Promise<string> {
+  const meta = parseMeta(node.meta);
+  const refs = await incomingRefs(ctx, node.id);
+  const lines: string[] = [];
+
+  const mediaRefMode = opts?.mediaRefs ?? "all";
+  const mediaRefs =
+    mediaRefMode === "none"
+      ? []
+      : refs.filter(
+          (r) =>
+            (r.node.kind === "reference" || r.node.kind === "image") &&
+            (mediaRefMode === "all" ||
+              (!!r.node.blobKey && !!r.node.contentType?.startsWith("image/"))),
+        );
+  mediaRefs.forEach((r, i) => {
+    const role = refRole(r);
+    const name = r.node.title || `参考图${i + 1}`;
+    if (role === "首帧" || (role !== "尾帧" && r.edge.label === "首帧")) {
+      lines.push(
+        `图${i + 1}（${name}）是首帧，画面从这一帧开始，不切镜，不要把后面的状态提前带进来。`,
+      );
+    } else if (role === "尾帧") {
+      lines.push(
+        `图${i + 1}（${name}）是上一段的尾帧，本段开头与这一帧的状态一致（位置、离镜头距离、镜头高度），不切镜，从这里接续。`,
+      );
+    } else if (role === "自由参考") {
+      lines.push(`图${i + 1}（${name}）是自由参考，只参考它的整体感觉。`);
+    } else {
+      lines.push(`图${i + 1}（${name}）只锁${role.replace(/^锁/, "")}，不要把图${i + 1}里其余内容带进来。`);
+    }
+  });
+  const prevSegment = refs.find((r) => r.node.kind === "video");
+  const seam = node.kind === "video" ? seamModeOf(refs) : null;
+  // Smart-storyboard segments carry their seam line at the top of their
+  // own rewritten prompt; don't state it twice in the composed prompt.
+  const bodyStatesSeam = node.body.trim().startsWith("承接方式：");
+  if (prevSegment && seam === "first-frame" && !bodyStatesSeam) {
+    lines.push(
+      `承接方式：首帧锁定。紧接上一段「${prevSegment.node.title || "上一段"}」，已指定首帧画面，本段不切镜，开头与首帧/上一段尾帧的状态一致，从那里继续。参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。`,
+    );
+  } else if (prevSegment && seam === "shot-cut" && !bodyStatesSeam) {
+    lines.push(
+      `承接方式：镜头切换承接（默认，未指定首帧画面）。紧接上一段「${prevSegment.node.title || "上一段"}」的叙事，但本段切到一个新镜头、新构图继续，不要假装与上一段是同一连续画面，也不要复刻上一段最后一帧的构图。靠人物、场景视觉锚点、光线、风格和声音承接过去；参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。切点落在上一段动作的停顿处。`,
+    );
+  }
+  // The auto-written shot-cut opening note is stale once a first frame is
+  // specified; never let it contradict first-frame lock in the prompt.
+  const openingState =
+    seam === "first-frame" && meta.openingState?.startsWith("镜头切换承接")
+      ? ""
+      : (meta.openingState ?? "").replace(/^镜头切换承接：/, "");
+  if (openingState) {
+    lines.push(
+      seam === "shot-cut"
+        ? `上一段结尾与本段切入（镜头切换承接，保留锚点即可，不必与上一段最后一帧逐帧一致）：${openingState}`
+        : seam === "first-frame"
+          ? `开头状态（与首帧/上一段结尾一致，不切镜）：${openingState}`
+          : `开头状态：${openingState}`,
+    );
+  }
+  if (lines.length) lines.push("");
+
+  if (node.kind === "video") {
+    if (meta.splitScope) {
+      lines.push(
+        `拆段范围：本段只生成${meta.splitScope}。完整原稿或提示词中超出本段范围的动作不要在本段提前演，也不要压缩进本段。`,
+      );
+    }
+    lines.push(`生成一段约${Math.min(meta.durationSec ?? 10, 10)}秒的视频。`);
+    if ((meta.durationSec ?? 10) > 10) {
+      lines.push(
+        `注意：原设定${meta.durationSec}秒超过单段约10秒的上限，本次只生成约10秒的一段，不要把全部内容压缩进这一段；其余部分应拆到下一段。`,
+      );
+    }
+  }
+  // Linked prompt nodes are the brief: their full text goes into generation
+  // verbatim. (Before this, only the node's own body was used, so a fresh
+  // empty video segment linked from a prompt node generated from nothing
+  // but the duration line and came back unrelated to the prompt.)
+  const promptRefs = linkedPromptRefs(refs);
+  const seenBriefs = new Set<string>();
+  for (const r of promptRefs) {
+    const brief = r.node.body.trim();
+    if (seenBriefs.has(brief)) continue;
+    seenBriefs.add(brief);
+    lines.push(
+      `提示词节点「${r.node.title || "提示词"}」的内容（必须严格按此生成，不要另编画面）：\n${brief}`,
+    );
+    const promptMeta = parseMeta(r.node.meta);
+    if (promptMeta.dialogue) lines.push(`对白：${promptMeta.dialogue}`);
+    if (promptMeta.sound) lines.push(`声音：${promptMeta.sound}`);
+    if (promptMeta.negative) lines.push(`不要：${promptMeta.negative}`);
+  }
+  if (node.body.trim() && !seenBriefs.has(node.body.trim())) {
+    lines.push(
+      promptRefs.length
+        ? `这一段自己的补充（与上面的提示词一起遵守）：\n${node.body.trim()}`
+        : node.body.trim(),
+    );
+  }
+  if (meta.dialogue) lines.push(`对白：${meta.dialogue}`);
+  if (meta.sound) lines.push(`声音：${meta.sound}`);
+  if (meta.negative) lines.push(`不要：${meta.negative}`);
+  if (meta.endingState) lines.push(`结尾停在：${meta.endingState}`);
+  return lines.join("\n");
+}
+
+/**
+ * The exact text built-in 文生图 sends to generate_media: the default
+ * composePrompt assembly (reference-lock lines included, pictures not
+ * attached). The generation preview reads the same function, so what
+ * it shows is what generation sends — never a second assembly.
+ */
+async function builtInTextPrompt(ctx: Ctx, node: NodeRow): Promise<string> {
+  return composePrompt(ctx, node);
+}
+
+// ── 批量生成队列 (batch generation queue) ────────────────────────────────
+//
+// Queue state lives in generation_queues / generation_queue_items so it
+// survives refresh and reopening the canvas. Execution is strictly
+// sequential in chain order: starting a queue launches only the first
+// queued segment through the same background generation path a single
+// segment uses (startBackgroundGeneration), and completeGeneration —
+// the callback that already returns every background result — marks
+// that item done/failed and launches the next. A failed segment is
+// recorded with its reason and the queue moves on; it never stalls the
+// rest. Cancelling cancels every not-yet-started item; the segment
+// already generating cannot truly be cancelled, so the queue sits in
+// "cancelling" until it returns, then settles as cancelled.
+//
+// Every chain segment gets an item, including precheck-excluded and
+// default-skipped ones (status "skipped" + reason), so the panel can
+// account for the whole chain before and after the run.
+
+type QueueRow = typeof schema.generationQueues.$inferSelect;
+type QueueItemRow = typeof schema.generationQueueItems.$inferSelect;
+type QueueMode = QueueRow["mode"];
+
+const queueItemOut = z.object({
+  id: z.number(),
+  nodeId: z.number(),
+  position: z.number(),
+  title: z.string(),
+  status: z.enum(["queued", "running", "done", "failed", "skipped", "cancelled"]),
+  reason: z.string(),
+  versionNumber: z.number().nullable(),
+  updatedAt: z.string(),
+});
+
+const queueCountsOut = z.object({
+  total: z.number(),
+  queued: z.number(),
+  running: z.number(),
+  done: z.number(),
+  failed: z.number(),
+  skipped: z.number(),
+  cancelled: z.number(),
+});
+
+const queueOut = z.object({
+  id: z.number(),
+  canvasId: z.number(),
+  chainKey: z.string(),
+  mode: z.enum(["missing", "all", "retry"]),
+  status: z.enum(["running", "cancelling", "done", "cancelled"]),
+  items: z.array(queueItemOut),
+  counts: queueCountsOut,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  finishedAt: z.string().nullable(),
+});
+
+type QueueOut = z.infer<typeof queueOut>;
+
+function queueCounts(items: QueueItemRow[]): z.infer<typeof queueCountsOut> {
+  const counts = {
+    total: items.length,
+    queued: 0,
+    running: 0,
+    done: 0,
+    failed: 0,
+    skipped: 0,
+    cancelled: 0,
+  };
+  for (const item of items) counts[item.status] += 1;
+  return counts;
+}
+
+async function queueItemsOf(ctx: Ctx, queueId: number): Promise<QueueItemRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db
+    .select()
+    .from(schema.generationQueueItems)
+    .where(eq(schema.generationQueueItems.queueId, queueId))
+    .orderBy(
+      asc(schema.generationQueueItems.position),
+      asc(schema.generationQueueItems.id),
+    );
+}
+
+async function toQueueOut(ctx: Ctx, queue: QueueRow): Promise<QueueOut> {
+  const items = await queueItemsOf(ctx, queue.id);
+  return {
+    id: queue.id,
+    canvasId: queue.canvasId,
+    chainKey: queue.chainKey,
+    mode: queue.mode,
+    status: queue.status,
+    items: items.map((item) => ({
+      id: item.id,
+      nodeId: item.nodeId,
+      position: item.position,
+      title: item.titleSnapshot,
+      status: item.status,
+      reason: item.reason,
+      versionNumber: item.versionNumber,
+      updatedAt: item.updatedAt.toISOString(),
+    })),
+    counts: queueCounts(items),
+    createdAt: queue.createdAt.toISOString(),
+    updatedAt: queue.updatedAt.toISOString(),
+    finishedAt: queue.finishedAt?.toISOString() ?? null,
+  };
+}
+
+async function getQueue(ctx: Ctx, queueId: number): Promise<QueueRow> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.generationQueues)
+    .where(eq(schema.generationQueues.id, queueId))
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("这个生成队列不存在，可能已被删除");
+  return row;
+}
+
+/**
+ * Queues the panel/cards need: every still-active queue on the canvas
+ * (however old) plus the most recent finished ones for the summary and
+ * 只重试失败段 entry. Newest first.
+ */
+async function loadQueuesForCanvas(ctx: Ctx, canvasId: number): Promise<QueueOut[]> {
+  const db = ctx.db<typeof schema>();
+  const active = await db
+    .select()
+    .from(schema.generationQueues)
+    .where(eq(schema.generationQueues.canvasId, canvasId))
+    .orderBy(desc(schema.generationQueues.id));
+  const keep = new Map<number, QueueRow>();
+  let finishedKept = 0;
+  for (const queue of active) {
+    if (queue.status === "running" || queue.status === "cancelling") {
+      keep.set(queue.id, queue);
+    } else if (finishedKept < 10) {
+      keep.set(queue.id, queue);
+      finishedKept += 1;
+    }
+  }
+  const rows = [...keep.values()].sort((a, b) => b.id - a.id);
+  return Promise.all(rows.map((q) => toQueueOut(ctx, q)));
+}
+
+/** The queued/running item holding this node, if any (duplicate guard). */
+async function activeQueueItemForNode(
+  ctx: Ctx,
+  nodeId: number,
+  excludeItemId?: number,
+): Promise<QueueItemRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.generationQueueItems)
+    .where(eq(schema.generationQueueItems.nodeId, nodeId))
+    .orderBy(desc(schema.generationQueueItems.id));
+  return (
+    rows.find(
+      (r) =>
+        (r.status === "queued" || r.status === "running") && r.id !== excludeItemId,
+    ) ?? null
+  );
+}
+
+async function assertNotQueued(ctx: Ctx, nodeId: number, actionText: string) {
+  const item = await activeQueueItemForNode(ctx, nodeId);
+  if (item) {
+    throw new Error(
+      `这一段已在批量生成队列中（${item.status === "running" ? "生成中" : "排队中"}），等队列轮到它或先取消队列，再${actionText}，避免双开`,
+    );
+  }
+}
+
+/**
+ * Queue mutations (create / cancel / retry / completion advance /
+ * delete-node cleanup) run one at a time in this process, so two
+ * near-simultaneous starts cannot both pass the duplicate checks or
+ * launch two segments of one queue.
+ */
+let queueLock: Promise<unknown> = Promise.resolve();
+function withQueueLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queueLock.then(fn, fn);
+  queueLock = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+// Over-10-second detection for the queue precheck. The panel has the
+// full scanner (client detectDurationWarning); the server re-checks the
+// same headline cases so a queue can never be talked into generating an
+// unsplit long brief segment by segment: duration setting, stated
+// durations (20秒 / 二十秒 / 1分钟), timed-beat ranges ending past 10s
+// (0-20秒 / 10-20秒) and beat stamps (0:15：). A split-scoped segment
+// keeps the full original text for context and is not re-flagged for
+// it; quoted dialogue and negated mentions （不要20秒） do not count.
+const QUEUE_CN_DIGITS: Record<string, number> = {
+  一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5,
+  六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+function queueParseChineseNumber(s: string): number | null {
+  let total = 0;
+  let rest = s;
+  const hundredAt = rest.indexOf("百");
+  if (hundredAt >= 0) {
+    const head = rest.slice(0, hundredAt);
+    total += (head ? (QUEUE_CN_DIGITS[head] ?? NaN) : 1) * 100;
+    rest = rest.slice(hundredAt + 1);
+  }
+  const tenAt = rest.indexOf("十");
+  if (tenAt >= 0) {
+    const head = rest.slice(0, tenAt);
+    total += (head ? (QUEUE_CN_DIGITS[head] ?? NaN) : 1) * 10;
+    rest = rest.slice(tenAt + 1);
+  }
+  if (rest) total += QUEUE_CN_DIGITS[rest] ?? NaN;
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+function queueOverlongReason(
+  segment: NodeRow,
+  linkedPrompts: NodeRow[],
+  purpose: "queue" | "preview" = "queue",
+): string | null {
+  const meta = parseMeta(segment.meta);
+  const formatSec = (n: number) =>
+    Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+  if ((meta.durationSec ?? 10) > 10) {
+    return `超过10秒未拆：时长设置是${formatSec(meta.durationSec ?? 0)}秒，一段一次只生成约10秒，先拆段或把时长改到10秒内`;
+  }
+  if (meta.splitScope) return null;
+  const texts: { label: string; text: string }[] = [
+    { label: "标题", text: segment.title },
+    { label: "这一段的提示词", text: segment.body },
+    ...linkedPrompts.flatMap((p) => [
+      { label: `提示词「${p.title || "提示词"}」的标题`, text: p.title },
+      { label: `提示词「${p.title || "提示词"}」`, text: p.body },
+    ]),
+  ];
+  let worst = 0;
+  let worstLabel = "";
+  const consider = (sec: number, label: string) => {
+    if (sec > 10 && sec > worst) {
+      worst = sec;
+      worstLabel = label;
+    }
+  };
+  for (const { label, text: raw } of texts) {
+    if (!raw.trim()) continue;
+    // Full-width digits read the same; quoted dialogue is not a brief.
+    const text = raw
+      .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+      .replace(/「[^」]*」/g, "")
+      .replace(/“[^”]*”/g, "");
+    const numRe =
+      /(\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)\s*(分钟|分半|分|秒钟|秒)/g;
+    for (const m of text.matchAll(numRe)) {
+      const before = text.slice(Math.max(0, (m.index ?? 0) - 6), m.index ?? 0);
+      if (/(不要|不是|别做|别生成|禁止|避免)\s*$/.test(before)) continue;
+      const token = m[1] ?? "";
+      const value = /^\d/.test(token)
+        ? Number(token)
+        : queueParseChineseNumber(token);
+      if (value == null || !Number.isFinite(value)) continue;
+      const unit = m[2] ?? "秒";
+      const sec =
+        unit === "分钟" || unit === "分"
+          ? value * 60
+          : unit === "分半"
+            ? value * 60 + 30
+            : value;
+      consider(sec, label);
+    }
+    if (/半分钟/.test(text)) consider(30, label);
+    const stampRe = /(?:^|[\n。；;])\s*(\d{1,2}):([0-5]\d)\s*[:：]/gm;
+    for (const m of text.matchAll(stampRe)) {
+      if (Number(m[1]) <= 9) consider(Number(m[1]) * 60 + Number(m[2]), label);
+    }
+    const stampRangeRe = /(\d{1,2}):([0-5]\d)\s*[-–—~～至到]\s*(\d{1,2}):([0-5]\d)/g;
+    for (const m of text.matchAll(stampRangeRe)) {
+      if (Number(m[3]) <= 9) consider(Number(m[3]) * 60 + Number(m[4]), label);
+    }
+  }
+  return worst > 0
+    ? `超过10秒未拆：${worstLabel}写了约${formatSec(worst)}秒，一段一次只生成约10秒，先拆段（智能分镜或一键拆段）${purpose === "queue" ? "再排队" : "再生成"}`
+    : null;
+}
+
+/**
+ * A segment whose own text/meta declares first-frame lock （首帧锁定 /
+ * 与上一段尾帧一致 / 不切镜接续…) needs an actual tail-frame picture
+ * linked in; without the declaration, no first frame simply means the
+ * shot-cut default. Shared by the queue precheck and the generation
+ * preview so both flag exactly the same declarations.
+ */
+function declaresFirstFrameLock(meta: Meta, body: string): boolean {
+  const declaredText = `${meta.splitScope ?? ""}\n${meta.openingState ?? ""}\n${body}`;
+  return (
+    (meta.splitScope?.includes("首帧锁定") ?? false) ||
+    /首帧锁定|尾帧锁定|锁定首帧|锁定尾帧|以上一段尾帧为首帧|以尾帧为首帧|与上一段尾帧一致|与上段尾帧一致|不切镜接续上一段|不切镜接续上段/.test(
+      declaredText,
+    )
+  );
+}
+
+interface QueuePrecheckEntry {
+  segment: NodeRow;
+  position: number;
+  prevSegment: NodeRow | null;
+}
+
+interface QueuePrecheckResult {
+  nodeId: number;
+  title: string;
+  position: number;
+  hasResult: boolean;
+  currentVersionNumber: number | null;
+  nodeStatus: NodeRow["status"];
+  disposition: "queue" | "skip" | "blocked";
+  reasons: string[];
+  notes: string[];
+}
+
+/**
+ * Precheck one segment for queueing. Blockers exclude the segment from
+ * the run (recorded as skipped with the reason) instead of surfacing
+ * one by one mid-queue: empty brief, reversed prompt link, over-10s
+ * unsplit, a linked reference without a picture, a declared
+ * first-frame lock with no tail-frame picture to lock to, already
+ * generating standalone, or already holding a place in another queue.
+ * In default mode a segment that already has a result is skipped, not
+ * blocked — its blockers do not matter because it will not run.
+ */
+async function precheckQueueSegment(
+  ctx: Ctx,
+  entry: QueuePrecheckEntry,
+  opts: {
+    includeCompleted: boolean;
+    prevWillQueue: boolean;
+    excludeItemId?: number;
+  },
+): Promise<QueuePrecheckResult> {
+  const { segment, position, prevSegment } = entry;
+  const meta = parseMeta(segment.meta);
+  const hasResult =
+    !!segment.blobKey && !!segment.contentType?.startsWith("video/");
+  const versions = await versionsOf(ctx, segment.id);
+  const currentVersionNumber =
+    versions.find((v) => v.id === segment.currentVersionId)?.versionNumber ?? null;
+  const base = {
+    nodeId: segment.id,
+    title: segment.title || "未命名视频段",
+    position,
+    hasResult,
+    currentVersionNumber,
+    nodeStatus: segment.status,
+  };
+
+  const activeItem = await activeQueueItemForNode(ctx, segment.id, opts.excludeItemId);
+  if (activeItem) {
+    return {
+      ...base,
+      disposition: "blocked",
+      reasons: [
+        `已在批量生成队列中（${activeItem.status === "running" ? "生成中" : "排队中"}），同一段不能重复入队`,
+      ],
+      notes: [],
+    };
+  }
+  if (segment.status === "generating") {
+    return {
+      ...base,
+      disposition: "blocked",
+      reasons: ["正在单独生成中，等它完成后再排队，避免双开"],
+      notes: [],
+    };
+  }
+  if (hasResult && !opts.includeCompleted) {
+    return {
+      ...base,
+      disposition: "skip",
+      reasons: [
+        `已有结果${currentVersionNumber != null ? `（当前第${currentVersionNumber}版）` : ""}，默认跳过；勾选「全部重新生成」才会重跑这一段`,
+      ],
+      notes: [],
+    };
+  }
+
+  const refs = await incomingRefs(ctx, segment.id);
+  const linkedPrompts = refs.filter((r) => r.node.kind === "prompt").map((r) => r.node);
+  const reasons: string[] = [];
+  const notes: string[] = [];
+
+  const briefError = await generationBriefError(ctx, segment);
+  if (briefError) {
+    reasons.push(briefError);
+  } else {
+    // A reversed prompt link is silently ignored by single generation
+    // when the node body has text; in a queue that would quietly drop
+    // the prompt node's brief, so it blocks here.
+    const reversed = (await outgoingPromptNodes(ctx, segment.id)).filter((n) =>
+      n.body.trim(),
+    );
+    if (reversed.length > 0) {
+      const names = reversed.map((n) => `「${n.title || "提示词"}」`).join("、");
+      reasons.push(
+        `连线方向反了：现在是视频段连到提示词节点${names}，提示词不会被带入生成。请删掉这条线，改成从提示词节点连到这个视频段（提示词 → 视频段）再排队。`,
+      );
+    }
+  }
+
+  const overlong = queueOverlongReason(segment, linkedPrompts);
+  if (overlong) reasons.push(overlong);
+
+  const mediaRefs = refs.filter(
+    (r) => r.node.kind === "reference" || r.node.kind === "image",
+  );
+  for (const r of mediaRefs) {
+    const hasImage =
+      !!r.node.blobKey && !!r.node.contentType?.startsWith("image/");
+    if (hasImage) continue;
+    const role = refRole(r);
+    reasons.push(
+      isFirstFrameRef(r)
+        ? `首帧参考图「${r.node.title || "参考图"}」还没有图：先去上一段取尾帧（或给这张参考图上传图片）再排队，这一段的首帧锁定没有图可锁`
+        : `连入的参考图「${r.node.title || "参考图"}」（${role}）还没有图，先给它上传图片再排队，不然生成时带不上`,
+    );
+  }
+
+  // Seam dependency: a segment that declares first-frame lock needs a
+  // tail-frame/first-frame picture linked in. Without the declaration,
+  // no first frame simply means the shot-cut default — a note, not a
+  // blocker. With the declaration and no picture, queueing would
+  // pretend an automatic hand-off that cannot happen, so it blocks.
+  const frameRefs = mediaRefs.filter(isFirstFrameRef);
+  const frameWithImage = frameRefs.some(
+    (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
+  );
+  if (position > 1 && prevSegment) {
+    const declaredLock = declaresFirstFrameLock(meta, segment.body);
+    // An extracted tail frame of the previous segment that exists on
+    // the canvas but was never linked into this segment.
+    const db = ctx.db<typeof schema>();
+    const canvasNodes = (
+      await db
+        .select()
+        .from(schema.nodes)
+        .where(eq(schema.nodes.canvasId, segment.canvasId))
+    ).filter((n) => !n.deletedAt);
+    const unlinkedTail = canvasNodes
+      .filter((n) => {
+        const m = parseMeta(n.meta);
+        return (
+          m.frameOf === prevSegment.id &&
+          m.role === "尾帧" &&
+          !frameRefs.some((r) => r.node.id === n.id)
+        );
+      })
+      .at(-1);
+    if (declaredLock && !frameWithImage && frameRefs.length === 0) {
+      reasons.push(
+        unlinkedTail
+          ? `这一段写明首帧锁定，上一段的尾帧「${unlinkedTail.title || "尾帧"}」已经取好但还没连到本段：先把尾帧连过来作首帧再排队`
+          : `这一段写明首帧锁定，但还没有上一段的尾帧参考图：先去上一段「${prevSegment.title || "上一段"}」取尾帧并连到本段作首帧，或把承接改成镜头切换，再排队。队列不会假装能自动承接尾帧`,
+      );
+    } else if (frameWithImage) {
+      notes.push(
+        opts.prevWillQueue
+          ? "首帧/尾帧参考图已有图，按首帧锁定生成；注意首帧图是现有的参考图，本轮上一段生成新版后不会自动换成新尾帧，要用新尾帧需重新取帧后再排这一段"
+          : "首帧/尾帧参考图已有图，按首帧锁定、不切镜生成",
+      );
+    } else if (frameRefs.length === 0) {
+      notes.push(
+        unlinkedTail
+          ? `没指定首帧，默认镜头切换承接；已有的上一段尾帧「${unlinkedTail.title || "尾帧"}」还没连入本段，想首帧锁定先把尾帧连过来`
+          : "没指定首帧，默认镜头切换承接（切新镜头，靠锚点、光线、风格和声音承接）",
+      );
+    }
+  }
+
+  return {
+    ...base,
+    disposition: reasons.length > 0 ? "blocked" : "queue",
+    reasons,
+    notes,
+  };
+}
+
+async function precheckQueueEntries(
+  ctx: Ctx,
+  entries: QueuePrecheckEntry[],
+  includeCompleted: boolean,
+): Promise<QueuePrecheckResult[]> {
+  const results: QueuePrecheckResult[] = [];
+  let prevWillQueue = false;
+  for (const entry of entries) {
+    const result = await precheckQueueSegment(ctx, entry, {
+      includeCompleted,
+      prevWillQueue,
+    });
+    results.push(result);
+    prevWillQueue = result.disposition === "queue";
+  }
+  return results;
+}
+
+function chainEntries(segments: NodeRow[]): QueuePrecheckEntry[] {
+  return segments.map((segment, i) => ({
+    segment,
+    position: i + 1,
+    prevSegment: i > 0 ? (segments[i - 1] ?? null) : null,
+  }));
+}
+
+/**
+ * Assemble the exact background-generation payload for one node: the
+ * composed prompt, the reference pictures that will be handed to the
+ * generation task (linked reference/image nodes that actually have a
+ * file, in link order), the seam mode, and the task message wrapping
+ * them. startBackgroundGeneration sends this verbatim; the generation
+ * preview reads the same assembly, so preview and generation can
+ * never drift apart. Pure assembly — writes nothing, spawns nothing.
+ */
+async function backgroundGenerationPayload(
+  ctx: Ctx,
+  node: NodeRow,
+  opts?: { queuePosition: number; queueTotal: number },
+): Promise<{
+  prompt: string;
+  mediaRefs: IncomingRef[];
+  seam: "first-frame" | "shot-cut" | null;
+  message: string;
+}> {
+  const meta = parseMeta(node.meta);
+  const prompt = await composePrompt(ctx, node);
+  const refs = await incomingRefs(ctx, node.id);
+  const mediaRefs = refs.filter(
+    (r) => (r.node.kind === "reference" || r.node.kind === "image") && r.node.blobKey,
+  );
+  const refLines = mediaRefs.map((r, i) => {
+    const role = refRole(r);
+    const job =
+      role === "尾帧"
+        ? "是上一段的尾帧，本段以它为首帧、不切镜接续"
+        : role === "首帧" || r.edge.label === "首帧"
+          ? "是首帧，画面从这一帧开始、不切镜"
+          : role === "自由参考"
+            ? "是自由参考，只参考整体感觉"
+            : `只锁${role.replace(/^锁/, "")}`;
+    return `- 图${i + 1}「${r.node.title || "参考图"}」${job}，文件在画布空间的 blobs 存储中，blobKey=${r.node.blobKey}（空间目录 ${ctx.spaceDir} 下的 blobs/objects 里按 key 查找，或先用 getCanvas 动作确认）。`;
+  });
+  const seam = node.kind === "video" ? seamModeOf(refs) : null;
+  const isVideo = node.kind === "video";
+  const message = [
+    `为「图片视频无限画布」空间（slug: ${ctx.slug}）的节点 #${node.id}「${node.title || (isVideo ? "视频段" : "图片")}」生成${isVideo ? `一段约${Math.min(meta.durationSec ?? 10, 10)}秒的视频` : "一张图片"}。`,
+    ...(opts
+      ? [
+          `这是批量生成队列中的第${opts.queuePosition}/${opts.queueTotal}段：只生成这一段，完成后按下面方式回传，队列会自动启动下一段，不要自己生成其他段。`,
+        ]
+      : []),
+    "",
+    "生成要求（原样遵守，不要改写、不要增删约束）：",
+    prompt,
+    "",
+    ...(refLines.length
+      ? ["参考图（按顺序传入生成工具，每张只承担标注的锁定职责）：", ...refLines, ""]
+      : []),
+    ...(seam === "shot-cut"
+      ? [
+          "注意承接方式：这一段没有指定首帧画面，默认镜头切换承接——切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不要把它生成成与上一段同一连续画面。",
+          "",
+        ]
+      : seam === "first-frame"
+        ? [
+            "注意承接方式：这一段已指定首帧/上一段尾帧，首帧锁定、不切镜，开头与那一帧状态一致。",
+            "",
+          ]
+        : []),
+    isVideo
+      ? "用视频生成工具生成这一段（每段最长约10秒，不要试图生成更长）。"
+      : "用图片生成工具生成，带上上面的参考图并严格按锁定分工使用。",
+    `生成完成后，把结果文件通过本空间的 completeGeneration 动作回传：nodeId=${node.id}，media 字段传 {"$file": "<生成文件的本地路径>"}，mimeType 传文件的真实类型。`,
+    "如果生成失败，也调用 completeGeneration，nodeId 同上，error 字段写明失败原因，不要传 media。",
+    "只做这一段生成，不要修改画布上的其他节点，不要在聊天里另发消息。",
+  ].join("\n");
+  return { prompt, mediaRefs, seam, message };
+}
+
+/**
+ * Start background generation for one node — the exact path single
+ * video-segment （and built-in 图生图） generation has always used:
+ * composed prompt, reference order/roles, seam rule, spawnTask, result
+ * back through completeGeneration. Queue execution reuses it verbatim
+ * per segment, adding only a line telling the task it is one segment
+ * of a queue and must not generate the rest itself.
+ */
+async function startBackgroundGeneration(
+  ctx: Ctx,
+  node: NodeRow,
+  opts?: { queuePosition: number; queueTotal: number },
+): Promise<{ ok: boolean; error: string | null }> {
+  const meta = parseMeta(node.meta);
+  const briefError = await generationBriefError(ctx, node);
+  if (briefError) return { ok: false, error: briefError };
+  const { message } = await backgroundGenerationPayload(ctx, node, opts);
+
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.nodes)
+    .set({ status: "generating", meta: JSON.stringify({ ...meta, error: undefined }), updatedAt: new Date() })
+    .where(eq(schema.nodes.id, node.id));
+  const result = await ctx.agent.spawnTask(message, {
+    expectsAction: "completeGeneration",
+    dedupeKey: `canvas-gen-${node.id}-${Date.now()}`,
+  });
+  if (!result.ok) {
+    await db
+      .update(schema.nodes)
+      .set({
+        status: "failed",
+        meta: JSON.stringify({ ...meta, error: result.error }),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.nodes.id, node.id));
+    ctx.invalidateQueries();
+    return { ok: false, error: result.error };
+  }
+  ctx.invalidateQueries();
+  return { ok: true, error: null };
+}
+
+async function updateQueueItem(
+  ctx: Ctx,
+  itemId: number,
+  patch: Partial<QueueItemRow>,
+) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.generationQueueItems)
+    .set({ ...patch, updatedAt: new Date() })
+    .where(eq(schema.generationQueueItems.id, itemId));
+}
+
+async function touchQueue(ctx: Ctx, queueId: number) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.generationQueues)
+    .set({ updatedAt: new Date() })
+    .where(eq(schema.generationQueues.id, queueId));
+}
+
+/**
+ * Advance a queue: launch the next queued segment, or settle the queue
+ * when nothing is left to launch. Caller holds the queue lock. A
+ * segment that fails its launch-time re-precheck (the canvas changed
+ * while it waited) or whose background task cannot start is marked
+ * failed with the reason and the queue moves to the following segment
+ * in the same pass — one failure never stalls the rest.
+ */
+async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
+  const db = ctx.db<typeof schema>();
+  for (;;) {
+    const queue = await getQueue(ctx, queueId);
+    const items = await queueItemsOf(ctx, queueId);
+    if (queue.status === "done" || queue.status === "cancelled") {
+      return toQueueOut(ctx, queue);
+    }
+    const running = items.find((i) => i.status === "running");
+    if (queue.status === "cancelling") {
+      if (running) return toQueueOut(ctx, queue);
+      for (const item of items.filter((i) => i.status === "queued")) {
+        await updateQueueItem(ctx, item.id, {
+          status: "cancelled",
+          reason: "队列已取消，这一段没有启动",
+          finishedAt: new Date(),
+        });
+      }
+      await db
+        .update(schema.generationQueues)
+        .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
+        .where(eq(schema.generationQueues.id, queueId));
+      ctx.invalidateQueries();
+      return toQueueOut(ctx, await getQueue(ctx, queueId));
+    }
+    if (running) return toQueueOut(ctx, queue);
+    const next = items.find((i) => i.status === "queued");
+    if (!next) {
+      await db
+        .update(schema.generationQueues)
+        .set({ status: "done", finishedAt: new Date(), updatedAt: new Date() })
+        .where(eq(schema.generationQueues.id, queueId));
+      ctx.invalidateQueries();
+      return toQueueOut(ctx, await getQueue(ctx, queueId));
+    }
+
+    await updateQueueItem(ctx, next.id, {
+      status: "running",
+      reason: "",
+      startedAt: new Date(),
+    });
+    await touchQueue(ctx, queueId);
+
+    const nodeRows = await db
+      .select()
+      .from(schema.nodes)
+      .where(eq(schema.nodes.id, next.nodeId))
+      .limit(1);
+    const segment = nodeRows[0];
+    if (
+      !segment ||
+      segment.deletedAt ||
+      segment.kind !== "video" ||
+      isStitchedOutputNode(segment)
+    ) {
+      await updateQueueItem(ctx, next.id, {
+        status: "failed",
+        reason: "这一段的节点已删除或不再是视频段，没有生成",
+        finishedAt: new Date(),
+      });
+      continue;
+    }
+
+    // Re-precheck at launch time: prompts, references and links may
+    // have changed while this segment waited its turn.
+    const chainIds = queue.chainKey.split("-").map(Number);
+    const prevId = chainIds[next.position - 2];
+    let prevSegment: NodeRow | null = null;
+    if (prevId != null && Number.isInteger(prevId)) {
+      const prevRows = await db
+        .select()
+        .from(schema.nodes)
+        .where(eq(schema.nodes.id, prevId))
+        .limit(1);
+      prevSegment =
+        prevRows[0] && !prevRows[0].deletedAt ? prevRows[0] : null;
+    }
+    const check = await precheckQueueSegment(
+      ctx,
+      { segment, position: next.position, prevSegment },
+      { includeCompleted: true, prevWillQueue: false, excludeItemId: next.id },
+    );
+    if (check.disposition === "blocked") {
+      const reason = `预检未通过：${check.reasons.join("；")}`;
+      await updateQueueItem(ctx, next.id, {
+        status: "failed",
+        reason,
+        finishedAt: new Date(),
+      });
+      if (segment.status !== "generating") {
+        const meta = parseMeta(segment.meta);
+        await db
+          .update(schema.nodes)
+          .set({
+            status: "failed",
+            meta: JSON.stringify({ ...meta, error: reason }),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.nodes.id, segment.id));
+      }
+      ctx.invalidateQueries();
+      continue;
+    }
+
+    const started = await startBackgroundGeneration(ctx, segment, {
+      queuePosition: next.position,
+      queueTotal: items.length,
+    });
+    if (started.ok) {
+      ctx.invalidateQueries();
+      return toQueueOut(ctx, await getQueue(ctx, queueId));
+    }
+    await updateQueueItem(ctx, next.id, {
+      status: "failed",
+      reason: started.error ?? "没能开始生成",
+      finishedAt: new Date(),
+    });
+    ctx.invalidateQueries();
+    // Loop: launch the following segment.
+  }
+}
+
+/**
+ * Record a queue run and launch its first segment. Caller holds the
+ * queue lock and has already prechecked every entry.
+ */
+async function createAndStartQueue(
+  ctx: Ctx,
+  input: {
+    canvasId: number;
+    chainKey: string;
+    mode: QueueMode;
+    entries: QueuePrecheckEntry[];
+    results: QueuePrecheckResult[];
+  },
+): Promise<QueueOut> {
+  const db = ctx.db<typeof schema>();
+  const [inserted] = await db
+    .insert(schema.generationQueues)
+    .values({ canvasId: input.canvasId, chainKey: input.chainKey, mode: input.mode })
+    .returning();
+  if (!inserted) throw new Error("创建生成队列失败");
+  for (const [i, entry] of input.entries.entries()) {
+    const result = input.results[i];
+    if (!result) continue;
+    await db.insert(schema.generationQueueItems).values({
+      queueId: inserted.id,
+      nodeId: entry.segment.id,
+      position: entry.position,
+      titleSnapshot: entry.segment.title || "未命名视频段",
+      status: result.disposition === "queue" ? "queued" : "skipped",
+      reason:
+        result.disposition === "queue"
+          ? ""
+          : result.disposition === "blocked"
+            ? `预检未通过，已排除：${result.reasons.join("；")}`
+            : result.reasons.join("；"),
+      finishedAt: result.disposition === "queue" ? null : new Date(),
+    });
+  }
+  ctx.invalidateQueries();
+  return advanceQueue(ctx, inserted.id);
+}
+
+const queuePreviewSegmentOut = z.object({
+  nodeId: z.number(),
+  title: z.string(),
+  position: z.number(),
+  hasResult: z.boolean(),
+  currentVersionNumber: z.number().nullable(),
+  nodeStatus: statusSchema,
+  disposition: z.enum(["queue", "skip", "blocked"]),
+  reasons: z.array(z.string()),
+  notes: z.array(z.string()),
+});
+
+// ── Preset image models (user-entered, OpenAI-compatible) ─────────────────
+//
+// A preset is the user's own image endpoint speaking
+// POST /v1/chat/completions: 文生图 sends the prompt as plain-text
+// content, 图生图 sends a content array of one text part (prompt with the
+// lock-role rules) plus one image_url data-URI part per linked reference,
+// in link order. The request is made here on the server with
+// Authorization: Bearer <key>; the key is stored only in
+// image_model_presets and never returned to the client or put in errors.
+
+const presetProtocolSchema = z.enum(["openai-chat-completions"]);
+type PresetRow = typeof schema.imageModelPresets.$inferSelect;
+
+const presetOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  endpoint: z.string(),
+  model: z.string(),
+  protocol: presetProtocolSchema,
+  hasApiKey: z.boolean(),
+  apiKeyMasked: z.string().nullable(),
+  complete: z.boolean(),
+  missingFields: z.array(z.string()),
+  updatedAt: z.string(),
+});
+
+function missingPresetFields(row: PresetRow): string[] {
+  const missing: string[] = [];
+  if (!row.endpoint.trim()) missing.push("接口地址");
+  if (!row.model.trim()) missing.push("模型名");
+  if (!row.apiKey.trim()) missing.push("API Key");
+  return missing;
+}
+
+function toPresetOut(row: PresetRow): z.infer<typeof presetOut> {
+  const missingFields = missingPresetFields(row);
+  return {
+    id: row.id,
+    name: row.name,
+    endpoint: row.endpoint,
+    model: row.model,
+    protocol: row.protocol,
+    hasApiKey: !!row.apiKey.trim(),
+    // Mask only — the full key never leaves the server.
+    apiKeyMasked: row.apiKey.trim() ? "••••••••" : null,
+    complete: missingFields.length === 0,
+    missingFields,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+async function getPreset(ctx: Ctx, id: number): Promise<PresetRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.imageModelPresets)
+    .where(eq(schema.imageModelPresets.id, id))
+    .limit(1);
+  const row = rows[0];
+  return row && !row.deletedAt ? row : null;
+}
+
+/** Returns an error message when a non-empty endpoint is not a usable URL. */
+function endpointError(endpoint: string): string | null {
+  const value = endpoint.trim();
+  if (!value) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return "接口地址不是一个完整的网址，要填成 https://域名/v1/chat/completions 这样";
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return "接口地址要以 https:// 或 http:// 开头";
+  }
+  return null;
+}
+
+/**
+ * The full chat-completions URL to POST to. A base ending in /v1 gets
+ * /chat/completions appended; anything else is used exactly as entered,
+ * so custom paths on the user's own interface keep working.
+ */
+function normalizeEndpoint(endpoint: string): string {
+  const url = new URL(endpoint.trim());
+  if (url.pathname === "/v1" || url.pathname === "/v1/") {
+    url.pathname = "/v1/chat/completions";
+  }
+  return url.toString();
+}
+
+/** Strip the API key (and any Bearer token) out of text shown to the user. */
+function sanitizeExternalText(text: string, apiKey: string): string {
+  let out = text;
+  const key = apiKey.trim();
+  if (key) out = out.split(key).join("•••");
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer •••");
+  return out;
+}
+
+const IMAGE_EXT_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function extForMime(mimeType: string): string {
+  const found = Object.entries(IMAGE_EXT_MIME).find(([, mime]) => mime === mimeType);
+  return found?.[0] ?? "png";
+}
+
+/**
+ * Image extraction from a preset endpoint's chat-completions response.
+ *
+ * The user's own interface (documented 2026-12-14) answers non-streaming
+ * with the picture inside choices[0].message.content as a markdown image:
+ *   "content": "![Generated Image](data:image/png;base64,...)"
+ * Mixed text/image and multi-image output concatenates every upstream
+ * text and inline-data part in order with NO separator into that one
+ * string, e.g. 这是为您生成的图片：![Generated Image](data:...) and
+ * several markdown images directly adjacent. So extraction is a single
+ * left-to-right scan that keeps every image in order — leading text must
+ * not fail it, adjacent markdown must not be swallowed into the previous
+ * data URI (the base64 character class stops at the closing paren), and
+ * identical images returned twice count as two returned images.
+ *
+ * Other shapes stay compatible: content arrays with image_url parts,
+ * message.images, data[].b64_json / url, bare image URLs, and a bare
+ * markdown / data-URI body. Structured locations are read first and only
+ * one location wins, so an envelope that mirrors the same picture in two
+ * places does not turn into duplicate nodes.
+ */
+const MAX_PRESET_IMAGES = 20;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function pushImageCandidate(out: string[], candidate: string): boolean {
+  if (out.length >= MAX_PRESET_IMAGES) return false;
+  const trimmed = candidate.trim().replace(/[)\]}>"']+$/, "");
+  if (!trimmed) return false;
+  out.push(trimmed);
+  return true;
+}
+
+function isImageUrl(url: string): boolean {
+  const path = url.split(/[?#]/)[0] ?? "";
+  const ext = path.split(".").at(-1)?.toLowerCase() ?? "";
+  return !!IMAGE_EXT_MIME[ext];
+}
+
+/** Every image in a text string, in the order they appear. */
+function extractImagesFromText(value: string, out: string[]): void {
+  const pattern =
+    /!\[[^\]]*\]\(\s*(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+|https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\s*\)|(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)|(https?:\/\/[^\s"'<>]+)/gi;
+  for (const m of value.matchAll(pattern)) {
+    if (out.length >= MAX_PRESET_IMAGES) return;
+    const markdown = m[1];
+    const bareDataUri = m[2];
+    const bareUrl = m[3];
+    if (markdown) pushImageCandidate(out, markdown);
+    else if (bareDataUri) pushImageCandidate(out, bareDataUri);
+    else if (bareUrl) {
+      const url = bareUrl.replace(/[)\]}>"',.;，。；：]+$/, "");
+      // A bare link in prose is only an image when it names one; markdown
+      // images above are images whatever the URL looks like.
+      if (isImageUrl(url)) pushImageCandidate(out, url);
+    }
+  }
+}
+
+/** The text that accompanied the images, with the images taken out. */
+function stripImagesFromText(value: string): string {
+  return value
+    .replace(
+      /!\[[^\]]*\]\(\s*(?:data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+|https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\s*\)/gi,
+      "",
+    )
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) =>
+      isImageUrl(url.replace(/[)\]}>"',.;，。；：]+$/, "")) ? "" : url,
+    )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function base64Candidate(raw: unknown, mimeHint: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const compact = raw.replace(/\s+/g, "");
+  if (compact.length <= 100 || !/^[A-Za-z0-9+/=]+$/.test(compact)) return null;
+  const mime =
+    typeof mimeHint === "string" && mimeHint.startsWith("image/")
+      ? mimeHint
+      : "image/png";
+  return `data:${mime};base64,${compact}`;
+}
+
+/**
+ * One content part / images entry / data entry. Returns how many images
+ * it contributed, so callers can fall back to a generic walk when a part
+ * has a shape this does not know.
+ */
+function collectFromImagePart(part: Record<string, unknown>, out: string[]): number {
+  const before = out.length;
+  const imageUrl = part.image_url;
+  if (typeof imageUrl === "string") pushImageCandidate(out, imageUrl);
+  else if (isRecord(imageUrl) && typeof imageUrl.url === "string") {
+    pushImageCandidate(out, imageUrl.url);
+  }
+  for (const key of ["inlineData", "inline_data"] as const) {
+    const inline = part[key];
+    if (isRecord(inline)) {
+      const candidate = base64Candidate(
+        inline.data,
+        inline.mimeType ?? inline.mime_type,
+      );
+      if (candidate) pushImageCandidate(out, candidate);
+    }
+  }
+  if (isRecord(part.source)) {
+    const candidate = base64Candidate(
+      part.source.data,
+      part.source.media_type ?? part.source.mimeType,
+    );
+    if (candidate) pushImageCandidate(out, candidate);
+    else if (typeof part.source.url === "string") {
+      pushImageCandidate(out, part.source.url);
+    }
+  }
+  for (const key of ["b64_json", "image_base64", "base64"] as const) {
+    const candidate = base64Candidate(
+      part[key],
+      part.mimeType ?? part.mime_type ?? part.contentType,
+    );
+    if (candidate) pushImageCandidate(out, candidate);
+  }
+  if (out.length === before && typeof part.url === "string") {
+    // A url field on an image-ish part is the picture even without a
+    // file extension; on a plain text part it is just a link.
+    const type = typeof part.type === "string" ? part.type : "";
+    if (type.includes("image") || isImageUrl(part.url) || part.url.startsWith("data:image/")) {
+      pushImageCandidate(out, part.url);
+    }
+  }
+  if (typeof part.text === "string") extractImagesFromText(part.text, out);
+  if (typeof part.content === "string") extractImagesFromText(part.content, out);
+  else if (Array.isArray(part.content)) collectFromContent(part.content, out);
+  return out.length - before;
+}
+
+function collectFromContent(content: unknown, out: string[]): void {
+  if (typeof content === "string") {
+    extractImagesFromText(content, out);
+    return;
+  }
+  if (!Array.isArray(content)) return;
+  for (const part of content) {
+    if (out.length >= MAX_PRESET_IMAGES) return;
+    if (typeof part === "string") extractImagesFromText(part, out);
+    else if (isRecord(part) && collectFromImagePart(part, out) === 0) {
+      collectImageCandidates(part, out, 0);
+    }
+  }
+}
+
+/**
+ * Generic fallback walk for response shapes the structured pass does not
+ * know. Unlike the structured pass it de-duplicates, because an unknown
+ * envelope may mirror one picture under several keys.
+ */
+function collectImageCandidates(
+  value: unknown,
+  out: string[],
+  depth: number,
+  keyHint = "",
+): void {
+  if (depth > 8 || out.length >= MAX_PRESET_IMAGES) return;
+  const push = (candidate: string) => {
+    const trimmed = candidate.trim().replace(/[)\]}>"']+$/, "");
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  if (typeof value === "string") {
+    const found: string[] = [];
+    extractImagesFromText(value, found);
+    for (const candidate of found) push(candidate);
+    if (
+      keyHint === "b64_json" ||
+      keyHint === "base64" ||
+      keyHint === "image_base64"
+    ) {
+      const candidate = base64Candidate(value, undefined);
+      if (candidate) push(candidate);
+    }
+    if (
+      (keyHint === "image_url" ||
+        keyHint === "url" ||
+        keyHint === "image" ||
+        keyHint === "output_url") &&
+      /^https?:\/\//i.test(value.trim())
+    ) {
+      push(value.trim());
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectImageCandidates(item, out, depth + 1, keyHint);
+    return;
+  }
+  if (isRecord(value)) {
+    const priority = [
+      "message",
+      "content",
+      "images",
+      "image_url",
+      "b64_json",
+      "image_base64",
+      "data",
+      "choices",
+      "output",
+      "result",
+      "image",
+      "url",
+      "output_url",
+    ];
+    const entries = Object.entries(value).sort((a, b) => {
+      const ai = priority.indexOf(a[0]);
+      const bi = priority.indexOf(b[0]);
+      return (ai === -1 ? priority.length : ai) - (bi === -1 ? priority.length : bi);
+    });
+    for (const [key, item] of entries) {
+      // image_url parts are { type: "image_url", image_url: { url } }:
+      // the nested url is an image even without a file extension.
+      const hint =
+        key === "url" && (keyHint === "image_url" || keyHint === "images")
+          ? "image_url"
+          : key;
+      collectImageCandidates(item, out, depth + 1, hint);
+    }
+  }
+}
+
+/** All images in the response, in return order; empty when there are none. */
+function findImageCandidates(parsed: unknown, rawText: string): string[] {
+  const root = isRecord(parsed) ? parsed : {};
+  const choices = Array.isArray(root.choices) ? root.choices : [];
+  const fromChoices: string[] = [];
+  for (const choice of choices) {
+    if (!isRecord(choice)) continue;
+    const message = isRecord(choice.message)
+      ? choice.message
+      : isRecord(choice.delta)
+        ? choice.delta
+        : null;
+    if (!message) continue;
+    const before = fromChoices.length;
+    collectFromContent(message.content, fromChoices);
+    // message.images only when content carried no picture, so an
+    // interface mirroring the same image in both places is not doubled.
+    if (fromChoices.length === before && Array.isArray(message.images)) {
+      for (const item of message.images) {
+        if (typeof item === "string") {
+          if (/^(?:data:image\/|https?:\/\/)/i.test(item.trim())) {
+            pushImageCandidate(fromChoices, item);
+          } else {
+            extractImagesFromText(item, fromChoices);
+          }
+        } else if (isRecord(item) && collectFromImagePart(item, fromChoices) === 0) {
+          collectImageCandidates(item, fromChoices, 0, "images");
+        }
+      }
+    }
+  }
+  if (fromChoices.length > 0) return fromChoices;
+
+  if (Array.isArray(root.data)) {
+    const fromData: string[] = [];
+    for (const item of root.data) {
+      if (typeof item === "string") extractImagesFromText(item, fromData);
+      else if (isRecord(item) && collectFromImagePart(item, fromData) === 0) {
+        collectImageCandidates(item, fromData, 0, "data");
+      }
+    }
+    if (fromData.length > 0) return fromData;
+  }
+
+  const generic: string[] = [];
+  collectImageCandidates(parsed, generic, 0);
+  if (generic.length > 0) return generic;
+
+  // Some interfaces answer with bare markdown / a data URI, no envelope.
+  const raw: string[] = [];
+  extractImagesFromText(rawText, raw);
+  return raw;
+}
+
+/**
+ * Pure text that came back alongside the images (never the prompt, never
+ * base64). Empty for a picture-only reply.
+ */
+function accompanyingText(parsed: unknown): string {
+  const root = isRecord(parsed) ? parsed : {};
+  const choices = Array.isArray(root.choices) ? root.choices : [];
+  const segments: string[] = [];
+  for (const choice of choices) {
+    if (!isRecord(choice)) continue;
+    const message = isRecord(choice.message)
+      ? choice.message
+      : isRecord(choice.delta)
+        ? choice.delta
+        : null;
+    if (!message) continue;
+    const content = message.content;
+    if (typeof content === "string") {
+      const text = stripImagesFromText(content);
+      if (text) segments.push(text);
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        const raw =
+          typeof part === "string"
+            ? part
+            : isRecord(part) && typeof part.text === "string"
+              ? part.text
+              : "";
+        const text = stripImagesFromText(raw);
+        if (text) segments.push(text);
+      }
+    }
+  }
+  return segments.join("\n").slice(0, 2000);
+}
+
+/** Short human-readable text from a response, for error messages. */
+function responseTextSnippet(parsed: unknown, rawText: string): string {
+  const root = isRecord(parsed) ? parsed : {};
+  let text = accompanyingText(parsed);
+  if (!text) {
+    const err = root.error;
+    if (typeof err === "string") text = err;
+    else if (isRecord(err) && typeof err.message === "string") text = err.message;
+    if (!text && typeof root.message === "string") text = root.message;
+    if (!text && typeof root.detail === "string") text = root.detail;
+  }
+  if (!text) text = stripImagesFromText(rawText.replace(/<[^>]+>/g, " "));
+  return text.replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function downloadImageCandidate(
+  candidate: string,
+  preset: PresetRow,
+  endpoint: string,
+): Promise<{ bytes: Buffer; contentType: string }> {
+  const dataUri = candidate.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i);
+  if (dataUri) {
+    const contentType = (dataUri[1] ?? "image/png").toLowerCase();
+    const bytes = Buffer.from(dataUri[2] ?? "", "base64");
+    if (bytes.length === 0) throw new Error("接口返回的图片数据是空的");
+    return { bytes, contentType };
+  }
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    throw new Error("接口返回的图片地址看不懂，没法取回图片");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("接口返回的图片地址不是 http/https，没法取回图片");
+  }
+  // Only send the key back to the interface's own origin, never to a
+  // third-party image host the response points at.
+  const sameOrigin = url.origin === new URL(endpoint).origin;
+  const res = await fetchWithTimeout(
+    url.toString(),
+    {
+      headers: {
+        Accept: "image/*",
+        ...(sameOrigin ? { Authorization: `Bearer ${preset.apiKey.trim()}` } : {}),
+      },
+    },
+    120_000,
+  );
+  if (!res.ok) throw new Error(`接口给的图片地址下载失败（HTTP ${res.status}）`);
+  const headerType = (res.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const ext = url.pathname.split(".").at(-1)?.toLowerCase() ?? "";
+  const contentType = headerType.startsWith("image/")
+    ? headerType
+    : (IMAGE_EXT_MIME[ext] ?? "");
+  if (!contentType) {
+    throw new Error(
+      `接口返回的链接不是图片${headerType ? `（${headerType}）` : ""}，没法放进节点`,
+    );
+  }
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (bytes.length === 0) throw new Error("接口返回的图片数据是空的");
+  return { bytes, contentType };
+}
+
+interface SuppliedReferenceImage {
+  nodeId: number;
+  dataBase64: string;
+  mimeType?: string;
+}
+
+/**
+ * Free spots beside a node for the extra pictures of a multi-image
+ * preset reply, in the order the extras should land: the column right
+ * of the node top-to-bottom first, then further columns. Existing cards
+ * (group frames aside — landing inside the same frame is fine) and the
+ * extras already placed are stepped around, so nothing is covered.
+ */
+function extraImagePlacements(
+  node: NodeRow,
+  canvasNodes: NodeRow[],
+  count: number,
+): { x: number; y: number }[] {
+  const gap = 40;
+  const blockers = canvasNodes
+    .filter((n) => n.kind !== "frame")
+    .map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h }));
+  const overlaps = (x: number, y: number) =>
+    blockers.some(
+      (n) =>
+        x < n.x + n.w + 24 &&
+        x + node.w + 24 > n.x &&
+        y < n.y + n.h + 24 &&
+        y + node.h + 24 > n.y,
+    );
+  const placed: { x: number; y: number }[] = [];
+  for (let col = 0; placed.length < count && col < 16; col++) {
+    for (let row = 0; placed.length < count && row < 16; row++) {
+      const x = node.x + node.w + gap + col * (node.w + gap);
+      const y = node.y + row * (node.h + gap);
+      if (!overlaps(x, y)) {
+        placed.push({ x, y });
+        blockers.push({ x, y, w: node.w, h: node.h });
+      }
+    }
+  }
+  // Extremely crowded canvas: stack beyond everything on the right.
+  const farX =
+    Math.max(node.x + node.w, ...blockers.map((n) => n.x + n.w)) + gap;
+  while (placed.length < count) {
+    placed.push({ x: farX, y: node.y + placed.length * (node.h + gap) });
+  }
+  return placed;
+}
+
+/**
+ * The linked references a preset 图生图 actually attaches, in link
+ * order: reference/image nodes that have an image file. References
+ * without a picture (or with a non-image file) are left out entirely,
+ * and the prompt's 图1/图2 numbering follows this filtered order.
+ * Shared by generateWithPreset and the generation preview.
+ */
+function presetMediaRefs(refs: IncomingRef[]): IncomingRef[] {
+  return refs.filter(
+    (r) =>
+      (r.node.kind === "reference" || r.node.kind === "image") &&
+      !!r.node.blobKey &&
+      !!r.node.contentType?.startsWith("image/"),
+  );
+}
+
+/**
+ * The exact text a preset request carries: the composed prompt for the
+ * mode （文生图 drops the reference-lock lines because no picture is
+ * attached; 图生图 numbers only the attached pictures), plus the
+ * orientation line and the generate-don't-describe line. Shared by
+ * generateWithPreset and the generation preview, so the preview text
+ * is byte-for-byte what the preset endpoint receives.
+ */
+async function presetGenerationPrompt(
+  ctx: Ctx,
+  node: NodeRow,
+  mode: "text" | "image",
+): Promise<string> {
+  const meta = parseMeta(node.meta);
+  const orientationLine =
+    meta.orientation === "portrait"
+      ? "画幅：竖图（9:16）。"
+      : meta.orientation === "square"
+        ? "画幅：方图（1:1）。"
+        : "画幅：横图（16:9）。";
+  return [
+    await composePrompt(ctx, node, {
+      mediaRefs: mode === "image" ? "with-media" : "none",
+    }),
+    orientationLine,
+    "直接生成图片，不要只用文字描述画面。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Generate one image node through its selected preset. The reference
+ * pictures themselves are supplied by the canvas UI (the blob store has
+ * no server-side byte read); the server checks they are exactly the
+ * linked references, in link order, then makes the external request
+ * itself with the stored key. An incomplete or deleted preset is an
+ * explicit error — it never falls back to built-in generation.
+ *
+ * A reply may carry several images (markdown images concatenated in
+ * message.content, possibly with text mixed in): the first lands on
+ * this node, each extra gets a new image node beside it — same prompt
+ * text and preset selection, titled 同次生成第N张 — so none are dropped.
+ * Accompanying text is kept in meta.modelResponseText for display and
+ * never overwrites the node's prompt.
+ */
+async function generateWithPreset(
+  ctx: Ctx,
+  node: NodeRow,
+  mode: "text" | "image",
+  suppliedRefs: SuppliedReferenceImage[] = [],
+): Promise<{
+  ok: boolean;
+  error: string | null;
+  imageCount?: number;
+  versionNumber?: number;
+  versionCount?: number;
+}> {
+  const meta = parseMeta(node.meta);
+  const presetId = meta.imageModelPresetId;
+  if (presetId == null) return { ok: false, error: "这个节点没有选预设模型" };
+  const preset = await getPreset(ctx, presetId);
+  if (!preset) {
+    return {
+      ok: false,
+      error: "这个节点选的预设模型已被删除，请重新选择「自带模型」或其它预设再生成",
+    };
+  }
+  const missing = missingPresetFields(preset);
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `预设「${preset.name || "未命名预设"}」还没填完整（缺${missing.join("、")}），先去「生图模型配置」补齐再生成。不会改用自带模型冒充外部结果。`,
+    };
+  }
+  const badEndpoint = endpointError(preset.endpoint);
+  if (badEndpoint) {
+    return { ok: false, error: `预设「${preset.name}」的${badEndpoint}` };
+  }
+  const briefError = await generationBriefError(ctx, node);
+  if (briefError) return { ok: false, error: briefError };
+
+  const refs = await incomingRefs(ctx, node.id);
+  const mediaRefs = presetMediaRefs(refs);
+  const imageParts: { type: "image_url"; image_url: { url: string } }[] = [];
+  if (mode === "image") {
+    if (mediaRefs.length === 0) {
+      return {
+        ok: false,
+        error: "还没有带图片的参考图连进来，先把参考图连到这个节点并上传图片，再图生图",
+      };
+    }
+    const expectedIds = mediaRefs.map((r) => r.node.id);
+    const suppliedIds = suppliedRefs.map((r) => r.nodeId);
+    if (
+      expectedIds.length !== suppliedIds.length ||
+      expectedIds.some((id, i) => suppliedIds[i] !== id)
+    ) {
+      return {
+        ok: false,
+        error: "参考图没有带全（或顺序对不上），请在画布上打开这个节点重新点「图生图」",
+      };
+    }
+    mediaRefs.forEach((r, i) => {
+      const supplied = suppliedRefs[i];
+      const mimeType =
+        supplied?.mimeType?.startsWith("image/")
+          ? supplied.mimeType
+          : (r.node.contentType ?? "image/png");
+      imageParts.push({
+        type: "image_url",
+        image_url: { url: `data:${mimeType};base64,${supplied?.dataBase64 ?? ""}` },
+      });
+    });
+  }
+
+  const prompt = await presetGenerationPrompt(ctx, node, mode);
+
+  const endpoint = normalizeEndpoint(preset.endpoint);
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.nodes)
+    .set({
+      status: "generating",
+      meta: JSON.stringify({ ...meta, error: undefined }),
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.nodes.id, node.id));
+  ctx.invalidateQueries();
+
+  try {
+    const res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: `Bearer ${preset.apiKey.trim()}`,
+        },
+        body: JSON.stringify({
+          model: preset.model.trim(),
+          messages: [
+            {
+              role: "user",
+              content:
+                mode === "text"
+                  ? prompt
+                  : [{ type: "text", text: prompt }, ...imageParts],
+            },
+          ],
+          stream: false,
+        }),
+      },
+      240_000,
+    );
+    const rawText = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const detail = sanitizeExternalText(
+        responseTextSnippet(parsed, rawText),
+        preset.apiKey,
+      );
+      throw new Error(
+        `预设「${preset.name}」接口返回 HTTP ${res.status}${detail ? `：${detail}` : ""}`,
+      );
+    }
+    const candidates = findImageCandidates(parsed, rawText);
+    if (candidates.length === 0) {
+      const detail = sanitizeExternalText(
+        responseTextSnippet(parsed, rawText),
+        preset.apiKey,
+      );
+      throw new Error(
+        `预设「${preset.name}」接口返回了内容，但没找到图片（期望 content 里的 markdown 图片、data URI、图片 URL，或 image_url 部分）${detail ? `。接口说：${detail}` : ""}`,
+      );
+    }
+    // Fetch and check every returned image before writing anything, so a
+    // broken extra cannot leave a half-written set behind.
+    const images: { bytes: Buffer; contentType: string }[] = [];
+    for (const [index, candidate] of candidates.entries()) {
+      const image = await downloadImageCandidate(candidate, preset, endpoint);
+      if (image.bytes.length > 40 * 1024 * 1024) {
+        throw new Error(
+          candidates.length > 1
+            ? `接口返回的第${index + 1}张图片太大了（超过 40MB），没法放进节点`
+            : "接口返回的图片太大了（超过 40MB），没法放进节点",
+        );
+      }
+      images.push(image);
+    }
+    const responseText = sanitizeExternalText(
+      accompanyingText(parsed),
+      preset.apiKey,
+    ).slice(0, 2000);
+    const stamp = Date.now();
+    const stored: { key: string; contentType: string }[] = [];
+    for (const [index, image] of images.entries()) {
+      const key = `media/node-${node.id}-${stamp}-${index + 1}.${extForMime(image.contentType)}`;
+      await ctx.blobs.put(key, image.bytes, { contentType: image.contentType });
+      stored.push({ key, contentType: image.contentType });
+    }
+    const first = stored[0];
+    if (!first) throw new Error("接口返回的图片数据是空的");
+    const fresh = await getNode(ctx, node.id);
+    const freshMeta = parseMeta(fresh.meta);
+    // The new picture becomes a new current version; the previous
+    // result stays in version history instead of being overwritten.
+    const saved = await appendResultVersion(ctx, node.id, {
+      blobKey: first.key,
+      contentType: first.contentType,
+      method: mode,
+      modelName: `预设「${preset.name || "未命名预设"}」`,
+      metaPatch: { modelResponseText: responseText || undefined },
+    });
+    // Extras from the same reply: new image nodes beside this one, in
+    // return order, inheriting the prompt text and preset selection.
+    // Each extra records its picture as that node's own first version.
+    if (stored.length > 1) {
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, node.canvasId))
+      ).filter((n) => !n.deletedAt);
+      const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+      const placements = extraImagePlacements(fresh, canvasNodes, stored.length - 1);
+      const baseTitle = fresh.title.trim() || "新图片";
+      for (const [offset, extra] of stored.slice(1).entries()) {
+        const spot = placements[offset] ?? {
+          x: fresh.x + fresh.w + 40,
+          y: fresh.y + offset * (fresh.h + 40),
+        };
+        const [extraNode] = await db
+          .insert(schema.nodes)
+          .values({
+            canvasId: node.canvasId,
+            kind: "image",
+            title: `${baseTitle} · 同次生成第${offset + 2}张`.slice(0, 200),
+            body: fresh.body,
+            x: spot.x,
+            y: spot.y,
+            w: fresh.w,
+            h: fresh.h,
+            z: maxZ + 1 + offset,
+            meta: JSON.stringify({
+              ...freshMeta,
+              error: undefined,
+              modelResponseText: responseText || undefined,
+            }),
+          })
+          .returning({ id: schema.nodes.id });
+        if (!extraNode) throw new Error("保存同次生成的图片节点失败");
+        await appendResultVersion(ctx, extraNode.id, {
+          blobKey: extra.key,
+          contentType: extra.contentType,
+          method: mode,
+          modelName: `预设「${preset.name || "未命名预设"}」`,
+          metaPatch: { modelResponseText: responseText || undefined },
+        });
+      }
+    }
+    await touchCanvas(ctx, node.canvasId);
+    ctx.invalidateQueries();
+    return {
+      ok: true,
+      error: null,
+      imageCount: stored.length,
+      versionNumber: saved.versionNumber,
+      versionCount: saved.versionCount,
+    };
+  } catch (e) {
+    const rawMessage =
+      e instanceof Error && e.name === "AbortError"
+        ? `预设「${preset.name}」接口超时了（等了 4 分钟还没返回），稍后再试，或检查接口地址`
+        : e instanceof Error
+          ? e.message
+          : "预设模型生成失败";
+    const message = sanitizeExternalText(rawMessage, preset.apiKey).slice(0, 800);
+    const fresh = await getNode(ctx, node.id).catch(() => node);
+    await db
+      .update(schema.nodes)
+      .set({
+        status: "failed",
+        meta: JSON.stringify({ ...parseMeta(fresh.meta), error: message }),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.nodes.id, node.id));
+    ctx.invalidateQueries();
+    return { ok: false, error: message };
+  }
+}
+
+// ── 生成前拼词预览 (pre-generation prompt preview) ────────────────────────
+//
+// Read-only assembly of exactly what generation would send right now,
+// per mode: image nodes get 文生图 and 图生图 previews, video segments
+// the single video preview. Every prompt text and reference list comes
+// from the same functions generation itself uses — builtInTextPrompt
+// （自带文生图）, presetGenerationPrompt + presetMediaRefs （预设文生图/
+// 图生图）, backgroundGenerationPayload （自带图生图/视频） — so the
+// preview cannot drift from the real payload; there is no second
+// preview-only assembly. Warnings reuse the generation guards
+// (generationBriefError's cases, queueOverlongReason,
+// declaresFirstFrameLock, missingPresetFields) so a silent failure —
+// reversed prompt link, reference without a picture, 文生图 ignoring
+// references, declared first-frame lock with no tail frame — is named
+// before generating instead of after. An optional unsaved panel draft
+// (title/body/meta) is composed as-is without writing it, so typing in
+// the panel refreshes the preview before autosave lands. Generating
+// itself is unchanged and never gated on this preview.
+
+const previewWarningOut = z.object({
+  code: z.string(),
+  message: z.string(),
+});
+
+const previewReferenceOut = z.object({
+  nodeId: z.number(),
+  /** 1-based position among linked reference/image nodes （连入顺序）. */
+  linkedIndex: z.number(),
+  /** 图N in send order for this mode; null when not sent. */
+  sendIndex: z.number().nullable(),
+  title: z.string(),
+  role: z.string(),
+  mediaUrl: z.string().nullable(),
+  hasImage: z.boolean(),
+  /** Any file at all (distinguishes 还没图 from a non-image file). */
+  hasFile: z.boolean(),
+  sent: z.boolean(),
+  notSentReason: z.string().nullable(),
+});
+
+const previewModeOut = z.object({
+  mode: z.enum(["text", "image", "video"]),
+  label: z.string(),
+  /** The exact prompt text this mode sends. */
+  promptText: z.string(),
+  /** True when promptText is also what 复制完整提示词 copies. */
+  copyPromptMatches: z.boolean(),
+  references: z.array(previewReferenceOut),
+  sentCount: z.number(),
+  warnings: z.array(previewWarningOut),
+});
+
+const generationPreviewOut = z.object({
+  nodeId: z.number(),
+  kind: z.enum(["image", "video"]),
+  title: z.string(),
+  status: statusSchema,
+  model: z.object({
+    kind: z.enum(["builtin", "preset"]),
+    label: z.string(),
+    presetName: z.string().nullable(),
+    presetModel: z.string().nullable(),
+    complete: z.boolean(),
+    missingFields: z.array(z.string()),
+  }),
+  seam: z.enum(["first-frame", "shot-cut"]).nullable(),
+  prevSegmentTitle: z.string().nullable(),
+  durationSec: z.number().nullable(),
+  orientation: z.enum(["square", "landscape", "portrait"]).nullable(),
+  linkedPrompts: z.array(
+    z.object({
+      nodeId: z.number(),
+      title: z.string(),
+      hasText: z.boolean(),
+      included: z.boolean(),
+      note: z.string(),
+    }),
+  ),
+  ownBody: z.object({ hasText: z.boolean(), included: z.boolean() }),
+  reversedPrompts: z.array(
+    z.object({ nodeId: z.number(), title: z.string(), hasText: z.boolean() }),
+  ),
+  modes: z.array(previewModeOut),
+  assembledAt: z.string(),
+});
+
+type GenerationPreview = z.infer<typeof generationPreviewOut>;
+type PreviewWarning = z.infer<typeof previewWarningOut>;
+
+async function buildGenerationPreview(
+  ctx: Ctx,
+  node: NodeRow,
+  draft?: { title: string; body: string; meta: Meta },
+): Promise<GenerationPreview> {
+  if (node.kind !== "image" && node.kind !== "video") {
+    throw new Error("只有图片节点和视频段有生成前预览");
+  }
+  if (isStitchedOutputNode(node)) {
+    throw new Error("拼接成片是拼接导出的结果，不能直接生成，没有生成前预览；要改内容请打开原分段");
+  }
+  // Compose the unsaved panel draft as-is (never written here) so the
+  // preview follows typing/model/duration edits before autosave.
+  const effective: NodeRow = draft
+    ? { ...node, title: draft.title, body: draft.body, meta: JSON.stringify(draft.meta) }
+    : node;
+  const meta = parseMeta(effective.meta);
+  const refs = await incomingRefs(ctx, effective.id);
+  const mediaLinked = refs.filter(
+    (r) => r.node.kind === "reference" || r.node.kind === "image",
+  );
+  const linkedPromptNodes = refs.filter((r) => r.node.kind === "prompt");
+  const reversed = await outgoingPromptNodes(ctx, effective.id);
+  const seam = effective.kind === "video" ? seamModeOf(refs) : null;
+  const prevSegment = refs.find((r) => r.node.kind === "video")?.node ?? null;
+
+  // Which briefs composePrompt actually includes: linked prompt nodes
+  // with text, identical briefs only once, then the node's own body
+  // unless it repeats a linked brief.
+  const seenBriefs = new Set<string>();
+  const linkedPrompts = linkedPromptNodes.map((r) => {
+    const brief = r.node.body.trim();
+    const hasText = brief.length > 0;
+    const included = hasText && !seenBriefs.has(brief);
+    if (included) seenBriefs.add(brief);
+    return {
+      nodeId: r.node.id,
+      title: r.node.title || "提示词",
+      hasText,
+      included,
+      note: !hasText
+        ? "里面没有文字，未包含"
+        : included
+          ? "全文已包含在拼词里"
+          : "与前面提示词内容相同，未重复包含",
+    };
+  });
+  const ownBody = {
+    hasText: effective.body.trim().length > 0,
+    included:
+      effective.body.trim().length > 0 && !seenBriefs.has(effective.body.trim()),
+  };
+
+  // Model: video always built-in; image follows its preset selection.
+  const presetId = effective.kind === "image" ? (meta.imageModelPresetId ?? null) : null;
+  const preset = presetId != null ? await getPreset(ctx, presetId) : null;
+  const presetMissingFields = preset ? missingPresetFields(preset) : [];
+  const presetBadEndpoint = preset ? endpointError(preset.endpoint) : null;
+  const model: GenerationPreview["model"] =
+    presetId == null
+      ? {
+          kind: "builtin",
+          label: "自带模型",
+          presetName: null,
+          presetModel: null,
+          complete: true,
+          missingFields: [],
+        }
+      : preset == null
+        ? {
+            kind: "preset",
+            label: "已删除的预设（请重新选择）",
+            presetName: null,
+            presetModel: null,
+            complete: false,
+            missingFields: ["预设已被删除"],
+          }
+        : {
+            kind: "preset",
+            label: `预设「${preset.name || "未命名预设"}」`,
+            presetName: preset.name || "未命名预设",
+            presetModel: preset.model.trim() || null,
+            complete: presetMissingFields.length === 0 && !presetBadEndpoint,
+            missingFields: presetMissingFields,
+          };
+
+  // ── Warnings shared by every mode of this node ──
+  const commonWarnings: PreviewWarning[] = [];
+  const reversedWithText = reversed.filter((n) => n.body.trim());
+  if (reversedWithText.length > 0) {
+    const names = reversedWithText.map((n) => `「${n.title || "提示词"}」`).join("、");
+    commonWarnings.push({
+      code: "reversed-prompt-link",
+      message: `连线方向反了：现在是${effective.kind === "video" ? "视频段" : "图片节点"}连到提示词节点${names}，提示词全文不会被带入拼词。删掉这条线，改成从提示词节点连到这个${effective.kind === "video" ? "视频段" : "图片节点"}（提示词 → ${effective.kind === "video" ? "视频段" : "图片节点"}）。`,
+    });
+  }
+  const hasBrief = ownBody.hasText || linkedPrompts.some((p) => p.hasText);
+  if (!hasBrief) {
+    const emptyLinked = linkedPrompts.filter((p) => !p.hasText);
+    commonWarnings.push({
+      code: "empty-brief",
+      message:
+        reversedWithText.length > 0
+          ? "提示词为空：本节点框和连入的提示词都没有文字，反向连的提示词也不会带入，现在点生成会被拦下。先改正连线方向，或直接在本节点框里写。"
+          : emptyLinked.length > 0
+            ? `提示词为空：连入的提示词节点${emptyLinked.map((p) => `「${p.title}」`).join("、")}里还没有文字，本节点框也是空的，现在点生成会被拦下。`
+            : "提示词为空：本节点框里没写，也没有连入有内容的提示词节点，现在点生成会被拦下。",
+    });
+  } else {
+    for (const p of linkedPrompts.filter((p) => !p.hasText)) {
+      commonWarnings.push({
+        code: "empty-linked-prompt",
+        message: `连入的提示词节点「${p.title}」里没有文字，未包含在拼词里；生成只按其余文字。`,
+      });
+    }
+  }
+  if (presetId != null && preset == null) {
+    commonWarnings.push({
+      code: "preset-deleted",
+      message:
+        "这个节点选的预设模型已被删除，现在点生成会被拦下，也不会改用自带模型。请重新选择「自带模型」或其它预设。",
+    });
+  } else if (preset && presetMissingFields.length > 0) {
+    commonWarnings.push({
+      code: "preset-incomplete",
+      message: `预设「${preset.name || "未命名预设"}」配置不完整（缺${presetMissingFields.join("、")}），补齐前不能用它生成，也不会改用自带模型冒充。`,
+    });
+  } else if (preset && presetBadEndpoint) {
+    commonWarnings.push({
+      code: "preset-bad-endpoint",
+      message: `预设「${preset.name || "未命名预设"}」的${presetBadEndpoint}，现在点生成会被拦下。`,
+    });
+  }
+  if (effective.kind === "video") {
+    const overlong = queueOverlongReason(
+      effective,
+      linkedPromptNodes.map((r) => r.node),
+      "preview",
+    );
+    if (overlong) commonWarnings.push({ code: "over-10s", message: overlong });
+    // Declared first-frame lock with no tail-frame picture to lock to.
+    const frameRefs = mediaLinked.filter(isFirstFrameRef);
+    const frameWithImage = frameRefs.some(
+      (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
+    );
+    if (!frameWithImage && (seam === "first-frame" || declaresFirstFrameLock(meta, effective.body))) {
+      let message: string;
+      if (frameRefs.length > 0) {
+        const names = frameRefs.map((r) => `「${r.node.title || "首帧"}」`).join("、");
+        message = `首帧锁定却没尾帧图：首帧参考图${names}还没有图，这一段开头没有帧可锁。先去上一段取尾帧（或给这张参考图上传图片）再生成。`;
+      } else {
+        // A tail frame of the previous segment that exists but was
+        // never linked into this segment.
+        let unlinkedTail: NodeRow | undefined;
+        if (prevSegment) {
+          const db = ctx.db<typeof schema>();
+          const canvasNodes = await db
+            .select()
+            .from(schema.nodes)
+            .where(eq(schema.nodes.canvasId, effective.canvasId));
+          unlinkedTail = canvasNodes
+            .filter((n) => {
+              const m = parseMeta(n.meta);
+              return (
+                !n.deletedAt &&
+                m.frameOf === prevSegment.id &&
+                m.role === "尾帧" &&
+                !frameRefs.some((r) => r.node.id === n.id)
+              );
+            })
+            .at(-1);
+        }
+        message = unlinkedTail
+          ? `首帧锁定却没尾帧图：这一段写明首帧锁定，上一段的尾帧「${unlinkedTail.title || "尾帧"}」已经取好但还没连到本段。先把尾帧连过来作首帧再生成。`
+          : `首帧锁定却没尾帧图：这一段写明首帧锁定，但还没有上一段的尾帧参考图。先去上一段${prevSegment ? `「${prevSegment.title || "上一段"}」` : ""}取尾帧并连到本段作首帧，或把承接改成镜头切换。`;
+      }
+      commonWarnings.push({ code: "first-frame-without-tail", message });
+    }
+  }
+
+  // Base reference rows (link order); each mode marks sent/not-sent.
+  const baseRefs = await Promise.all(
+    mediaLinked.map(async (r, i) => ({
+      nodeId: r.node.id,
+      linkedIndex: i + 1,
+      title: r.node.title || "参考图",
+      role: refRole(r),
+      mediaUrl:
+        r.node.blobKey && r.node.contentType?.startsWith("image/")
+          ? await ctx.blobs.getUrl(r.node.blobKey)
+          : null,
+      hasImage: !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
+      hasFile: !!r.node.blobKey,
+      isFrameRef: isFirstFrameRef(r),
+    })),
+  );
+  const referencesFor = (
+    sentIdsInOrder: number[],
+    notSentReason: (ref: (typeof baseRefs)[number]) => string,
+  ): GenerationPreview["modes"][number]["references"] => {
+    const sendIndexById = new Map(sentIdsInOrder.map((id, i) => [id, i + 1]));
+    return baseRefs.map((ref) => {
+      const sendIndex = sendIndexById.get(ref.nodeId) ?? null;
+      return {
+        nodeId: ref.nodeId,
+        linkedIndex: ref.linkedIndex,
+        sendIndex,
+        title: ref.title,
+        role: ref.role,
+        mediaUrl: ref.mediaUrl,
+        hasImage: ref.hasImage,
+        hasFile: ref.hasFile,
+        sent: sendIndex != null,
+        notSentReason: sendIndex != null ? null : notSentReason(ref),
+      };
+    });
+  };
+  // Warnings for references a sending mode cannot carry. In video mode
+  // a missing first/tail frame is already named by the first-frame
+  // warning above, so it is not repeated here.
+  const missingRefWarnings = (
+    mode: "image" | "video",
+    sentIds: Set<number>,
+  ): PreviewWarning[] => {
+    const warnings: PreviewWarning[] = [];
+    for (const ref of baseRefs) {
+      if (sentIds.has(ref.nodeId)) continue;
+      if (mode === "video" && ref.isFrameRef) continue;
+      if (!ref.hasFile) {
+        warnings.push({
+          code: "reference-without-image",
+          message:
+            model.kind === "preset"
+              ? `参考图「${ref.title}」（${ref.role}）还没图，不会发送，提示词里的图号已按实际发送的图重新编号。先给它上传图片，或删掉这条连线。`
+              : `参考图「${ref.title}」（${ref.role}）还没图，图片不会发送，但提示词里仍有它的锁定行。先给它上传图片，或删掉这条连线。`,
+        });
+      } else if (!ref.hasImage) {
+        warnings.push({
+          code: "reference-not-image",
+          message: `参考图「${ref.title}」（${ref.role}）带的是非图片文件，不会发送。换成图片文件再生成。`,
+        });
+      }
+    }
+    return warnings;
+  };
+  // Built-in sending modes number the prompt's lock lines by link order
+  // but hand pictures over in send order; a missing picture in between
+  // makes the two 图N numberings disagree.
+  const numberingWarning = (
+    references: GenerationPreview["modes"][number]["references"],
+  ): PreviewWarning[] =>
+    references.some((r) => r.sent && r.sendIndex !== r.linkedIndex)
+      ? [
+          {
+            code: "reference-numbering-mismatch",
+            message:
+              "有参考图没图：提示词锁定行里的图号（按连入顺序）和实际发送顺序对不上，模型可能把职责认错。先补齐没图的参考图，或删掉它的连线再生成。",
+          },
+        ]
+      : [];
+
+  const copyPromptText = await composePrompt(ctx, effective);
+  const modes: GenerationPreview["modes"] = [];
+
+  if (effective.kind === "image") {
+    const isPreset = model.kind === "preset";
+    // 文生图： text only, no reference picture is ever sent.
+    const textPrompt = isPreset
+      ? await presetGenerationPrompt(ctx, effective, "text")
+      : await builtInTextPrompt(ctx, effective);
+    const textWarnings = [...commonWarnings];
+    if (baseRefs.length > 0) {
+      textWarnings.push({
+        code: "text-ignores-references",
+        message: isPreset
+          ? `文生图不发送已连的 ${baseRefs.length} 张参考图（${baseRefs.map((r) => `图${r.linkedIndex}「${r.title}」${r.role}`).join("、")}），锁定职责不会生效，脸/服装/背景可能变。要带参考图改用图生图。`
+          : `文生图不发送已连的 ${baseRefs.length} 张参考图（${baseRefs.map((r) => `图${r.linkedIndex}「${r.title}」${r.role}`).join("、")}），锁定职责不会生效，脸/服装/背景可能变；提示词全文里仍保留图号锁定行，但模型看不到这些图。要带参考图改用图生图。`,
+      });
+    }
+    modes.push({
+      mode: "text",
+      label: "文生图（只按文字）",
+      promptText: textPrompt,
+      copyPromptMatches: textPrompt === copyPromptText,
+      references: referencesFor([], () => "文生图不发送"),
+      sentCount: 0,
+      warnings: textWarnings,
+    });
+    // 图生图： preset attaches image files only; built-in hands the
+    // background task every linked reference that has a file.
+    let imagePrompt: string;
+    let sentIds: number[];
+    if (isPreset) {
+      imagePrompt = await presetGenerationPrompt(ctx, effective, "image");
+      sentIds = presetMediaRefs(refs).map((r) => r.node.id);
+    } else {
+      const payload = await backgroundGenerationPayload(ctx, effective);
+      imagePrompt = payload.prompt;
+      sentIds = payload.mediaRefs.map((r) => r.node.id);
+    }
+    const imageReferences = referencesFor(sentIds, (ref) =>
+      !ref.hasFile ? "还没图，不发送" : "不是图片文件，不发送",
+    );
+    const imageWarnings = [
+      ...commonWarnings,
+      ...missingRefWarnings("image", new Set(sentIds)),
+      ...(isPreset ? [] : numberingWarning(imageReferences)),
+    ];
+    if (sentIds.length === 0) {
+      imageWarnings.push({
+        code: "no-usable-reference",
+        message:
+          baseRefs.length === 0
+            ? "还没有连入参考图，图生图现在不能生成。先把参考图连进来并上传图片，或改用文生图。"
+            : "连入的参考图都还没图（或不是图片文件），图生图现在不能生成。先给参考图上传图片，或改用文生图。",
+      });
+    }
+    modes.push({
+      mode: "image",
+      label: "图生图（带参考图）",
+      promptText: imagePrompt,
+      copyPromptMatches: imagePrompt === copyPromptText,
+      references: imageReferences,
+      sentCount: sentIds.length,
+      warnings: imageWarnings,
+    });
+  } else {
+    const payload = await backgroundGenerationPayload(ctx, effective);
+    const sentIds = payload.mediaRefs.map((r) => r.node.id);
+    const references = referencesFor(sentIds, (ref) =>
+      !ref.hasFile ? "还没图，不发送" : "不是图片文件，不发送",
+    );
+    modes.push({
+      mode: "video",
+      label: "生成这一段",
+      promptText: payload.prompt,
+      copyPromptMatches: payload.prompt === copyPromptText,
+      references,
+      sentCount: sentIds.length,
+      warnings: [
+        ...commonWarnings,
+        ...missingRefWarnings("video", new Set(sentIds)),
+        ...numberingWarning(references),
+      ],
+    });
+  }
+
+  return {
+    nodeId: effective.id,
+    kind: effective.kind === "video" ? "video" : "image",
+    title: effective.title,
+    status: node.status,
+    model,
+    seam,
+    prevSegmentTitle: prevSegment ? prevSegment.title || "上一段" : null,
+    durationSec: effective.kind === "video" ? (meta.durationSec ?? 10) : null,
+    orientation:
+      effective.kind === "image" ? (meta.orientation ?? "landscape") : null,
+    linkedPrompts,
+    ownBody,
+    reversedPrompts: reversed.map((n) => ({
+      nodeId: n.id,
+      title: n.title || "提示词",
+      hasText: n.body.trim().length > 0,
+    })),
+    modes,
+    assembledAt: new Date().toISOString(),
+  };
+}
+
+// ── 智能分镜拆段 (smart storyboard split) ─────────────────────────────────
+//
+// Semantic alternative to the mechanical one-click split, following the
+// hologram 20-second manual split: cut points land on action pauses /
+// narrative turns / time jumps / finished dialogue, every segment is
+// rewritten as a standalone prompt repeating the full skeleton (style,
+// aspect, character consistency, reference order and lock roles, sound,
+// prohibitions) and the shared visual anchors, with opening/ending
+// states chaining the narrative. Without a specified first frame the
+// later segments default to shot-cut continuation （镜头切换承接）; a
+// linked first/tail frame locks only its own segment. Planning uses the
+// built-in text model (ctx.inference) — never the user's preset image
+// models — and creates nothing: the client previews the plan and only
+// applySmartStoryboard writes nodes, leaving the source node and any
+// linked prompt node untouched. New segments do not link back to the
+// original prompt node, so generation never re-joins the full brief.
+
+const storyboardSeamSchema = z.enum(["opening", "shot-cut", "first-frame"]);
+type StoryboardSeam = z.infer<typeof storyboardSeamSchema>;
+
+const storyboardSegmentSchema = z.object({
+  title: z.string().max(200),
+  durationSec: z.number().min(0.5).max(10),
+  startSec: z.number().min(0).max(3600),
+  endSec: z.number().min(0).max(3600),
+  cutReason: z.string().max(1000),
+  prompt: z.string().max(20000),
+  openingState: z.string().max(2000),
+  endingState: z.string().max(2000),
+  dialogue: z.string().max(2000),
+  seamMode: storyboardSeamSchema,
+  seamLabel: z.string().max(100),
+});
+type StoryboardSegment = z.infer<typeof storyboardSegmentSchema>;
+
+const storyboardPlanSchema = z.object({
+  sourceTitle: z.string(),
+  totalDurationSec: z.number(),
+  segments: z.array(storyboardSegmentSchema).min(2).max(12),
+});
+
+// What the text model returns; titles and seam modes are decided here,
+// deterministically, not by the model.
+const inferenceStoryboardSchema = z.object({
+  segments: z
+    .array(
+      z.object({
+        shortTitle: z.string().max(60),
+        durationSec: z.number(),
+        cutReason: z.string().max(1000),
+        prompt: z.string().max(20000),
+        openingState: z.string().max(2000),
+        endingState: z.string().max(2000),
+        dialogue: z.string().max(2000),
+      }),
+    )
+    .min(2)
+    .max(12),
+});
+type InferenceSegment = z.infer<typeof inferenceStoryboardSchema>["segments"][number];
+
+function fmtStoryboardSec(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
+function storyboardSeamFor(
+  index: number,
+  hasFirstFrame: boolean,
+  hasPrevSegment: boolean,
+): StoryboardSeam {
+  if (index === 0) {
+    if (hasFirstFrame) return "first-frame";
+    return hasPrevSegment ? "shot-cut" : "opening";
+  }
+  // First/tail-frame references belong to the first segment only and are
+  // never carried further, so later segments always cut to a new shot.
+  return "shot-cut";
+}
+
+function storyboardSeamLabel(seam: StoryboardSeam): string {
+  return seam === "first-frame"
+    ? "首帧锁定 · 不切镜"
+    : seam === "shot-cut"
+      ? "镜头切换承接"
+      : "首段开场";
+}
+
+/** Dialogue lines that must survive the rewrite verbatim, in one segment. */
+function requiredStoryboardDialogue(texts: string[], dialogueFields: string[]): string[] {
+  const found: string[] = [];
+  const add = (raw: string) => {
+    const line = raw.trim();
+    if (line.length >= 2 && line.length <= 300 && !found.includes(line)) found.push(line);
+  };
+  for (const field of dialogueFields) {
+    const quoted = [...field.matchAll(/「([^」]+)」|“([^”]+)”/g)];
+    if (quoted.length) quoted.forEach((m) => add(m[1] ?? m[2] ?? ""));
+    else if (field.trim()) add(field);
+  }
+  for (const text of texts) {
+    for (const m of text.matchAll(/「([^」]{2,300})」|“([^”]{2,300})”/g)) {
+      add(m[1] ?? m[2] ?? "");
+    }
+  }
+  return found;
+}
+
+/** Light server-side scan for a stated total, backing up the client's. */
+function scanStoryboardSeconds(texts: string[]): number {
+  let best = 0;
+  for (const raw of texts) {
+    const text = raw.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+    for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒|seconds?|secs?|s)?\s*[-–—~～至到]\s*(\d+(?:\.\d+)?)\s*(秒|分钟|seconds?|secs?|s|minutes?|mins?)/gi)) {
+      const end = Number(m[2]) * ((m[3] ?? "秒").startsWith("分") || (m[3] ?? "").startsWith("min") ? 60 : 1);
+      if (end > best) best = end;
+    }
+    for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(秒钟|秒|分钟|seconds?|secs?|minutes?|mins?)/gi)) {
+      const value = Number(m[1]) * ((m[2] ?? "秒").startsWith("分") || (m[2] ?? "").startsWith("min") ? 60 : 1);
+      if (value > best) best = value;
+    }
+  }
+  return best;
+}
+
+interface StoryboardSource {
+  refs: IncomingRef[];
+  mediaRefs: IncomingRef[];
+  firstFrameRefs: IncomingRef[];
+  carryRefs: IncomingRef[];
+  promptRefs: IncomingRef[];
+  prevSegment: IncomingRef | undefined;
+  briefTexts: string[];
+  dialogueFields: string[];
+  requiredDialogue: string[];
+  expectedSeconds: number;
+}
+
+async function gatherStoryboardSource(
+  ctx: Ctx,
+  node: NodeRow,
+  detectedSeconds?: number,
+): Promise<StoryboardSource> {
+  const meta = parseMeta(node.meta);
+  const refs = await incomingRefs(ctx, node.id);
+  const mediaRefs = refs.filter((r) => r.node.kind === "reference" || r.node.kind === "image");
+  const firstFrameRefs = mediaRefs.filter(isFirstFrameRef);
+  const promptRefs = linkedPromptRefs(refs);
+  const briefTexts = [
+    ...promptRefs.map((r) => r.node.body.trim()),
+    ...(node.body.trim() ? [node.body.trim()] : []),
+  ];
+  const dialogueFields = [
+    ...promptRefs.map((r) => parseMeta(r.node.meta).dialogue ?? ""),
+    meta.dialogue ?? "",
+  ].filter((d) => d.trim());
+  const expectedSeconds = Math.max(
+    detectedSeconds ?? 0,
+    meta.durationSec ?? 0,
+    scanStoryboardSeconds([node.title, ...briefTexts]),
+  );
+  return {
+    refs,
+    mediaRefs,
+    firstFrameRefs,
+    carryRefs: mediaRefs.filter((r) => !isFirstFrameRef(r)),
+    promptRefs,
+    prevSegment: refs.find((r) => r.node.kind === "video"),
+    briefTexts,
+    dialogueFields,
+    requiredDialogue: requiredStoryboardDialogue(briefTexts, dialogueFields),
+    expectedSeconds,
+  };
+}
+
+function validateStoryboardSegments(
+  segments: Pick<
+    InferenceSegment,
+    "durationSec" | "cutReason" | "prompt" | "openingState" | "endingState" | "dialogue"
+  >[],
+  expectedSeconds: number,
+  requiredDialogue: string[],
+): string[] {
+  const errors: string[] = [];
+  if (segments.length < 2) errors.push("至少要拆成2段");
+  if (segments.length > 12) errors.push("段数太多，最多12段");
+  const minSegments = Math.ceil(expectedSeconds / 10);
+  if (segments.length < minSegments) {
+    errors.push(`原稿约${fmtStoryboardSec(expectedSeconds)}秒，至少要拆成${minSegments}段`);
+  }
+  let total = 0;
+  segments.forEach((seg, i) => {
+    const label = `第${i + 1}段`;
+    if (!(seg.durationSec >= 1 && seg.durationSec <= 10.01)) {
+      errors.push(`${label}时长${fmtStoryboardSec(seg.durationSec)}秒不合规，每段要在1到10秒之间`);
+    }
+    total += seg.durationSec;
+    if (seg.prompt.trim().length < 30) errors.push(`${label}提示词太短或为空，要写成独立完整的提示词`);
+    if (seg.openingState.trim().length < 4) errors.push(`${label}缺开头状态`);
+    if (seg.endingState.trim().length < 4) errors.push(`${label}缺结尾状态`);
+    if (seg.cutReason.trim().length < 4) errors.push(`${label}缺切点理由`);
+    // Segment-internal beats only: a range running past this segment's
+    // own length means the full-brief timeline leaked back in.
+    for (const m of seg.prompt.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒)?\s*[-–—~～至到]\s*(\d+(?:\.\d+)?)\s*秒/g)) {
+      if (Number(m[2]) > seg.durationSec + 0.51) {
+        errors.push(
+          `${label}提示词里的时间段排到了${m[2]}秒，超过本段${fmtStoryboardSec(seg.durationSec)}秒；段内节拍要从0秒重新排，不要写原稿总时间轴`,
+        );
+        break;
+      }
+    }
+    const dialogue = seg.dialogue.trim().replace(/^「|」$|^“|”$/g, "");
+    if (dialogue && !seg.prompt.includes(dialogue)) {
+      errors.push(`${label}的台词没有逐字写进本段提示词`);
+    }
+  });
+  const tolerance = Math.max(3, expectedSeconds * 0.3);
+  if (Math.abs(total - expectedSeconds) > tolerance) {
+    errors.push(
+      `各段总时长${fmtStoryboardSec(total)}秒与原稿约${fmtStoryboardSec(expectedSeconds)}秒差太多，要大致相符`,
+    );
+  }
+  for (const line of requiredDialogue) {
+    const homes = segments.filter(
+      (seg) => seg.prompt.includes(line) || seg.dialogue.includes(line),
+    ).length;
+    if (homes === 0) errors.push(`台词「${line}」在拆分后丢失了，要逐字保留在所属段`);
+    if (homes > 1) errors.push(`台词「${line}」出现在多段里，只应出现在所属段`);
+  }
+  return errors;
+}
+
+function storyboardRefLines(refs: IncomingRef[]): string[] {
+  return refs.map((r, i) => {
+    const role = refRole(r);
+    const job =
+      role === "首帧" || (role !== "尾帧" && r.edge.label === "首帧")
+        ? "首帧，画面从这一帧开始、不切镜"
+        : role === "尾帧"
+          ? "上一段的尾帧，本段开头与这一帧状态一致、不切镜"
+          : role === "自由参考"
+            ? "自由参考，只参考整体感觉"
+            : `只锁${role.replace(/^锁/, "")}，不要带入它其余内容`;
+    return `图${i + 1}「${r.node.title || "参考图"}」：${job}`;
+  });
+}
+
+function buildStoryboardPrompt(
+  node: NodeRow,
+  source: StoryboardSource,
+): string {
+  const meta = parseMeta(node.meta);
+  const minSegments = Math.ceil(source.expectedSeconds / 10);
+  const firstSegRefs = storyboardRefLines(source.mediaRefs);
+  const laterSegRefs = storyboardRefLines(source.carryRefs);
+  const metaLines = [
+    meta.dialogue ? `节点台词字段：${meta.dialogue}` : "",
+    meta.sound ? `节点声音字段：${meta.sound}` : "",
+    meta.negative ? `节点禁止项字段：${meta.negative}` : "",
+    meta.openingState ? `节点开头状态字段：${meta.openingState}` : "",
+    meta.endingState ? `节点结尾状态字段：${meta.endingState}` : "",
+    meta.orientation
+      ? `画幅方向：${meta.orientation === "landscape" ? "横幅" : meta.orientation === "portrait" ? "竖幅" : "方幅"}`
+      : "",
+  ].filter(Boolean);
+  const promptMetaLines = source.promptRefs.flatMap((r) => {
+    const pm = parseMeta(r.node.meta);
+    return [
+      pm.dialogue ? `提示词节点「${r.node.title || "提示词"}」台词字段：${pm.dialogue}` : "",
+      pm.sound ? `提示词节点「${r.node.title || "提示词"}」声音字段：${pm.sound}` : "",
+      pm.negative ? `提示词节点「${r.node.title || "提示词"}」禁止项字段：${pm.negative}` : "",
+    ].filter(Boolean);
+  });
+  return [
+    `把下面这条超过10秒的视频原稿做智能分镜拆段。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，一次生成只有约10秒，至少拆成${minSegments}段；段数按总时长和叙事节拍决定，每段不超过10秒，各段时长之和与原稿总时长大致相符。`,
+    "",
+    "拆分规则（长镜头手动拆段的承接方法）：",
+    "1. 切点落在动作停顿、叙事转折、时间跳跃或一句台词说完处，不切在动作中间；每段 cutReason 写清为什么切在这里（第1段写开场安排）。",
+    "2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
+    "3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。",
+    "4. 每段写明 openingState 和 endingState，停在动作停顿处；后段开头承接前段结尾的叙事状态（人物位置、场景状态、情绪、声音），但构图可以切新镜头。",
+    source.firstFrameRefs.length
+      ? "5. 已指定首帧/尾帧参考，只属于第1段：第1段首帧锁定、不切镜，开头与那一帧状态一致；第2段起没有指定首帧，默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧，也不要在后段 prompt 里提首帧图。"
+      : "5. 没有指定首帧画面：第2段起默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图，不要假装与上一段是同一连续画面。",
+    "6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
+    "7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
+    "8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
+    "",
+    `视频节点标题：${node.title || "未命名"}`,
+    `时长设置：${meta.durationSec ?? 10}秒`,
+    ...(source.prevSegment
+      ? [
+          `上一段：「${source.prevSegment.node.title || "上一段"}」${parseMeta(source.prevSegment.node.meta).endingState ? `，结尾状态：${parseMeta(source.prevSegment.node.meta).endingState}` : ""}`,
+        ]
+      : []),
+    ...(firstSegRefs.length
+      ? [
+          "",
+          "参考图顺序与分工（第1段按这个编号写进 prompt）：",
+          ...firstSegRefs,
+          ...(source.firstFrameRefs.length
+            ? [
+                "第2段起首帧/尾帧图不再带入，编号顺延，按下面这个编号写进后段 prompt：",
+                ...(laterSegRefs.length ? laterSegRefs : ["（后段没有参考图）"]),
+              ]
+            : ["每一段都按上面同一顺序、同一分工写进 prompt。"]),
+        ]
+      : ["", "没有连入参考图。"]),
+    ...(metaLines.length || promptMetaLines.length
+      ? ["", "节点字段（骨架的一部分，每段都要遵守）：", ...promptMetaLines, ...metaLines]
+      : []),
+    "",
+    "原稿（连入的提示词节点全文在前，视频节点正文为补充）：",
+    ...source.promptRefs.map(
+      (r) => `【提示词节点「${r.node.title || "提示词"}」】\n${r.node.body.trim()}`,
+    ),
+    ...(node.body.trim() ? [`【视频节点正文】\n${node.body.trim()}`] : []),
+  ].join("\n");
+}
+
+function finalizeStoryboardSegments(
+  raw: InferenceSegment[],
+  node: NodeRow,
+  source: StoryboardSource,
+): StoryboardSegment[] {
+  const baseTitle = node.title.trim() || "视频段";
+  let cursor = 0;
+  return raw.map((seg, i) => {
+    const seam = storyboardSeamFor(
+      i,
+      source.firstFrameRefs.length > 0,
+      !!source.prevSegment,
+    );
+    const seamLabel = storyboardSeamLabel(seam);
+    const startSec = cursor;
+    cursor += seg.durationSec;
+    let prompt = seg.prompt.trim();
+    // The seam is stated in the prompt itself, not only in panel chrome;
+    // composePrompt skips its own seam line when the body already has one.
+    if (seam === "shot-cut" && !prompt.includes("镜头切换承接")) {
+      prompt = `承接方式：镜头切换承接。切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图。\n${prompt}`;
+    } else if (seam === "first-frame" && !prompt.includes("首帧锁定")) {
+      prompt = `承接方式：首帧锁定、不切镜。开头与指定首帧/上一段尾帧的状态一致，从那里继续。\n${prompt}`;
+    }
+    const short = seg.shortTitle.trim().replace(/第\d+段/g, "").trim();
+    return {
+      title: `${baseTitle} · 第${i + 1}段${short ? ` · ${short}` : ""}`.slice(0, 200),
+      durationSec: seg.durationSec,
+      startSec,
+      endSec: cursor,
+      cutReason: seg.cutReason.trim(),
+      prompt,
+      openingState: seg.openingState.trim(),
+      endingState: seg.endingState.trim(),
+      dialogue: seg.dialogue.trim(),
+      seamMode: seam,
+      seamLabel,
+    };
+  });
+}
+
+// ── 删除撤销/回收站 ─────────────────────────────────────────────────────
+//
+// Every user deletion except whole-canvas deletion soft-deletes here:
+// the entity row keeps its data/media with deletedAt set, a
+// deletion_records row remembers what it was and the relationships
+// needed to restore it exactly, and the canvas/group/stitch/queue
+// lookups all skip deleted rows. Restore is the undo toast and the
+// 回收站 list; purge （彻底删除） is the only path that hard-deletes and
+// cleans media. Nothing auto-empties the trash.
+
+type EdgeRow = typeof schema.edges.$inferSelect;
+type DeletionRecordRow = typeof schema.deletionRecords.$inferSelect;
+type DeletionKind = DeletionRecordRow["kind"];
+
+const NODE_KIND_LABEL: Record<NodeRow["kind"], string> = {
+  prompt: "提示词",
+  reference: "参考图",
+  image: "图片",
+  video: "视频段",
+  note: "便签",
+  frame: "分组框",
+};
+
+const deletionPayloadSchema = z
+  .object({
+    edgeIds: z.array(z.number().int()).max(500).optional(),
+    incomingOrders: z
+      .array(
+        z.object({
+          targetId: z.number().int(),
+          edges: z
+            .array(
+              z.object({
+                edgeId: z.number().int(),
+                sortOrder: z.number().int(),
+              }),
+            )
+            .max(500),
+        }),
+      )
+      .max(500)
+      .optional(),
+    nodeId: z.number().int().optional(),
+    versionNumber: z.number().int().optional(),
+    wasCurrent: z.boolean().optional(),
+    fallbackCurrentVersionId: z.number().int().nullable().optional(),
+    nodeStatusBefore: statusSchema.optional(),
+    nodeErrorBefore: z.string().max(2000).optional(),
+    modelResponseTextBefore: z.string().max(2000).optional(),
+    memberIds: z.array(z.number().int()).max(500).optional(),
+    affectedNodeIds: z.array(z.number().int()).max(5000).optional(),
+    fromId: z.number().int().optional(),
+    toId: z.number().int().optional(),
+    label: z.string().max(60).optional(),
+  })
+  .strip();
+type DeletionPayload = z.infer<typeof deletionPayloadSchema>;
+
+function parseDeletionPayload(raw: string): DeletionPayload {
+  try {
+    const parsed = deletionPayloadSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : {};
+  } catch {
+    return {};
+  }
+}
+
+const deletionResultResponse = z.object({
+  ok: z.literal(true),
+  trashId: z.number(),
+  title: z.string(),
+  message: z.string(),
+});
+
+const trashDependencyOut = z.object({
+  trashId: z.number(),
+  kind: z.enum(["node", "edge", "version", "reference_group", "preset"]),
+  title: z.string(),
+});
+
+const trashItemOut = z.object({
+  id: z.number(),
+  kind: z.enum(["node", "edge", "version", "reference_group", "preset"]),
+  title: z.string(),
+  detail: z.string(),
+  typeLabel: z.string(),
+  canvasId: z.number().nullable(),
+  canvasTitle: z.string().nullable(),
+  deletedAt: z.string(),
+  canRestore: z.boolean(),
+  blockedReason: z.string().nullable(),
+  dependencies: z.array(trashDependencyOut),
+});
+type TrashItemOut = z.infer<typeof trashItemOut>;
+
+const restoreDeletionResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  trashId: z.number(),
+  kind: z.enum(["node", "edge", "version", "reference_group", "preset"]),
+  canvasId: z.number().nullable(),
+  nodeId: z.number().nullable(),
+  edgeId: z.number().nullable(),
+  groupId: z.number().nullable(),
+  versionId: z.number().nullable(),
+  presetId: z.number().nullable(),
+  needsDependencyRestore: z.boolean(),
+  dependencies: z.array(trashDependencyOut),
+});
+type RestoreDeletionResult = z.infer<typeof restoreDeletionResponse>;
+
+async function createDeletionRecord(
+  ctx: Ctx,
+  input: {
+    kind: DeletionKind;
+    canvasId: number | null;
+    entityId: number;
+    title: string;
+    detail: string;
+    payload: DeletionPayload;
+  },
+): Promise<DeletionRecordRow> {
+  const db = ctx.db<typeof schema>();
+  const [inserted] = await db
+    .insert(schema.deletionRecords)
+    .values({
+      kind: input.kind,
+      canvasId: input.canvasId,
+      entityId: input.entityId,
+      title: input.title.slice(0, 300),
+      detail: input.detail.slice(0, 500),
+      payload: JSON.stringify(input.payload),
+    })
+    .returning();
+  if (!inserted) throw new Error("删除记录保存失败，没有删除");
+  return inserted;
+}
+
+async function getDeletionRecord(
+  ctx: Ctx,
+  id: number,
+): Promise<DeletionRecordRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.deletionRecords)
+    .where(eq(schema.deletionRecords.id, id))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+async function activeIncomingEdges(ctx: Ctx, targetId: number): Promise<EdgeRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.toId, targetId), isNull(schema.edges.deletedAt)),
+    )
+    .orderBy(asc(schema.edges.sortOrder), asc(schema.edges.id));
+}
+
+/** Link-order snapshots for the given targets, taken before a deletion. */
+async function snapshotIncomingOrders(
+  ctx: Ctx,
+  targetIds: Iterable<number>,
+): Promise<NonNullable<DeletionPayload["incomingOrders"]>> {
+  const snapshots: NonNullable<DeletionPayload["incomingOrders"]> = [];
+  for (const targetId of new Set(targetIds)) {
+    const edges = await activeIncomingEdges(ctx, targetId);
+    if (edges.length > 0) {
+      snapshots.push({
+        targetId,
+        edges: edges.map((e) => ({ edgeId: e.id, sortOrder: e.sortOrder })),
+      });
+    }
+  }
+  return snapshots;
+}
+
+/**
+ * Put restored edges back into a target's incoming order. When nothing
+ * else changed since the deletion (the usual undo), the exact original
+ * sortOrder values return, so 图1/图2/图3 numbering is byte-identical.
+ * When links were added or reordered meanwhile, restored edges slot in
+ * relative to their surviving neighbours and the current relative order
+ * of everything else is preserved.
+ */
+async function restoreIncomingOrder(
+  ctx: Ctx,
+  snapshot: NonNullable<DeletionPayload["incomingOrders"]>[number],
+  restoredEdgeIds: ReadonlySet<number>,
+) {
+  const db = ctx.db<typeof schema>();
+  const current = await activeIncomingEdges(ctx, snapshot.targetId);
+  const currentIds = current.map((e) => e.id);
+  const snapshotIds = snapshot.edges.map((e) => e.edgeId);
+  const restoredHere = snapshotIds.filter(
+    (id) => restoredEdgeIds.has(id) && currentIds.includes(id),
+  );
+  if (restoredHere.length === 0) return;
+  const survivingCurrent = currentIds.filter((id) => !restoredEdgeIds.has(id));
+  const expectedSurviving = snapshotIds.filter((id) => !restoredEdgeIds.has(id));
+  const unchanged =
+    survivingCurrent.length === expectedSurviving.length &&
+    survivingCurrent.every((id, i) => id === expectedSurviving[i]) &&
+    currentIds.every(
+      (id) => snapshotIds.includes(id) || restoredEdgeIds.has(id),
+    );
+  if (unchanged) {
+    for (const entry of snapshot.edges) {
+      if (!currentIds.includes(entry.edgeId)) continue;
+      await db
+        .update(schema.edges)
+        .set({ sortOrder: entry.sortOrder })
+        .where(eq(schema.edges.id, entry.edgeId));
+    }
+    return;
+  }
+  const result = [...survivingCurrent];
+  for (const edgeId of restoredHere) {
+    const at = snapshotIds.indexOf(edgeId);
+    let insertAt = result.length;
+    for (let i = at + 1; i < snapshotIds.length; i++) {
+      const nextId = snapshotIds[i];
+      if (nextId != null && result.includes(nextId)) {
+        insertAt = result.indexOf(nextId);
+        break;
+      }
+    }
+    result.splice(insertAt, 0, edgeId);
+  }
+  for (const [i, edgeId] of result.entries()) {
+    await db
+      .update(schema.edges)
+      .set({ sortOrder: i })
+      .where(eq(schema.edges.id, edgeId));
+  }
+}
+
+/**
+ * Bring back the links a restored node participates in. An edge deleted
+ * with this node returns once the other endpoint is live; an edge that
+ * was skipped when its other endpoint was restored earlier (because
+ * this node was still in the trash) returns now. Edges deleted on
+ * their own stay deleted until their own undo.
+ */
+async function restoreEdgesForNode(
+  ctx: Ctx,
+  nodeId: number,
+  currentRecord: DeletionRecordRow,
+): Promise<{ restored: number; pending: number }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.edges)
+    .where(or(eq(schema.edges.fromId, nodeId), eq(schema.edges.toId, nodeId)));
+  const eligible: EdgeRow[] = [];
+  let pending = 0;
+  for (const edge of rows) {
+    if (!edge.deletedAt) continue;
+    const otherId = edge.fromId === nodeId ? edge.toId : edge.fromId;
+    const other = await getNodeIncludingDeleted(ctx, otherId);
+    if (!other) continue;
+    let ownedByNodeDeletion = edge.deletionRecordId === currentRecord.id;
+    if (!ownedByNodeDeletion && edge.deletionRecordId != null) {
+      const owner = await getDeletionRecord(ctx, edge.deletionRecordId);
+      ownedByNodeDeletion =
+        owner?.kind === "node" && owner.restoredAt != null && !owner.purgedAt;
+    }
+    if (!ownedByNodeDeletion) continue;
+    if (other.deletedAt) {
+      pending += 1;
+      continue;
+    }
+    eligible.push(edge);
+  }
+  if (eligible.length === 0) return { restored: 0, pending };
+  const eligibleIds = new Set(eligible.map((e) => e.id));
+  for (const edge of eligible) {
+    await db
+      .update(schema.edges)
+      .set({ deletedAt: null, deletionRecordId: null })
+      .where(eq(schema.edges.id, edge.id));
+  }
+  // Order snapshots live on the record(s) that deleted these edges.
+  const snapshots = new Map<
+    number,
+    NonNullable<DeletionPayload["incomingOrders"]>[number]
+  >();
+  const recordIds = new Set<number>([currentRecord.id]);
+  for (const edge of eligible) {
+    if (edge.deletionRecordId != null) recordIds.add(edge.deletionRecordId);
+  }
+  for (const recordId of recordIds) {
+    const record =
+      recordId === currentRecord.id
+        ? currentRecord
+        : await getDeletionRecord(ctx, recordId);
+    if (!record) continue;
+    for (const snapshot of parseDeletionPayload(record.payload)
+      .incomingOrders ?? []) {
+      if (!snapshots.has(snapshot.targetId)) {
+        snapshots.set(snapshot.targetId, snapshot);
+      }
+    }
+  }
+  const targets = new Set(eligible.map((e) => e.toId));
+  for (const targetId of targets) {
+    const snapshot = snapshots.get(targetId);
+    if (snapshot) {
+      await restoreIncomingOrder(ctx, snapshot, eligibleIds);
+    } else {
+      await renormalizeIncoming(ctx, targetId);
+    }
+  }
+  return { restored: eligible.length, pending };
+}
+
+/** Settle queue places a deleted/purged segment holds; returns queue ids to advance. */
+async function settleQueueItemsForNode(
+  ctx: Ctx,
+  nodeId: number,
+): Promise<Set<number>> {
+  const db = ctx.db<typeof schema>();
+  const queueItems = await db
+    .select()
+    .from(schema.generationQueueItems)
+    .where(eq(schema.generationQueueItems.nodeId, nodeId));
+  const affectedQueueIds = new Set<number>();
+  for (const item of queueItems) {
+    if (item.status === "queued") {
+      await updateQueueItem(ctx, item.id, {
+        status: "cancelled",
+        reason: "这一段的节点已删除，没有启动",
+        finishedAt: new Date(),
+      });
+      affectedQueueIds.add(item.queueId);
+    } else if (item.status === "running") {
+      await updateQueueItem(ctx, item.id, {
+        status: "failed",
+        reason: "这一段的节点在生成中被删除，结果没有保存",
+        finishedAt: new Date(),
+      });
+      affectedQueueIds.add(item.queueId);
+    }
+  }
+  return affectedQueueIds;
+}
+
+interface TrashDependencyInfo {
+  dependencies: z.infer<typeof trashDependencyOut>[];
+  blockedReason: string | null;
+}
+
+async function nodeDependency(
+  ctx: Ctx,
+  nodeId: number,
+  what: string,
+): Promise<TrashDependencyInfo> {
+  const node = await getNodeIncludingDeleted(ctx, nodeId);
+  if (!node) {
+    return {
+      dependencies: [],
+      blockedReason: `${what}的节点已被彻底删除，不能恢复，只能彻底删除这一项`,
+    };
+  }
+  if (!node.deletedAt) return { dependencies: [], blockedReason: null };
+  if (node.deletionRecordId == null) {
+    return {
+      dependencies: [],
+      blockedReason: `${what}的节点在回收站里但找不到它的恢复记录，先在回收站里处理那个节点`,
+    };
+  }
+  const record = await getDeletionRecord(ctx, node.deletionRecordId);
+  if (!record || record.restoredAt || record.purgedAt) {
+    return {
+      dependencies: [],
+      blockedReason: `${what}的节点在回收站里但找不到它的恢复记录，先在回收站里处理那个节点`,
+    };
+  }
+  return {
+    dependencies: [
+      { trashId: record.id, kind: "node", title: record.title },
+    ],
+    blockedReason: null,
+  };
+}
+
+async function trashDependencyInfo(
+  ctx: Ctx,
+  record: DeletionRecordRow,
+): Promise<TrashDependencyInfo> {
+  const db = ctx.db<typeof schema>();
+  const payload = parseDeletionPayload(record.payload);
+  if (record.kind === "edge") {
+    const rows = await db
+      .select()
+      .from(schema.edges)
+      .where(eq(schema.edges.id, record.entityId))
+      .limit(1);
+    const edge = rows[0];
+    if (!edge) {
+      return {
+        dependencies: [],
+        blockedReason: "这条连线已被彻底删除，不能恢复",
+      };
+    }
+    if (!edge.deletedAt) {
+      return { dependencies: [], blockedReason: "这条连线已经恢复了" };
+    }
+    const from = await nodeDependency(ctx, edge.fromId, "连线起点");
+    const to = await nodeDependency(ctx, edge.toId, "连线终点");
+    return {
+      dependencies: [...from.dependencies, ...to.dependencies].filter(
+        (d, i, all) => all.findIndex((x) => x.trashId === d.trashId) === i,
+      ),
+      blockedReason: from.blockedReason ?? to.blockedReason,
+    };
+  }
+  if (record.kind === "version") {
+    const rows = await db
+      .select()
+      .from(schema.nodeResultVersions)
+      .where(eq(schema.nodeResultVersions.id, record.entityId))
+      .limit(1);
+    const version = rows[0];
+    if (!version) {
+      return {
+        dependencies: [],
+        blockedReason: "这一版已被彻底删除，不能恢复",
+      };
+    }
+    if (!version.deletedAt) {
+      return { dependencies: [], blockedReason: "这一版已经恢复了" };
+    }
+    return nodeDependency(ctx, payload.nodeId ?? version.nodeId, "这一版所属");
+  }
+  if (record.kind === "node") {
+    const node = await getNodeIncludingDeleted(ctx, record.entityId);
+    if (!node) {
+      return {
+        dependencies: [],
+        blockedReason: "这个节点已被彻底删除，不能恢复",
+      };
+    }
+    if (!node.deletedAt) {
+      return { dependencies: [], blockedReason: "这个节点已经恢复了" };
+    }
+    return { dependencies: [], blockedReason: null };
+  }
+  if (record.kind === "reference_group") {
+    const rows = await db
+      .select()
+      .from(schema.referenceGroups)
+      .where(eq(schema.referenceGroups.id, record.entityId))
+      .limit(1);
+    const group = rows[0];
+    if (!group) {
+      return {
+        dependencies: [],
+        blockedReason: "这个参考图组已被彻底删除，不能恢复",
+      };
+    }
+    if (!group.deletedAt) {
+      return { dependencies: [], blockedReason: "这个参考图组已经恢复了" };
+    }
+    return { dependencies: [], blockedReason: null };
+  }
+  const rows = await db
+    .select()
+    .from(schema.imageModelPresets)
+    .where(eq(schema.imageModelPresets.id, record.entityId))
+    .limit(1);
+  const preset = rows[0];
+  if (!preset) {
+    return {
+      dependencies: [],
+      blockedReason: "这个预设已被彻底删除，不能恢复",
+    };
+  }
+  if (!preset.deletedAt) {
+    return { dependencies: [], blockedReason: "这个预设已经恢复了" };
+  }
+  return { dependencies: [], blockedReason: null };
+}
+
+function trashTypeLabel(record: DeletionRecordRow): string {
+  if (record.kind === "node") return "节点";
+  if (record.kind === "edge") return "连线";
+  if (record.kind === "version") return "结果版本";
+  if (record.kind === "reference_group") return "参考图组";
+  return "预设模型";
+}
+
+async function toTrashItemOut(
+  ctx: Ctx,
+  record: DeletionRecordRow,
+  canvasTitleById: Map<number, string>,
+): Promise<TrashItemOut> {
+  const info = await trashDependencyInfo(ctx, record);
+  return {
+    id: record.id,
+    kind: record.kind,
+    title: record.title,
+    detail: record.detail,
+    typeLabel: trashTypeLabel(record),
+    canvasId: record.canvasId,
+    canvasTitle:
+      record.canvasId != null
+        ? (canvasTitleById.get(record.canvasId) ?? "已删除的画布")
+        : "全部画布共用",
+    deletedAt: record.createdAt.toISOString(),
+    canRestore: info.blockedReason == null,
+    blockedReason: info.blockedReason,
+    dependencies: info.dependencies,
+  };
+}
+
+function restoreResultBase(
+  record: DeletionRecordRow,
+): Omit<RestoreDeletionResult, "ok" | "message"> {
+  return {
+    trashId: record.id,
+    kind: record.kind,
+    canvasId: record.canvasId,
+    nodeId: null,
+    edgeId: null,
+    groupId: null,
+    versionId: null,
+    presetId: null,
+    needsDependencyRestore: false,
+    dependencies: [],
+  };
+}
+
+async function markRecordRestored(ctx: Ctx, recordId: number) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.deletionRecords)
+    .set({ restoredAt: new Date() })
+    .where(eq(schema.deletionRecords.id, recordId));
+}
+
+async function markRecordPurged(ctx: Ctx, recordId: number) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.deletionRecords)
+    .set({ purgedAt: new Date() })
+    .where(eq(schema.deletionRecords.id, recordId));
+}
+
+/**
+ * Restore one trash entry. Caller holds the queue lock. With
+ * restoreDependencies=false an entry whose endpoint/owner node is also
+ * in the trash reports needsDependencyRestore instead of creating a
+ * dangling link; with true those nodes come back first, then the entry.
+ */
+async function restoreDeletionRecord(
+  ctx: Ctx,
+  record: DeletionRecordRow,
+  restoreDependencies: boolean,
+): Promise<RestoreDeletionResult> {
+  const db = ctx.db<typeof schema>();
+  const base = restoreResultBase(record);
+  if (record.purgedAt) {
+    return {
+      ...base,
+      ok: false,
+      message: `「${record.title}」已被彻底删除，不能恢复`,
+    };
+  }
+  if (record.restoredAt) {
+    return { ...base, ok: true, message: `「${record.title}」已经恢复了` };
+  }
+  const info = await trashDependencyInfo(ctx, record);
+  if (info.blockedReason) {
+    return { ...base, ok: false, message: info.blockedReason };
+  }
+  if (info.dependencies.length > 0 && !restoreDependencies) {
+    const names = info.dependencies.map((d) => `「${d.title}」`).join("、");
+    return {
+      ...base,
+      ok: false,
+      needsDependencyRestore: true,
+      dependencies: info.dependencies,
+      message:
+        record.kind === "edge"
+          ? `这条连线的端点节点${names}也在回收站里，先恢复节点，或一并恢复节点和连线，不会恢复出悬空连线`
+          : `这一版所属的节点${names}也在回收站里，先恢复节点，或一并恢复节点和这一版`,
+    };
+  }
+  for (const dependency of info.dependencies) {
+    const depRecord = await getDeletionRecord(ctx, dependency.trashId);
+    if (depRecord && !depRecord.restoredAt && !depRecord.purgedAt) {
+      const depResult = await restoreDeletionRecord(ctx, depRecord, true);
+      if (!depResult.ok) return { ...base, ok: false, message: depResult.message };
+    }
+  }
+  const payload = parseDeletionPayload(record.payload);
+
+  if (record.kind === "node") {
+    const node = await getNodeIncludingDeleted(ctx, record.entityId);
+    if (!node || !node.deletedAt) {
+      return { ...base, ok: false, message: "这个节点已经不在回收站里了" };
+    }
+    await db
+      .update(schema.nodes)
+      .set({ deletedAt: null, deletionRecordId: null })
+      .where(eq(schema.nodes.id, node.id));
+    const edges = await restoreEdgesForNode(ctx, node.id, record);
+    await markRecordRestored(ctx, record.id);
+    await touchCanvas(ctx, node.canvasId);
+    const versionCount = (await versionsOf(ctx, node.id)).length;
+    return {
+      ...base,
+      ok: true,
+      canvasId: node.canvasId,
+      nodeId: node.id,
+      message: `已恢复${NODE_KIND_LABEL[node.kind]}「${node.title || NODE_KIND_LABEL[node.kind]}」：位置、尺寸、正文和媒体都回来了${versionCount > 0 ? `，${versionCount}版结果历史完整` : ""}${edges.restored > 0 ? `，${edges.restored}条连线按原顺序恢复` : ""}${edges.pending > 0 ? `；还有${edges.pending}条连线连着回收站里的节点，恢复那些节点后会自动接回` : ""}。不会自动重新入队生成`,
+    };
+  }
+
+  if (record.kind === "edge") {
+    const rows = await db
+      .select()
+      .from(schema.edges)
+      .where(eq(schema.edges.id, record.entityId))
+      .limit(1);
+    const edge = rows[0];
+    if (!edge || !edge.deletedAt) {
+      return { ...base, ok: false, message: "这条连线已经不在回收站里了" };
+    }
+    // A live identical link created meanwhile merges with the restored
+    // one: it takes the original label and original place in the order.
+    const pairRows = await db
+      .select()
+      .from(schema.edges)
+      .where(
+        and(
+          eq(schema.edges.fromId, edge.fromId),
+          eq(schema.edges.toId, edge.toId),
+        ),
+      );
+    const duplicate = pairRows.find((e) => e.id !== edge.id && !e.deletedAt);
+    let restoredEdgeId = edge.id;
+    if (duplicate) {
+      await db
+        .update(schema.edges)
+        .set({ label: edge.label })
+        .where(eq(schema.edges.id, duplicate.id));
+      await db.delete(schema.edges).where(eq(schema.edges.id, edge.id));
+      restoredEdgeId = duplicate.id;
+      // Rewrite the snapshot to name the surviving row.
+      for (const snapshot of payload.incomingOrders ?? []) {
+        for (const entry of snapshot.edges) {
+          if (entry.edgeId === edge.id) entry.edgeId = duplicate.id;
+        }
+      }
+    } else {
+      await db
+        .update(schema.edges)
+        .set({ deletedAt: null, deletionRecordId: null })
+        .where(eq(schema.edges.id, edge.id));
+    }
+    for (const snapshot of payload.incomingOrders ?? []) {
+      await restoreIncomingOrder(ctx, snapshot, new Set([restoredEdgeId]));
+    }
+    await markRecordRestored(ctx, record.id);
+    if (record.canvasId != null) await touchCanvas(ctx, record.canvasId);
+    return {
+      ...base,
+      ok: true,
+      edgeId: restoredEdgeId,
+      message: `已恢复连线${record.title}${edge.label ? `（${edge.label}）` : ""}，顺序编号回到原位`,
+    };
+  }
+
+  if (record.kind === "version") {
+    const rows = await db
+      .select()
+      .from(schema.nodeResultVersions)
+      .where(eq(schema.nodeResultVersions.id, record.entityId))
+      .limit(1);
+    const version = rows[0];
+    if (!version || !version.deletedAt) {
+      return { ...base, ok: false, message: "这一版已经不在回收站里了" };
+    }
+    const node = await getNodeIncludingDeleted(ctx, version.nodeId);
+    if (!node || node.deletedAt) {
+      return {
+        ...base,
+        ok: false,
+        message: "这一版所属的节点还在回收站里，先恢复节点再恢复这一版",
+      };
+    }
+    await db
+      .update(schema.nodeResultVersions)
+      .set({ deletedAt: null, deletionRecordId: null })
+      .where(eq(schema.nodeResultVersions.id, version.id));
+    let becameCurrent = false;
+    if (
+      payload.wasCurrent &&
+      node.currentVersionId === (payload.fallbackCurrentVersionId ?? null) &&
+      node.status !== "generating"
+    ) {
+      const meta = parseMeta(node.meta);
+      await db
+        .update(schema.nodes)
+        .set({
+          blobKey: version.blobKey,
+          contentType: version.contentType,
+          currentVersionId: version.id,
+          status: payload.nodeStatusBefore ?? "done",
+          meta: JSON.stringify({
+            ...meta,
+            error: payload.nodeErrorBefore,
+            modelResponseText:
+              payload.modelResponseTextBefore ?? meta.modelResponseText,
+          }),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, node.id));
+      becameCurrent = true;
+    }
+    await markRecordRestored(ctx, record.id);
+    await touchCanvas(ctx, node.canvasId);
+    return {
+      ...base,
+      ok: true,
+      canvasId: node.canvasId,
+      nodeId: node.id,
+      versionId: version.id,
+      message: becameCurrent
+        ? `已恢复「${node.title || "节点"}」第${version.versionNumber}版，并设回当前版`
+        : `已恢复「${node.title || "节点"}」第${version.versionNumber}版到版本历史，当前版不变`,
+    };
+  }
+
+  if (record.kind === "reference_group") {
+    const rows = await db
+      .select()
+      .from(schema.referenceGroups)
+      .where(eq(schema.referenceGroups.id, record.entityId))
+      .limit(1);
+    const group = rows[0];
+    if (!group || !group.deletedAt) {
+      return { ...base, ok: false, message: "这个参考图组已经不在回收站里了" };
+    }
+    await db
+      .update(schema.referenceGroups)
+      .set({ deletedAt: null, deletionRecordId: null, updatedAt: new Date() })
+      .where(eq(schema.referenceGroups.id, group.id));
+    const memberRows = await db
+      .select()
+      .from(schema.referenceGroupMembers)
+      .where(eq(schema.referenceGroupMembers.groupId, group.id));
+    let restoredMembers = 0;
+    for (const member of memberRows) {
+      if (
+        member.deletedAt &&
+        (member.deletionRecordId === record.id ||
+          (payload.memberIds ?? []).includes(member.id))
+      ) {
+        await db
+          .update(schema.referenceGroupMembers)
+          .set({ deletedAt: null, deletionRecordId: null })
+          .where(eq(schema.referenceGroupMembers.id, member.id));
+        restoredMembers += 1;
+      }
+    }
+    await markRecordRestored(ctx, record.id);
+    await touchCanvas(ctx, group.canvasId);
+    return {
+      ...base,
+      ok: true,
+      canvasId: group.canvasId,
+      groupId: group.id,
+      message: `已恢复参考图组「${group.title}」${restoredMembers > 0 ? `，${restoredMembers}个成员按原顺序回来` : ""}；成员节点若还在回收站，组里会显示缺失，恢复节点后自动变回正常`,
+    };
+  }
+
+  // preset
+  const rows = await db
+    .select()
+    .from(schema.imageModelPresets)
+    .where(eq(schema.imageModelPresets.id, record.entityId))
+    .limit(1);
+  const preset = rows[0];
+  if (!preset || !preset.deletedAt) {
+    return { ...base, ok: false, message: "这个预设已经不在回收站里了" };
+  }
+  await db
+    .update(schema.imageModelPresets)
+    .set({ deletedAt: null, deletionRecordId: null, updatedAt: new Date() })
+    .where(eq(schema.imageModelPresets.id, preset.id));
+  let reassigned = 0;
+  for (const nodeId of payload.affectedNodeIds ?? []) {
+    const node = await getNodeIncludingDeleted(ctx, nodeId);
+    if (!node) continue;
+    const meta = parseMeta(node.meta);
+    if (meta.imageModelPresetId == null) {
+      await db
+        .update(schema.nodes)
+        .set({
+          meta: JSON.stringify({ ...meta, imageModelPresetId: preset.id }),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, node.id));
+      reassigned += 1;
+    }
+  }
+  await markRecordRestored(ctx, record.id);
+  return {
+    ...base,
+    ok: true,
+    presetId: preset.id,
+    message: `已恢复预设「${preset.name}」${reassigned > 0 ? `，${reassigned}个图片节点重新选回它` : ""}`,
+  };
+}
+
+/**
+ * 彻底删除 one trash entry: hard-delete the entity (and, for a node, its
+ * links and every version incl. individually trashed ones, whose trash
+ * entries are settled as purged) and only then clean media nothing else
+ * references. Caller holds the queue lock; returns queues to advance.
+ */
+async function purgeDeletionRecord(
+  ctx: Ctx,
+  record: DeletionRecordRow,
+): Promise<{ message: string; advanceQueueIds: Set<number> }> {
+  const db = ctx.db<typeof schema>();
+  if (record.purgedAt) {
+    return {
+      message: `「${record.title}」已经彻底删除了`,
+      advanceQueueIds: new Set(),
+    };
+  }
+  if (record.restoredAt) {
+    throw new Error(`「${record.title}」已经恢复，不在回收站里，不能彻底删除`);
+  }
+  const blobKeys = new Set<string>();
+  let advanceQueueIds = new Set<number>();
+
+  if (record.kind === "node") {
+    const node = await getNodeIncludingDeleted(ctx, record.entityId);
+    advanceQueueIds = await settleQueueItemsForNode(ctx, record.entityId);
+    const edgeRows = await db
+      .select()
+      .from(schema.edges)
+      .where(
+        or(
+          eq(schema.edges.fromId, record.entityId),
+          eq(schema.edges.toId, record.entityId),
+        ),
+      );
+    const versionRows = await allVersionsOf(ctx, record.entityId);
+    if (node?.blobKey) blobKeys.add(node.blobKey);
+    for (const v of versionRows) blobKeys.add(v.blobKey);
+    // Individually trashed links/versions of this node die with it.
+    const related = await db
+      .select()
+      .from(schema.deletionRecords)
+      .where(
+        and(
+          isNull(schema.deletionRecords.restoredAt),
+          isNull(schema.deletionRecords.purgedAt),
+        ),
+      );
+    const edgeIds = new Set(edgeRows.map((e) => e.id));
+    const versionIds = new Set(versionRows.map((v) => v.id));
+    for (const other of related) {
+      if (other.id === record.id) continue;
+      if (
+        (other.kind === "edge" && edgeIds.has(other.entityId)) ||
+        (other.kind === "version" && versionIds.has(other.entityId))
+      ) {
+        await markRecordPurged(ctx, other.id);
+      }
+    }
+    const targets = new Set(
+      edgeRows.map((e) => e.toId).filter((id) => id !== record.entityId),
+    );
+    for (const edge of edgeRows) {
+      await db.delete(schema.edges).where(eq(schema.edges.id, edge.id));
+    }
+    for (const version of versionRows) {
+      await db
+        .delete(schema.nodeResultVersions)
+        .where(eq(schema.nodeResultVersions.id, version.id));
+    }
+    await db.delete(schema.nodes).where(eq(schema.nodes.id, record.entityId));
+    for (const targetId of targets) await renormalizeIncoming(ctx, targetId);
+    if (record.canvasId != null) await touchCanvas(ctx, record.canvasId);
+  } else if (record.kind === "edge") {
+    await db.delete(schema.edges).where(eq(schema.edges.id, record.entityId));
+    if (record.canvasId != null) await touchCanvas(ctx, record.canvasId);
+  } else if (record.kind === "version") {
+    const rows = await db
+      .select()
+      .from(schema.nodeResultVersions)
+      .where(eq(schema.nodeResultVersions.id, record.entityId))
+      .limit(1);
+    const version = rows[0];
+    if (version) {
+      blobKeys.add(version.blobKey);
+      const node = await getNodeIncludingDeleted(ctx, version.nodeId);
+      if (node && node.currentVersionId === version.id) {
+        const remaining = (await versionsOf(ctx, node.id)).filter(
+          (v) => v.id !== version.id,
+        );
+        const next = remaining[remaining.length - 1];
+        await db
+          .update(schema.nodes)
+          .set(
+            next
+              ? {
+                  blobKey: next.blobKey,
+                  contentType: next.contentType,
+                  currentVersionId: next.id,
+                  status: "done" as const,
+                  updatedAt: new Date(),
+                }
+              : {
+                  blobKey: null,
+                  contentType: null,
+                  currentVersionId: null,
+                  status: "draft" as const,
+                  updatedAt: new Date(),
+                },
+          )
+          .where(eq(schema.nodes.id, node.id));
+      }
+      await db
+        .delete(schema.nodeResultVersions)
+        .where(eq(schema.nodeResultVersions.id, version.id));
+      await touchCanvas(ctx, node?.canvasId ?? record.canvasId ?? 0).catch(
+        () => undefined,
+      );
+    }
+  } else if (record.kind === "reference_group") {
+    await db
+      .delete(schema.referenceGroupMembers)
+      .where(eq(schema.referenceGroupMembers.groupId, record.entityId));
+    await db
+      .delete(schema.referenceGroups)
+      .where(eq(schema.referenceGroups.id, record.entityId));
+    if (record.canvasId != null) await touchCanvas(ctx, record.canvasId);
+  } else {
+    // preset: clear any lingering selection, then drop the row + key.
+    const nodeRows = await db.select().from(schema.nodes);
+    for (const row of nodeRows) {
+      const meta = parseMeta(row.meta);
+      if (meta.imageModelPresetId === record.entityId) {
+        await db
+          .update(schema.nodes)
+          .set({
+            meta: JSON.stringify({ ...meta, imageModelPresetId: undefined }),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.nodes.id, row.id));
+      }
+    }
+    await db
+      .delete(schema.imageModelPresets)
+      .where(eq(schema.imageModelPresets.id, record.entityId));
+  }
+
+  await markRecordPurged(ctx, record.id);
+  for (const key of blobKeys) await deleteBlobIfUnreferenced(ctx, key);
+  return {
+    message: `已彻底删除「${record.title}」，不能再恢复${blobKeys.size > 0 ? "，它独占的媒体文件已清理" : ""}`,
+    advanceQueueIds,
+  };
+}
+
+const okResponse = z.object({ ok: z.literal(true) });
+
+/** Generation start/finish result; version fields name the saved result version. */
+const generationResponse = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  // Preset replies only: how many images came back (extras were
+  // placed in new image nodes beside the generating node).
+  imageCount: z.number().int().optional(),
+  // The version this result was saved as on the generating node.
+  versionNumber: z.number().int().optional(),
+  versionCount: z.number().int().optional(),
+});
+
+const uploadResponse = z.object({
+  ok: z.literal(true),
+  versionNumber: z.number().int().optional(),
+  versionCount: z.number().int().optional(),
+});
+
+export const Actions = {
+  listCanvases: defineAction({
+    description: "Lists every saved canvas with its node count and last-modified time.",
+    request: z.object({}),
+    response: z.object({ canvases: z.array(canvasOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const canvasRows = await db
+        .select()
+        .from(schema.canvases)
+        .orderBy(asc(schema.canvases.id));
+      const nodeRows = await db
+        .select({
+          canvasId: schema.nodes.canvasId,
+          kind: schema.nodes.kind,
+          deletedAt: schema.nodes.deletedAt,
+        })
+        .from(schema.nodes);
+      return {
+        canvases: canvasRows.map((c) => ({
+          id: c.id,
+          title: c.title,
+          nodeCount: nodeRows.filter(
+            (n) => n.canvasId === c.id && n.kind !== "frame" && !n.deletedAt,
+          ).length,
+          updatedAt: c.updatedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createCanvas: defineAction({
+    description: "Creates a new blank canvas and saves it alongside the existing ones; existing canvases are untouched.",
+    request: z.object({ title: z.string().trim().max(80).optional().default("") }),
+    response: z.object({ id: z.number(), title: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select({ title: schema.canvases.title }).from(schema.canvases);
+      let title = args.title;
+      if (!title) {
+        title = "新画布";
+        let n = 2;
+        while (existing.some((c) => c.title === title)) title = `新画布 ${n++}`;
+      }
+      const [inserted] = await db
+        .insert(schema.canvases)
+        .values({ title })
+        .returning({ id: schema.canvases.id });
+      if (!inserted) throw new Error("新建画布失败");
+      ctx.invalidateQueries();
+      return { id: inserted.id, title };
+    },
+  }),
+
+  renameCanvas: defineAction({
+    description: "Renames a saved canvas.",
+    request: z.object({ id: z.number().int(), title: z.string().trim().min(1).max(80) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      await resolveCanvas(ctx, args.id);
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.canvases)
+        .set({ title: args.title, updatedAt: new Date() })
+        .where(eq(schema.canvases.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  duplicateCanvas: defineAction({
+    description: "Copies a canvas with its live nodes, links, media, and result version history into a new saved canvas; trash-held items stay only on the original. Version media files are shared, so purging a version on one copy never removes a file the other copy still uses.",
+    request: z.object({ id: z.number().int() }),
+    response: z.object({ id: z.number(), title: z.string() }),
+    async handler(ctx, args) {
+      const source = await resolveCanvas(ctx, args.id);
+      const db = ctx.db<typeof schema>();
+      const title = `${source.title} 副本`.slice(0, 80);
+      const [inserted] = await db
+        .insert(schema.canvases)
+        .values({ title })
+        .returning({ id: schema.canvases.id });
+      if (!inserted) throw new Error("复制画布失败");
+      const nodeRows = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, args.id))
+          .orderBy(asc(schema.nodes.id))
+      ).filter((n) => !n.deletedAt);
+      const idMap = new Map<number, number>();
+      for (const row of nodeRows) {
+        const [copy] = await db
+          .insert(schema.nodes)
+          .values({
+            canvasId: inserted.id,
+            kind: row.kind,
+            title: row.title,
+            body: row.body,
+            x: row.x,
+            y: row.y,
+            w: row.w,
+            h: row.h,
+            z: row.z,
+            // A generation in flight belongs to the original node only.
+            status: row.status === "generating" ? (row.blobKey ? "done" : "draft") : row.status,
+            blobKey: row.blobKey,
+            contentType: row.contentType,
+            resultVersionSeq: row.resultVersionSeq,
+            meta: (() => {
+              const m = parseMeta(row.meta);
+              const remapped: Meta = { ...m };
+              let changed = false;
+              if (m.frameOf != null && idMap.has(m.frameOf)) {
+                remapped.frameOf = idMap.get(m.frameOf);
+                changed = true;
+              }
+              // A copied 拼接成片 keeps pointing at the copied segments,
+              // so re-exporting the copied chain updates the copied
+              // output instead of creating a second one.
+              if (m.stitchedFrom && m.stitchedFrom.length > 0) {
+                remapped.stitchedFrom = m.stitchedFrom.map((s) => ({
+                  ...s,
+                  nodeId: idMap.get(s.nodeId) ?? s.nodeId,
+                }));
+                remapped.stitchChainKey = remapped.stitchedFrom
+                  .map((s) => s.nodeId)
+                  .join("-");
+                changed = true;
+              }
+              return changed ? JSON.stringify(remapped) : row.meta;
+            })(),
+          })
+          .returning({ id: schema.nodes.id });
+        if (copy) idMap.set(row.id, copy.id);
+      }
+      // Result version history travels with the copy: same version
+      // numbers, method/model/time, current version remapped to the
+      // copied row. Media blobs are shared between the two canvases.
+      for (const row of nodeRows) {
+        const copyId = idMap.get(row.id);
+        if (copyId == null) continue;
+        let currentCopyId: number | null = null;
+        for (const version of await versionsOf(ctx, row.id)) {
+          const [versionCopy] = await db
+            .insert(schema.nodeResultVersions)
+            .values({
+              nodeId: copyId,
+              versionNumber: version.versionNumber,
+              blobKey: version.blobKey,
+              contentType: version.contentType,
+              method: version.method,
+              modelName: version.modelName,
+              createdAt: version.createdAt,
+            })
+            .returning({ id: schema.nodeResultVersions.id });
+          if (versionCopy && version.id === row.currentVersionId) {
+            currentCopyId = versionCopy.id;
+          }
+        }
+        if (currentCopyId != null) {
+          await db
+            .update(schema.nodes)
+            .set({ currentVersionId: currentCopyId })
+            .where(eq(schema.nodes.id, copyId));
+        }
+      }
+      const edgeRows = (
+        await db.select().from(schema.edges).orderBy(asc(schema.edges.id))
+      ).filter((e) => !e.deletedAt);
+      for (const edge of edgeRows) {
+        const fromId = idMap.get(edge.fromId);
+        const toId = idMap.get(edge.toId);
+        if (fromId != null && toId != null) {
+          await insertEdge(ctx, fromId, toId, edge.label, edge.sortOrder);
+        }
+      }
+      // Reference groups travel with the canvas, members remapped to the
+      // copied nodes; a member whose node was already missing stays
+      // missing (same snapshot) on the copy.
+      const groupRows = (
+        await db
+          .select()
+          .from(schema.referenceGroups)
+          .where(eq(schema.referenceGroups.canvasId, args.id))
+          .orderBy(asc(schema.referenceGroups.id))
+      ).filter((g) => !g.deletedAt);
+      for (const group of groupRows) {
+        const [groupCopy] = await db
+          .insert(schema.referenceGroups)
+          .values({ canvasId: inserted.id, title: group.title })
+          .returning({ id: schema.referenceGroups.id });
+        if (!groupCopy) continue;
+        for (const member of await groupMembers(ctx, group.id)) {
+          await db.insert(schema.referenceGroupMembers).values({
+            groupId: groupCopy.id,
+            nodeId: idMap.get(member.nodeId) ?? member.nodeId,
+            sortOrder: member.sortOrder,
+            titleSnapshot: member.titleSnapshot,
+            roleSnapshot: member.roleSnapshot,
+          });
+        }
+      }
+      ctx.invalidateQueries();
+      return { id: inserted.id, title };
+    },
+  }),
+
+  deleteCanvas: defineAction({
+    description: "Permanently deletes a whole canvas with all its nodes, links, trash-held items belonging to it, and media that no other canvas uses. This is NOT undoable and does not go to the trash. The last canvas cannot be deleted.",
+    request: z.object({ id: z.number().int() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      await resolveCanvas(ctx, args.id);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select({ id: schema.canvases.id }).from(schema.canvases);
+      if (all.length <= 1) throw new Error("至少保留一张画布");
+      const nodeRows = await db
+        .select()
+        .from(schema.nodes)
+        .where(eq(schema.nodes.canvasId, args.id));
+      const nodeIds = new Set(nodeRows.map((n) => n.id));
+      const edgeRows = await db.select().from(schema.edges);
+      for (const edge of edgeRows) {
+        if (nodeIds.has(edge.fromId) || nodeIds.has(edge.toId)) {
+          await db.delete(schema.edges).where(eq(schema.edges.id, edge.id));
+        }
+      }
+      const groupRows = await db
+        .select({ id: schema.referenceGroups.id })
+        .from(schema.referenceGroups)
+        .where(eq(schema.referenceGroups.canvasId, args.id));
+      for (const group of groupRows) {
+        await db
+          .delete(schema.referenceGroupMembers)
+          .where(eq(schema.referenceGroupMembers.groupId, group.id));
+      }
+      await db
+        .delete(schema.referenceGroups)
+        .where(eq(schema.referenceGroups.canvasId, args.id));
+      const versionRows =
+        nodeRows.length > 0
+          ? await db
+              .select()
+              .from(schema.nodeResultVersions)
+              .where(
+                inArray(
+                  schema.nodeResultVersions.nodeId,
+                  nodeRows.map((n) => n.id),
+                ),
+              )
+          : [];
+      for (const version of versionRows) {
+        await db
+          .delete(schema.nodeResultVersions)
+          .where(eq(schema.nodeResultVersions.id, version.id));
+      }
+      const queueRows = await db
+        .select({ id: schema.generationQueues.id })
+        .from(schema.generationQueues)
+        .where(eq(schema.generationQueues.canvasId, args.id));
+      for (const q of queueRows) {
+        await db
+          .delete(schema.generationQueueItems)
+          .where(eq(schema.generationQueueItems.queueId, q.id));
+      }
+      await db
+        .delete(schema.generationQueues)
+        .where(eq(schema.generationQueues.canvasId, args.id));
+      await db.delete(schema.nodes).where(eq(schema.nodes.canvasId, args.id));
+      // Whole-canvas deletion is outside 删除撤销: its trash entries go too.
+      await db
+        .delete(schema.deletionRecords)
+        .where(eq(schema.deletionRecords.canvasId, args.id));
+      await db.delete(schema.canvases).where(eq(schema.canvases.id, args.id));
+      const blobKeys = new Set<string>();
+      for (const n of nodeRows) if (n.blobKey) blobKeys.add(n.blobKey);
+      for (const v of versionRows) blobKeys.add(v.blobKey);
+      for (const key of blobKeys) {
+        await deleteBlobIfUnreferenced(ctx, key);
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getCanvas: defineAction({
+    description: "Returns one saved canvas (the first one when no id is given) with its nodes, edges (in persisted link order), reference groups, and generation queues (active queues plus recent finished ones, for the batch queue panel and card badges) for rendering.",
+    request: z.object({ canvasId: z.number().int().optional() }),
+    response: z.object({
+      canvas: z.object({ id: z.number(), title: z.string(), updatedAt: z.string() }),
+      nodes: z.array(nodeOut),
+      edges: z.array(edgeOut),
+      referenceGroups: z.array(referenceGroupOut),
+      generationQueues: z.array(queueOut),
+    }),
+    async handler(ctx, args) {
+      const canvas = await resolveCanvas(ctx, args.canvasId);
+      const db = ctx.db<typeof schema>();
+      const nodeRows = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, canvas.id))
+          .orderBy(asc(schema.nodes.z), asc(schema.nodes.id))
+      ).filter((n) => !n.deletedAt);
+      const nodeIds = new Set(nodeRows.map((n) => n.id));
+      const edgeRows = (
+        await db
+          .select()
+          .from(schema.edges)
+          .orderBy(
+            asc(schema.edges.toId),
+            asc(schema.edges.sortOrder),
+            asc(schema.edges.id),
+          )
+      ).filter((e) => !e.deletedAt);
+      // Version counts / current version number per node, for the card
+      // badge （第N版 · 共M版）; the full history loads on demand.
+      const versionInfo = new Map<
+        number,
+        { count: number; currentNumber: number | null }
+      >();
+      if (nodeRows.length > 0) {
+        const versionRows = (
+          await db
+            .select({
+              id: schema.nodeResultVersions.id,
+              nodeId: schema.nodeResultVersions.nodeId,
+              versionNumber: schema.nodeResultVersions.versionNumber,
+              deletedAt: schema.nodeResultVersions.deletedAt,
+            })
+            .from(schema.nodeResultVersions)
+            .where(
+              inArray(
+                schema.nodeResultVersions.nodeId,
+                nodeRows.map((n) => n.id),
+              ),
+            )
+        ).filter((v) => !v.deletedAt);
+        const currentByNode = new Map(nodeRows.map((n) => [n.id, n.currentVersionId]));
+        for (const v of versionRows) {
+          const info = versionInfo.get(v.nodeId) ?? { count: 0, currentNumber: null };
+          info.count += 1;
+          if (currentByNode.get(v.nodeId) === v.id) info.currentNumber = v.versionNumber;
+          versionInfo.set(v.nodeId, info);
+        }
+      }
+      return {
+        canvas: {
+          id: canvas.id,
+          title: canvas.title,
+          updatedAt: canvas.updatedAt.toISOString(),
+        },
+        nodes: await Promise.all(
+          nodeRows.map((r) => toNodeOut(ctx, r, versionInfo.get(r.id))),
+        ),
+        edges: edgeRows
+          .filter((e) => nodeIds.has(e.fromId) && nodeIds.has(e.toId))
+          .map((e) => ({
+            id: e.id,
+            fromId: e.fromId,
+            toId: e.toId,
+            label: e.label,
+            sortOrder: e.sortOrder,
+          })),
+        referenceGroups: await loadReferenceGroups(ctx, canvas.id, nodeRows),
+        generationQueues: await loadQueuesForCanvas(ctx, canvas.id),
+      };
+    },
+  }),
+
+  createNode: defineAction({
+    description: "Creates a canvas node (prompt, reference, image, video segment, note, or frame) at a world position.",
+    request: z.object({
+      canvasId: z.number().int().optional(),
+      kind: kindSchema,
+      title: z.string().max(200).default(""),
+      body: z.string().max(20000).default(""),
+      x: z.number(),
+      y: z.number(),
+      w: z.number().min(120).max(2400).default(300),
+      h: z.number().min(60).max(2400).default(220),
+      meta: metaSchema.default({}),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const canvas = await resolveCanvas(ctx, args.canvasId);
+      const db = ctx.db<typeof schema>();
+      const all = await db
+        .select({ z: schema.nodes.z })
+        .from(schema.nodes)
+        .where(eq(schema.nodes.canvasId, canvas.id));
+      const maxZ = all.reduce((m, r) => Math.max(m, r.z), 0);
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          canvasId: canvas.id,
+          kind: args.kind,
+          title: args.title,
+          body: args.body,
+          x: args.x,
+          y: args.y,
+          w: args.w,
+          h: args.h,
+          z: args.kind === "frame" ? -1 : maxZ + 1,
+          // A hand-created / duplicated node never inherits a 拼接成片
+          // identity; only an actual export writes one.
+          meta: JSON.stringify(stripStitchIdentity(args.meta)),
+        })
+        .returning({ id: schema.nodes.id });
+      if (!inserted) throw new Error("创建节点失败");
+      await touchCanvas(ctx, canvas.id);
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  updateNode: defineAction({
+    description: "Updates a node's title, body, position, size, status, or meta fields.",
+    request: z.object({
+      id: z.number().int(),
+      title: z.string().max(200).optional(),
+      body: z.string().max(20000).optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      w: z.number().min(120).max(2400).optional(),
+      h: z.number().min(60).max(2400).optional(),
+      z: z.number().int().optional(),
+      status: statusSchema.optional(),
+      meta: metaSchema.optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const { id, meta, ...rest } = args;
+      // A late autosave/drag write for a just-deleted node must not
+      // mutate the trash copy (restore stays exact) or error at the user.
+      const existing = await getNodeIncludingDeleted(ctx, id);
+      if (!existing || existing.deletedAt) return { ok: true };
+      const updated = await db
+        .update(schema.nodes)
+        .set({
+          ...rest,
+          ...(meta ? { meta: JSON.stringify(meta) } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, id))
+        .returning({ canvasId: schema.nodes.canvasId });
+      if (updated[0]) await touchCanvas(ctx, updated[0].canvasId);
+      // Keep reference-group snapshots current, so if this node is later
+      // deleted the group still names it as it was last seen.
+      if (args.title != null || meta?.role != null) {
+        const fresh = await getNode(ctx, id).catch(() => null);
+        if (fresh) {
+          await db
+            .update(schema.referenceGroupMembers)
+            .set({
+              titleSnapshot: fresh.title || "参考图",
+              roleSnapshot: parseMeta(fresh.meta).role || "自由参考",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.referenceGroupMembers.nodeId, id));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteNode: defineAction({
+    description: "删除节点（可撤销）： soft-deletes a node into the trash with its then-active edges, keeping geometry, body/meta, media, current version and full version history for exact restore via the undo toast or 回收站； reference groups keep the member as missing until restored. A segment deleted while queued/running in a batch queue is settled in that queue （排队取消/生成中记失败） and restoring never re-queues it. Media is only cleaned when the trash entry is purged.",
+    request: z.object({ id: z.number().int() }),
+    response: deletionResultResponse,
+    async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
+      return withQueueLock(async () => {
+        const db = ctx.db<typeof schema>();
+        const row = await getNode(ctx, args.id);
+        const queueItemsBefore = await db
+          .select()
+          .from(schema.generationQueueItems)
+          .where(eq(schema.generationQueueItems.nodeId, args.id));
+        const wasQueued = queueItemsBefore.some((i) => i.status === "queued");
+        const wasRunning = queueItemsBefore.some((i) => i.status === "running");
+        // Queue places this node holds: settle them so the queue is never
+        // stuck waiting on a segment that no longer exists.
+        const affectedQueueIds = await settleQueueItemsForNode(ctx, args.id);
+        const edgeRows = (
+          await db
+            .select()
+            .from(schema.edges)
+            .where(
+              or(eq(schema.edges.fromId, args.id), eq(schema.edges.toId, args.id)),
+            )
+        ).filter((e) => !e.deletedAt);
+        const versionRows = await versionsOf(ctx, args.id);
+        const title = row.title || NODE_KIND_LABEL[row.kind];
+        const record = await createDeletionRecord(ctx, {
+          kind: "node",
+          canvasId: row.canvasId,
+          entityId: row.id,
+          title,
+          detail: `${NODE_KIND_LABEL[row.kind]} · ${edgeRows.length}条连线 · ${versionRows.length}版结果${row.blobKey ? " · 有媒体" : ""}`,
+          payload: {
+            edgeIds: edgeRows.map((e) => e.id),
+            incomingOrders: await snapshotIncomingOrders(
+              ctx,
+              edgeRows.map((e) => e.toId),
+            ),
+          },
+        });
+        const deletedAt = new Date();
+        for (const edge of edgeRows) {
+          await db
+            .update(schema.edges)
+            .set({ deletedAt, deletionRecordId: record.id })
+            .where(eq(schema.edges.id, edge.id));
+        }
+        await db
+          .update(schema.nodes)
+          .set({ deletedAt, deletionRecordId: record.id })
+          .where(eq(schema.nodes.id, args.id));
+        // Remaining references on each target renumber tightly （图2 becomes 图1…).
+        for (const toId of new Set(edgeRows.map((e) => e.toId))) {
+          if (toId !== args.id) await renormalizeIncoming(ctx, toId);
+        }
+        await touchCanvas(ctx, row.canvasId);
+        for (const queueId of affectedQueueIds) {
+          await advanceQueue(ctx, queueId);
+        }
+        ctx.invalidateQueries();
+        const keptParts = [
+          ...(edgeRows.length > 0 ? [`${edgeRows.length}条连线`] : []),
+          ...(versionRows.length > 0 ? [`${versionRows.length}版结果`] : []),
+        ];
+        return {
+          ok: true as const,
+          trashId: record.id,
+          title,
+          message: `已删除${NODE_KIND_LABEL[row.kind]}「${title}」，已进回收站，可撤销恢复${keptParts.length > 0 ? `（含${keptParts.join("和")}）` : ""}${wasQueued ? "；它在批量队列里的排队已取消，恢复后不会自动重新入队" : wasRunning ? "；它正在队列中生成，队列已按失败结算并继续下一段，恢复后不会自动重新入队" : row.status === "generating" ? "；它还在生成中，结果回来会保存在回收站的这个节点上，恢复后能看到" : ""}`,
+        };
+      });
+    },
+  }),
+
+  createEdge: defineAction({
+    description:
+      "Links two nodes with a label such as 锁脸, 首帧, or 接上一段. Note nodes are annotations only and cannot be linked.",
+    request: z.object({
+      fromId: z.number().int(),
+      toId: z.number().int(),
+      label: z.string().max(60).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      if (args.fromId === args.toId) throw new Error("不能把节点连到自己");
+      const from = await getNode(ctx, args.fromId);
+      const to = await getNode(ctx, args.toId);
+      if (from.canvasId !== to.canvasId) throw new Error("只能连接同一张画布上的节点");
+      if (from.kind === "note" || to.kind === "note")
+        throw new Error("便签只是注释说明，不能连线");
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.edges).where(eq(schema.edges.fromId, args.fromId));
+      const dup = existing.find((e) => e.toId === args.toId && !e.deletedAt);
+      if (dup) return { id: dup.id };
+      // A hand-made link joins the end of the target's incoming list.
+      const insertedId = await insertEdge(ctx, args.fromId, args.toId, args.label);
+      // Specifying a first frame by hand also flips the segment out of the
+      // default shot-cut continuation: drop its auto-written opening note.
+      const fromRole = parseMeta(from.meta).role;
+      if (
+        to.kind === "video" &&
+        (fromRole === "首帧" ||
+          fromRole === "尾帧" ||
+          args.label === "首帧" ||
+          args.label === "尾帧")
+      ) {
+        const toMeta = parseMeta(to.meta);
+        if (toMeta.openingState?.startsWith("镜头切换承接")) {
+          const refs = await incomingRefs(ctx, to.id);
+          const prev = refs.find((r) => r.node.kind === "video");
+          await db
+            .update(schema.nodes)
+            .set({
+              meta: JSON.stringify({
+                ...toMeta,
+                openingState: prev ? (parseMeta(prev.node.meta).endingState ?? "") : "",
+              }),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.nodes.id, to.id));
+        }
+      }
+      await touchCanvas(ctx, from.canvasId);
+      ctx.invalidateQueries();
+      return { id: insertedId };
+    },
+  }),
+
+  updateEdge: defineAction({
+    description: "Renames an edge label.",
+    request: z.object({ id: z.number().int(), label: z.string().max(60) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.edges)
+        .where(eq(schema.edges.id, args.id))
+        .limit(1);
+      if (!rows[0] || rows[0].deletedAt) return { ok: true };
+      await db.update(schema.edges).set({ label: args.label }).where(eq(schema.edges.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteEdge: defineAction({
+    description: "删除连线（可撤销）： soft-deletes a link into the trash; the target's remaining references renumber tightly, and undo/回收站 restore returns the link with its label to its original place in the 图N order. Restoring while an endpoint node is also in the trash asks to restore the node first or together, never a dangling link.",
+    request: z.object({ id: z.number().int() }),
+    response: deletionResultResponse,
+    async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
+      return withQueueLock(async () => {
+        const db = ctx.db<typeof schema>();
+        const rows = await db
+          .select()
+          .from(schema.edges)
+          .where(eq(schema.edges.id, args.id))
+          .limit(1);
+        const edge = rows[0];
+        if (!edge || edge.deletedAt) throw new Error("这条连线不存在，可能已被删除");
+        const from = await getNodeIncludingDeleted(ctx, edge.fromId);
+        const to = await getNodeIncludingDeleted(ctx, edge.toId);
+        const title = `「${from?.title || "节点"}」→「${to?.title || "节点"}」`;
+        const record = await createDeletionRecord(ctx, {
+          kind: "edge",
+          canvasId: from?.canvasId ?? to?.canvasId ?? null,
+          entityId: edge.id,
+          title,
+          detail: edge.label ? `连线 · ${edge.label}` : "连线 · 无标签",
+          payload: {
+            fromId: edge.fromId,
+            toId: edge.toId,
+            label: edge.label,
+            incomingOrders: await snapshotIncomingOrders(ctx, [edge.toId]),
+          },
+        });
+        await db
+          .update(schema.edges)
+          .set({ deletedAt: new Date(), deletionRecordId: record.id })
+          .where(eq(schema.edges.id, edge.id));
+        await renormalizeIncoming(ctx, edge.toId);
+        if (record.canvasId != null) await touchCanvas(ctx, record.canvasId);
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          trashId: record.id,
+          title,
+          message: `已删除连线${title}${edge.label ? `（${edge.label}）` : ""}，已进回收站，可撤销恢复到原顺序`,
+        };
+      });
+    },
+  }),
+
+  reorderIncomingReferences: defineAction({
+    description:
+      "Reorders the reference/image links into an image or video node to exactly the given edge order （图1、图2、图3…); the new order is persisted and is the order used by the composed prompt and every generation path. Prompt/video links into the same node keep their places.",
+    request: z.object({
+      nodeId: z.number().int(),
+      edgeIds: z.array(z.number().int()).max(24),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      order: z.array(
+        z.object({
+          edgeId: z.number(),
+          nodeId: z.number(),
+          title: z.string(),
+          role: z.string(),
+          figureIndex: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args): Promise<{
+      ok: true;
+      order: {
+        edgeId: number;
+        nodeId: number;
+        title: string;
+        role: string;
+        figureIndex: number;
+      }[];
+    }> {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "image" && node.kind !== "video")
+        throw new Error("只有图片或视频段节点能调整连入参考图顺序");
+      const refs = (await incomingRefs(ctx, node.id)).filter(
+        (r) => r.node.kind === "reference" || r.node.kind === "image",
+      );
+      const currentIds = refs.map((r) => r.edge.id);
+      const requested = [...new Set(args.edgeIds)];
+      if (
+        requested.length !== currentIds.length ||
+        requested.some((id) => !currentIds.includes(id))
+      ) {
+        throw new Error("参考图连线已经变了，刷新后再调整顺序");
+      }
+      await assignReferenceOrder(ctx, node.id, requested);
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      const byEdge = new Map(refs.map((r) => [r.edge.id, r]));
+      return {
+        ok: true,
+        order: requested.map((edgeId, i) => {
+          const r = byEdge.get(edgeId);
+          return {
+            edgeId,
+            nodeId: r?.node.id ?? 0,
+            title: r?.node.title || "参考图",
+            role: r ? refRole(r) : "自由参考",
+            figureIndex: i + 1,
+          };
+        }),
+      };
+    },
+  }),
+
+  createReferenceGroup: defineAction({
+    description:
+      "Creates a named reference group （参考图组） on one canvas from reference nodes in the given order, for one-click application to image/video nodes with consistent 图1、图2、图3 order and lock roles.",
+    request: z.object({
+      canvasId: z.number().int(),
+      title: z.string().trim().max(80).default(""),
+      memberNodeIds: z.array(z.number().int()).max(24).default([]),
+    }),
+    response: z.object({ group: referenceGroupOut }),
+    async handler(ctx, args) {
+      const canvas = await resolveCanvas(ctx, args.canvasId);
+      const group = await createReferenceGroupRow(
+        ctx,
+        canvas.id,
+        args.title,
+        args.memberNodeIds,
+      );
+      const db = ctx.db<typeof schema>();
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, canvas.id))
+      ).filter((n) => !n.deletedAt);
+      await touchCanvas(ctx, canvas.id);
+      ctx.invalidateQueries();
+      return {
+        group: await toReferenceGroupOut(
+          ctx,
+          group,
+          new Map(canvasNodes.map((n) => [n.id, n])),
+        ),
+      };
+    },
+  }),
+
+  renameReferenceGroup: defineAction({
+    description: "Renames a reference group; members and existing links are untouched.",
+    request: z.object({
+      groupId: z.number().int(),
+      title: z.string().trim().min(1, "参考图组名称不能为空").max(80),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const group = await getReferenceGroup(ctx, args.groupId);
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.referenceGroups)
+        .set({ title: args.title, updatedAt: new Date() })
+        .where(eq(schema.referenceGroups.id, args.groupId));
+      await touchCanvas(ctx, group.canvasId);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteReferenceGroup: defineAction({
+    description:
+      "删除参考图组（可撤销）： soft-deletes only the group definition and its member list into the trash; reference nodes and every existing link stay exactly as they are, and undo/回收站 restore brings the group back with members in original order.",
+    request: z.object({ groupId: z.number().int() }),
+    response: deletionResultResponse,
+    async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
+      return withQueueLock(async () => {
+        const group = await getReferenceGroup(ctx, args.groupId);
+        const members = await groupMembers(ctx, group.id);
+        const db = ctx.db<typeof schema>();
+        const record = await createDeletionRecord(ctx, {
+          kind: "reference_group",
+          canvasId: group.canvasId,
+          entityId: group.id,
+          title: group.title,
+          detail: `参考图组 · ${members.length}个成员`,
+          payload: { memberIds: members.map((m) => m.id) },
+        });
+        const deletedAt = new Date();
+        for (const member of members) {
+          await db
+            .update(schema.referenceGroupMembers)
+            .set({ deletedAt, deletionRecordId: record.id })
+            .where(eq(schema.referenceGroupMembers.id, member.id));
+        }
+        await db
+          .update(schema.referenceGroups)
+          .set({ deletedAt, deletionRecordId: record.id })
+          .where(eq(schema.referenceGroups.id, group.id));
+        await touchCanvas(ctx, group.canvasId);
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          trashId: record.id,
+          title: group.title,
+          message: `已删除参考图组「${group.title}」，已进回收站，可撤销恢复；参考图节点和已有连线都没动`,
+        };
+      });
+    },
+  }),
+
+  updateReferenceGroupMembers: defineAction({
+    description:
+      "Replaces a reference group's members with the given reference nodes in the given order (add, remove, and reorder in one save). Members whose reference node was deleted may stay listed as missing until removed here.",
+    request: z.object({
+      groupId: z.number().int(),
+      memberNodeIds: z.array(z.number().int()).max(24),
+    }),
+    response: z.object({ group: referenceGroupOut }),
+    async handler(ctx, args) {
+      const group = await getReferenceGroup(ctx, args.groupId);
+      const existing = await groupMembers(ctx, group.id);
+      const entries = await resolveGroupMemberEntries(
+        ctx,
+        group.canvasId,
+        args.memberNodeIds,
+        existing,
+      );
+      await writeGroupMembers(ctx, group.id, entries);
+      const db = ctx.db<typeof schema>();
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, group.canvasId))
+      ).filter((n) => !n.deletedAt);
+      await touchCanvas(ctx, group.canvasId);
+      ctx.invalidateQueries();
+      return {
+        group: await toReferenceGroupOut(
+          ctx,
+          { ...group, updatedAt: new Date() },
+          new Map(canvasNodes.map((n) => [n.id, n])),
+        ),
+      };
+    },
+  }),
+
+  saveReferenceGroupFromNode: defineAction({
+    description:
+      "把当前参考图存为参考图组： saves the references currently linked into an image/video node, in their current 图1、图2、图3 order, as a new named reference group on the same canvas.",
+    request: z.object({
+      nodeId: z.number().int(),
+      title: z.string().trim().min(1, "给这个参考图组起个名字").max(80),
+    }),
+    response: z.object({ group: referenceGroupOut }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "image" && node.kind !== "video")
+        throw new Error("只有图片或视频段节点能把当前参考图存为参考图组");
+      const refs = (await incomingRefs(ctx, node.id)).filter(
+        (r) => r.node.kind === "reference" || r.node.kind === "image",
+      );
+      if (refs.length === 0)
+        throw new Error("这个节点还没有连入参考图，先连好再存为参考图组");
+      const group = await createReferenceGroupRow(
+        ctx,
+        node.canvasId,
+        args.title,
+        refs.map((r) => r.node.id),
+      );
+      const db = ctx.db<typeof schema>();
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, node.canvasId))
+      ).filter((n) => !n.deletedAt);
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return {
+        group: await toReferenceGroupOut(
+          ctx,
+          group,
+          new Map(canvasNodes.map((n) => [n.id, n])),
+        ),
+      };
+    },
+  }),
+
+  applyReferenceGroup: defineAction({
+    description:
+      "套用参考图组： links a reference group's members into an image/video node in group order with each reference node's current lock role. Already-linked members are reused, never duplicated, and moved to group order; group-external first/tail frames stay in front, other group-external references stay after the group in their relative order, and members whose reference node was deleted are skipped and reported.",
+    request: z.object({
+      nodeId: z.number().int(),
+      groupId: z.number().int(),
+    }),
+    response: z.object({
+      groupTitle: z.string(),
+      applied: z.array(
+        z.object({
+          nodeId: z.number(),
+          title: z.string(),
+          role: z.string(),
+          figureIndex: z.number(),
+          created: z.boolean(),
+          hasImage: z.boolean(),
+        }),
+      ),
+      skippedMissing: z.array(
+        z.object({ nodeId: z.number(), title: z.string(), role: z.string() }),
+      ),
+      finalOrder: z.array(
+        z.object({
+          nodeId: z.number(),
+          title: z.string(),
+          role: z.string(),
+          figureIndex: z.number(),
+          source: z.enum(["frame", "group", "other"]),
+          hasImage: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "image" && node.kind !== "video")
+        throw new Error("参考图组只能套用到图片或视频段节点");
+      const group = await getReferenceGroup(ctx, args.groupId);
+      if (group.canvasId !== node.canvasId)
+        throw new Error("这个参考图组在另一张画布上，不能套用到这里");
+      const db = ctx.db<typeof schema>();
+      const members = await groupMembers(ctx, group.id);
+      if (members.length === 0)
+        throw new Error(`参考图组「${group.title}」里还没有参考图，先在管理里添加`);
+
+      const memberNodes: { member: ReferenceGroupMemberRow; node: NodeRow }[] =
+        [];
+      const skippedMissing: { nodeId: number; title: string; role: string }[] =
+        [];
+      for (const member of members) {
+        const rows = await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.id, member.nodeId))
+          .limit(1);
+        const memberNode = rows[0];
+        if (
+          !memberNode ||
+          memberNode.deletedAt ||
+          memberNode.canvasId !== node.canvasId ||
+          (memberNode.kind !== "reference" && memberNode.kind !== "image")
+        ) {
+          skippedMissing.push({
+            nodeId: member.nodeId,
+            title: member.titleSnapshot || "已删除的参考图",
+            role: member.roleSnapshot || "自由参考",
+          });
+          continue;
+        }
+        memberNodes.push({ member, node: memberNode });
+      }
+      if (memberNodes.length === 0) {
+        throw new Error(
+          `参考图组「${group.title}」里的参考图都已删除（${skippedMissing
+            .map((m) => `「${m.title}」`)
+            .join("、")}），没有可套用的，先在管理里补参考图`,
+        );
+      }
+
+      const existingRefs = (await incomingRefs(ctx, node.id)).filter(
+        (r) => r.node.kind === "reference" || r.node.kind === "image",
+      );
+      const existingByNode = new Map(existingRefs.map((r) => [r.node.id, r]));
+      const groupNodeIds = new Set(memberNodes.map((m) => m.node.id));
+      // Group-external first/tail frames keep the front; other external
+      // references keep their relative order after the group.
+      const frameRefs = existingRefs.filter(
+        (r) => !groupNodeIds.has(r.node.id) && isFirstFrameRef(r),
+      );
+      const otherRefs = existingRefs.filter(
+        (r) => !groupNodeIds.has(r.node.id) && !isFirstFrameRef(r),
+      );
+
+      type Planned = {
+        node: NodeRow;
+        role: string;
+        source: "frame" | "group" | "other";
+        edgeId: number;
+        created: boolean;
+      };
+      const planned: Planned[] = [];
+      for (const r of frameRefs) {
+        planned.push({
+          node: r.node,
+          role: refRole(r),
+          source: "frame",
+          edgeId: r.edge.id,
+          created: false,
+        });
+      }
+      for (const { node: memberNode } of memberNodes) {
+        const role = parseMeta(memberNode.meta).role || "自由参考";
+        const existing = existingByNode.get(memberNode.id);
+        if (existing) {
+          // Reuse the link (never duplicate) and refresh its label to the
+          // reference node's current role so canvas and panel agree.
+          if (existing.edge.label !== role) {
+            await db
+              .update(schema.edges)
+              .set({ label: role })
+              .where(eq(schema.edges.id, existing.edge.id));
+          }
+          planned.push({
+            node: memberNode,
+            role,
+            source: "group",
+            edgeId: existing.edge.id,
+            created: false,
+          });
+        } else {
+          const edgeId = await insertEdge(ctx, memberNode.id, node.id, role);
+          planned.push({
+            node: memberNode,
+            role,
+            source: "group",
+            edgeId,
+            created: true,
+          });
+        }
+      }
+      for (const r of otherRefs) {
+        planned.push({
+          node: r.node,
+          role: refRole(r),
+          source: "other",
+          edgeId: r.edge.id,
+          created: false,
+        });
+      }
+      await assignReferenceOrder(
+        ctx,
+        node.id,
+        planned.map((p) => p.edgeId),
+      );
+      // Specifying a first frame through a group flips the segment out of
+      // shot-cut continuation, same as linking one by hand.
+      if (
+        node.kind === "video" &&
+        planned.some((p) => p.role === "首帧" || p.role === "尾帧")
+      ) {
+        const meta = parseMeta(node.meta);
+        if (meta.openingState?.startsWith("镜头切换承接")) {
+          const refs = await incomingRefs(ctx, node.id);
+          const prev = refs.find((r) => r.node.kind === "video");
+          await db
+            .update(schema.nodes)
+            .set({
+              meta: JSON.stringify({
+                ...meta,
+                openingState: prev
+                  ? (parseMeta(prev.node.meta).endingState ?? "")
+                  : "",
+              }),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.nodes.id, node.id));
+        }
+      }
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      const hasImage = (n: NodeRow) =>
+        !!n.blobKey && !!n.contentType?.startsWith("image/");
+      return {
+        groupTitle: group.title,
+        applied: planned
+          .map((p, i) => ({ p, figureIndex: i + 1 }))
+          .filter(({ p }) => p.source === "group")
+          .map(({ p, figureIndex }) => ({
+            nodeId: p.node.id,
+            title: p.node.title || "参考图",
+            role: p.role,
+            figureIndex,
+            created: p.created,
+            hasImage: hasImage(p.node),
+          })),
+        skippedMissing,
+        finalOrder: planned.map((p, i) => ({
+          nodeId: p.node.id,
+          title: p.node.title || "参考图",
+          role: p.role,
+          figureIndex: i + 1,
+          source: p.source,
+          hasImage: hasImage(p.node),
+        })),
+      };
+    },
+  }),
+
+  uploadMedia: defineAction({
+    description: "Attaches an uploaded image or video file to a node, storing the bytes in the space's blob storage. On an image/video node (or a reference converted from one, which keeps its history) the upload is saved as a new current result version and the previous result stays restorable; on a plain reference node it replaces the reference picture as before.",
+    request: z.object({
+      nodeId: z.number().int(),
+      dataBase64: z.string().min(1).max(90_000_000),
+      mimeType: z.string().max(100),
+    }),
+    response: uploadResponse,
+    async handler(ctx, args): Promise<z.infer<typeof uploadResponse>> {
+      if (!/^(image|video)\//.test(args.mimeType)) {
+        throw new Error("只支持图片或视频文件");
+      }
+      const node = await getNode(ctx, args.nodeId);
+      if (node.status === "generating") {
+        throw new Error("这个节点正在生成中，等生成完成再上传，避免和新结果写回冲突");
+      }
+      await assertNotQueued(ctx, args.nodeId, "上传");
+      const ext = (args.mimeType.split("/")[1] ?? "bin").replace(/[^a-z0-9]/gi, "") || "bin";
+      const key = `media/node-${args.nodeId}-${Date.now()}.${ext}`;
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const keepsHistory =
+        node.kind === "image" ||
+        node.kind === "video" ||
+        (await versionsOf(ctx, node.id)).length > 0;
+      if (keepsHistory) {
+        const saved = await appendResultVersion(ctx, node.id, {
+          blobKey: key,
+          contentType: args.mimeType,
+          method: "upload",
+          modelName: "",
+        });
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          versionNumber: saved.versionNumber,
+          versionCount: saved.versionCount,
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.nodes)
+        .set({ blobKey: key, contentType: args.mimeType, status: "done", updatedAt: new Date() })
+        .where(eq(schema.nodes.id, args.nodeId));
+      if (node.blobKey && node.blobKey !== key) {
+        await deleteBlobIfUnreferenced(ctx, node.blobKey);
+      }
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  extractFrame: defineAction({
+    description:
+      "Stores a frame captured from a video node (first / current / last frame) as a new reference node beside it; a last frame is auto-linked to the next segment as its first frame when one exists.",
+    request: z.object({
+      nodeId: z.number().int(),
+      frameKind: z.enum(["first", "current", "last"]),
+      atSec: z.number().min(0).max(36000),
+      width: z.number().int().min(1).max(8192),
+      height: z.number().int().min(1).max(8192),
+      dataBase64: z.string().min(1).max(30_000_000),
+      mimeType: z.string().max(100).default("image/jpeg"),
+    }),
+    response: z.object({ id: z.number(), linkedToTitle: z.string().nullable() }),
+    async handler(ctx, args) {
+      const source = await getNode(ctx, args.nodeId);
+      if (source.kind !== "video") throw new Error("只能从视频节点取帧");
+      if (!/^image\//.test(args.mimeType)) throw new Error("取帧结果必须是图片");
+      const db = ctx.db<typeof schema>();
+      const ext = (args.mimeType.split("/")[1] ?? "jpg").replace(/[^a-z0-9]/gi, "") || "jpg";
+      const key = `media/frame-${args.nodeId}-${Date.now()}.${ext}`;
+      await ctx.blobs.put(key, Buffer.from(args.dataBase64, "base64"), {
+        contentType: args.mimeType,
+      });
+
+      const siblings = (
+        await db.select().from(schema.nodes).where(eq(schema.nodes.canvasId, source.canvasId))
+      ).filter((n) => !n.deletedAt && parseMeta(n.meta).frameOf === source.id);
+      const maxZ = siblings.reduce((m, n) => Math.max(m, n.z), source.z);
+      const role = args.frameKind === "first" ? "首帧" : args.frameKind === "last" ? "尾帧" : "自由参考";
+      const label =
+        args.frameKind === "first"
+          ? "首帧"
+          : args.frameKind === "last"
+            ? "尾帧"
+            : `当前帧 ${args.atSec.toFixed(1)}s`;
+      const w = 300;
+      const h = Math.round(Math.min(520, Math.max(230, 125 + (w * args.height) / args.width)));
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          canvasId: source.canvasId,
+          kind: "reference",
+          title: `${source.title || "视频段"} · ${label}`.slice(0, 200),
+          body:
+            `取自「${source.title || "视频段"}」第 ${args.atSec.toFixed(1)} 秒。` +
+            (args.frameKind === "last"
+              ? "这是尾帧：连到下一段作首帧，接缝状态以这一帧为准（位置、离镜头距离、镜头高度）。"
+              : args.frameKind === "first"
+                ? "这是首帧。"
+                : ""),
+          x: source.x + source.w + 70,
+          y: source.y + siblings.length * 360,
+          w,
+          h,
+          z: maxZ + 1,
+          status: "done",
+          blobKey: key,
+          contentType: args.mimeType,
+          meta: JSON.stringify({ role, frameOf: source.id, frameAtSec: args.atSec }),
+        })
+        .returning({ id: schema.nodes.id });
+      if (!inserted) throw new Error("取帧保存失败");
+
+      // A tail frame's job is to open the next segment: link it straight
+      // there when the chain already exists.
+      let linkedToTitle: string | null = null;
+      if (args.frameKind === "last") {
+        const outgoing = await db
+          .select()
+          .from(schema.edges)
+          .where(
+            and(eq(schema.edges.fromId, source.id), isNull(schema.edges.deletedAt)),
+          )
+          .orderBy(asc(schema.edges.id));
+        for (const edge of outgoing) {
+          if (edge.label !== "接上一段") continue;
+          const target = await getNode(ctx, edge.toId).catch(() => null);
+          if (target?.kind === "video") {
+            await insertEdge(ctx, inserted.id, target.id, "首帧");
+            // The tail frame turns the next segment from the default
+            // shot-cut continuation into first-frame lock; drop the
+            // auto-written shot-cut opening note (never user-edited text).
+            const targetMeta = parseMeta(target.meta);
+            if (targetMeta.openingState?.startsWith("镜头切换承接")) {
+              await db
+                .update(schema.nodes)
+                .set({
+                  meta: JSON.stringify({
+                    ...targetMeta,
+                    openingState: parseMeta(source.meta).endingState ?? "",
+                  }),
+                  updatedAt: new Date(),
+                })
+                .where(eq(schema.nodes.id, target.id));
+            }
+            linkedToTitle = target.title || "下一段";
+            break;
+          }
+        }
+      }
+      await touchCanvas(ctx, source.canvasId);
+      ctx.invalidateQueries();
+      return { id: inserted.id, linkedToTitle };
+    },
+  }),
+
+  composePrompt: defineAction({
+    description: "Assembles the full generation prompt for a node, including any linked prompt node's full text, reference-lock rules and seam states, for copying into chat.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: z.object({ text: z.string() }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      return { text: await composePrompt(ctx, node) };
+    },
+  }),
+
+  previewGeneration: defineAction({
+    description:
+      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), seam mode and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-10-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
+    request: z.object({
+      nodeId: z.number().int(),
+      draft: z
+        .object({
+          title: z.string().max(200),
+          body: z.string().max(20000),
+          meta: metaSchema,
+        })
+        .optional(),
+    }),
+    response: generationPreviewOut,
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      return buildGenerationPreview(ctx, node, args.draft);
+    },
+  }),
+
+  listImageModelPresets: defineAction({
+    description:
+      "Lists the user's saved preset image-generation models (global across canvases). API keys are never returned, only whether one is set and whether the preset is complete enough to generate with.",
+    request: z.object({}),
+    response: z.object({ presets: z.array(presetOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = (
+        await db
+          .select()
+          .from(schema.imageModelPresets)
+          .orderBy(asc(schema.imageModelPresets.id))
+      ).filter((r) => !r.deletedAt);
+      return { presets: rows.map(toPresetOut) };
+    },
+  }),
+
+  createImageModelPreset: defineAction({
+    description:
+      "Saves a new preset image-generation model (name, full endpoint URL, model name, API key, protocol). Incomplete presets can be saved as drafts but cannot generate until endpoint, model, and key are all filled in.",
+    request: z.object({
+      name: z.string().trim().max(80).default(""),
+      endpoint: z.string().trim().max(500).default(""),
+      model: z.string().trim().max(200).default(""),
+      apiKey: z.string().max(1000).optional().default(""),
+      protocol: presetProtocolSchema.default("openai-chat-completions"),
+    }),
+    response: z.object({ preset: presetOut }),
+    async handler(ctx, args) {
+      const badEndpoint = endpointError(args.endpoint);
+      if (badEndpoint) throw new Error(badEndpoint);
+      const db = ctx.db<typeof schema>();
+      const [inserted] = await db
+        .insert(schema.imageModelPresets)
+        .values({
+          name: args.name || "我的生图模型",
+          endpoint: args.endpoint,
+          model: args.model,
+          apiKey: args.apiKey.trim(),
+          protocol: args.protocol,
+        })
+        .returning();
+      if (!inserted) throw new Error("保存预设失败");
+      ctx.invalidateQueries();
+      return { preset: toPresetOut(inserted) };
+    },
+  }),
+
+  updateImageModelPreset: defineAction({
+    description:
+      "Updates a preset image-generation model. Leaving apiKey empty keeps the saved key; pass clearApiKey to remove it. The full key is never returned.",
+    request: z.object({
+      id: z.number().int(),
+      name: z.string().trim().max(80),
+      endpoint: z.string().trim().max(500),
+      model: z.string().trim().max(200),
+      apiKey: z.string().max(1000).optional(),
+      clearApiKey: z.boolean().optional(),
+      protocol: presetProtocolSchema.default("openai-chat-completions"),
+    }),
+    response: z.object({ preset: presetOut }),
+    async handler(ctx, args) {
+      const existing = await getPreset(ctx, args.id);
+      if (!existing) throw new Error("这个预设不存在，可能已被删除");
+      const badEndpoint = endpointError(args.endpoint);
+      if (badEndpoint) throw new Error(badEndpoint);
+      const apiKey = args.clearApiKey
+        ? ""
+        : args.apiKey?.trim()
+          ? args.apiKey.trim()
+          : existing.apiKey;
+      const db = ctx.db<typeof schema>();
+      const [updated] = await db
+        .update(schema.imageModelPresets)
+        .set({
+          name: args.name || "我的生图模型",
+          endpoint: args.endpoint,
+          model: args.model,
+          apiKey,
+          protocol: args.protocol,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.imageModelPresets.id, args.id))
+        .returning();
+      if (!updated) throw new Error("保存预设失败");
+      ctx.invalidateQueries();
+      return { preset: toPresetOut(updated) };
+    },
+  }),
+
+  duplicateImageModelPreset: defineAction({
+    description:
+      "Copies a preset image-generation model, including its saved API key (copied server-side only, never returned to the client).",
+    request: z.object({ id: z.number().int() }),
+    response: z.object({ preset: presetOut }),
+    async handler(ctx, args) {
+      const existing = await getPreset(ctx, args.id);
+      if (!existing) throw new Error("这个预设不存在，可能已被删除");
+      const db = ctx.db<typeof schema>();
+      const [inserted] = await db
+        .insert(schema.imageModelPresets)
+        .values({
+          name: `${existing.name || "我的生图模型"} 副本`.slice(0, 80),
+          endpoint: existing.endpoint,
+          model: existing.model,
+          apiKey: existing.apiKey,
+          protocol: existing.protocol,
+        })
+        .returning();
+      if (!inserted) throw new Error("复制预设失败");
+      ctx.invalidateQueries();
+      return { preset: toPresetOut(inserted) };
+    },
+  }),
+
+  deleteImageModelPreset: defineAction({
+    description:
+      "删除预设模型（可撤销）： soft-deletes a preset image-generation model into the trash and clears that selection from image nodes using it (they return to the built-in model); undo/回收站 restore brings the preset back and re-selects it on nodes that have not chosen another model meanwhile. The API key stays server-side and is only dropped on purge.",
+    request: z.object({ id: z.number().int() }),
+    response: deletionResultResponse,
+    async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
+      return withQueueLock(async () => {
+        const existing = await getPreset(ctx, args.id);
+        if (!existing) throw new Error("这个预设不存在，可能已被删除");
+        const db = ctx.db<typeof schema>();
+        const nodeRows = await db.select().from(schema.nodes);
+        const affected = nodeRows.filter(
+          (row) => parseMeta(row.meta).imageModelPresetId === args.id,
+        );
+        const record = await createDeletionRecord(ctx, {
+          kind: "preset",
+          canvasId: null,
+          entityId: existing.id,
+          title: existing.name || "我的生图模型",
+          detail: `预设模型 · ${existing.model || "未填模型名"}`,
+          payload: { affectedNodeIds: affected.map((n) => n.id) },
+        });
+        for (const row of affected) {
+          const meta = parseMeta(row.meta);
+          await db
+            .update(schema.nodes)
+            .set({
+              meta: JSON.stringify({ ...meta, imageModelPresetId: undefined }),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.nodes.id, row.id));
+        }
+        await db
+          .update(schema.imageModelPresets)
+          .set({ deletedAt: new Date(), deletionRecordId: record.id })
+          .where(eq(schema.imageModelPresets.id, args.id));
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          trashId: record.id,
+          title: record.title,
+          message: `已删除预设「${record.title}」，已进回收站，可撤销恢复；用它的图片节点已回到自带模型`,
+        };
+      });
+    },
+  }),
+
+  generateImage: defineAction({
+    description:
+      "文生图 (text-to-image): generates an image for an image node directly from its prompt text only, without any linked reference images, and stores it on the canvas as a new current result version (the previous result stays in version history, restorable; a failed generation adds no version). Uses the built-in model by default, or the node's selected preset image model (plain-text chat-completions content) when one is chosen. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: generationResponse,
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      const meta = parseMeta(node.meta);
+      if (node.kind === "image" && meta.imageModelPresetId != null) {
+        return generateWithPreset(ctx, node, "text");
+      }
+      const briefError = await generationBriefError(ctx, node);
+      if (briefError) return { ok: false, error: briefError };
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.nodes)
+        .set({ status: "generating", meta: JSON.stringify({ ...meta, error: undefined }), updatedAt: new Date() })
+        .where(eq(schema.nodes.id, args.nodeId));
+      ctx.invalidateQueries();
+      try {
+        const prompt = await builtInTextPrompt(ctx, node);
+        const media = await ctx.tool.generate_media(prompt, {
+          orientation: meta.orientation ?? "landscape",
+        });
+        const saved = await appendResultVersion(ctx, args.nodeId, {
+          blobKey: media.blobKey,
+          contentType: media.contentType,
+          method: "text",
+          modelName: "自带模型",
+        });
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          error: null,
+          versionNumber: saved.versionNumber,
+          versionCount: saved.versionCount,
+        };
+      } catch (e) {
+        const message = e instanceof Error ? e.message : "生成失败";
+        await db
+          .update(schema.nodes)
+          .set({
+            status: "failed",
+            meta: JSON.stringify({ ...meta, error: message }),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.nodes.id, args.nodeId));
+        ctx.invalidateQueries();
+        return { ok: false, error: message };
+      }
+    },
+  }),
+
+  requestGeneration: defineAction({
+    description:
+      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version.",
+    request: z.object({
+      nodeId: z.number().int(),
+      referenceImages: z
+        .array(
+          z.object({
+            nodeId: z.number().int(),
+            dataBase64: z.string().min(1).max(40_000_000),
+            mimeType: z.string().max(100).optional(),
+          }),
+        )
+        .max(12)
+        .optional(),
+    }),
+    response: generationResponse,
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      const meta = parseMeta(node.meta);
+      if (node.kind === "image" && meta.imageModelPresetId != null) {
+        return generateWithPreset(ctx, node, "image", args.referenceImages ?? []);
+      }
+      // A segment holding a queue place must not also start standalone:
+      // the queue launches it in chain order, and a second start would
+      // double-generate the same segment.
+      const queuedItem = await activeQueueItemForNode(ctx, node.id);
+      if (queuedItem) {
+        return {
+          ok: false,
+          error: `这一段已在批量生成队列中（${queuedItem.status === "running" ? "生成中" : "排队中"}），等队列轮到它或先取消队列，再单独生成，避免双开`,
+        };
+      }
+      if (node.status === "generating") {
+        return { ok: false, error: "这一段正在生成中，等它完成后再重新生成" };
+      }
+      return startBackgroundGeneration(ctx, node);
+    },
+  }),
+
+  completeGeneration: defineAction({
+    description:
+      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (or settles the queue as cancelled when the user cancelled while it was generating).",
+    request: z.object({
+      nodeId: z.number().int(),
+      media: z
+        .union([
+          z.string().min(1),
+          z.looseObject({
+            dataBase64: z.string().min(1),
+            mimeType: z.string().optional(),
+          }),
+        ])
+        .optional(),
+      mimeType: z.string().max(100).optional(),
+      error: z.string().max(2000).optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      return withQueueLock(async () => {
+        // A node deleted while generating keeps its result in the trash:
+        // the version is saved on the trashed node and restoring reveals
+        // it. Only a purge makes this write-back fail.
+        const node = await getNodeIncludingDeleted(ctx, args.nodeId);
+        if (!node) throw new Error("节点不存在，可能已被彻底删除");
+        const meta = parseMeta(node.meta);
+        const db = ctx.db<typeof schema>();
+        // The running queue item for this node, if this completion is
+        // the queue's current segment returning.
+        const queueItems = await db
+          .select()
+          .from(schema.generationQueueItems)
+          .where(eq(schema.generationQueueItems.nodeId, args.nodeId))
+          .orderBy(desc(schema.generationQueueItems.id));
+        const runningItem = queueItems.find((i) => i.status === "running");
+        // A duplicate completion for a segment whose queue item already
+        // settled (and which is not generating again standalone) must
+        // not append a second version or disturb the queue.
+        if (
+          !runningItem &&
+          node.status !== "generating" &&
+          !node.deletedAt &&
+          queueItems.some(
+            (i) => i.status === "done" || i.status === "failed",
+          )
+        ) {
+          return { ok: true };
+        }
+        const dataBase64 =
+          typeof args.media === "string" ? args.media : args.media?.dataBase64;
+        const mimeType =
+          args.mimeType ??
+          (typeof args.media === "object" ? args.media.mimeType : undefined) ??
+          (node.kind === "video" ? "video/mp4" : "image/png");
+        if (!dataBase64) {
+          const error = args.error ?? "生成没有返回文件";
+          await db
+            .update(schema.nodes)
+            .set({
+              status: "failed",
+              meta: JSON.stringify({ ...meta, error }),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.nodes.id, args.nodeId));
+          if (runningItem) {
+            await updateQueueItem(ctx, runningItem.id, {
+              status: "failed",
+              reason: error,
+              finishedAt: new Date(),
+            });
+            await touchQueue(ctx, runningItem.queueId);
+            // Failure does not stall the queue: advance starts the
+            // next segment (or settles a cancelling queue).
+            await advanceQueue(ctx, runningItem.queueId);
+          }
+          ctx.invalidateQueries();
+          return { ok: true };
+        }
+        const ext = (mimeType.split("/")[1] ?? "bin").replace(/[^a-z0-9]/gi, "") || "bin";
+        const key = `media/node-${args.nodeId}-${Date.now()}.${ext}`;
+        await ctx.blobs.put(key, Buffer.from(dataBase64, "base64"), { contentType: mimeType });
+        const saved = await appendResultVersion(ctx, args.nodeId, {
+          blobKey: key,
+          contentType: mimeType,
+          method: node.kind === "video" ? "video" : "image",
+          modelName: "自带模型",
+        });
+        if (runningItem) {
+          await updateQueueItem(ctx, runningItem.id, {
+            status: "done",
+            reason: "",
+            versionNumber: saved.versionNumber,
+            finishedAt: new Date(),
+          });
+          await touchQueue(ctx, runningItem.queueId);
+          await advanceQueue(ctx, runningItem.queueId);
+        }
+        ctx.invalidateQueries();
+        return { ok: true };
+      });
+    },
+  }),
+
+  previewGenerationQueue: defineAction({
+    description:
+      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-10-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons and seam notes, plus queue/skip/blocked counts. Creates nothing and starts no generation.",
+    request: z.object({
+      nodeId: z.number().int(),
+      pathNodeIds: z.array(z.number().int()).max(50).optional(),
+      includeCompleted: z.boolean().default(false),
+    }),
+    response: z.object({
+      chainKey: z.string(),
+      segments: z.array(queuePreviewSegmentOut),
+      queueCount: z.number(),
+      skipCount: z.number(),
+      blockedCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const chain = await resolveStitchChain(ctx, args.nodeId, args.pathNodeIds, "queue");
+      const results = await precheckQueueEntries(
+        ctx,
+        chainEntries(chain.segments),
+        args.includeCompleted,
+      );
+      return {
+        chainKey: chain.chainKey,
+        segments: results,
+        queueCount: results.filter((r) => r.disposition === "queue").length,
+        skipCount: results.filter((r) => r.disposition === "skip").length,
+        blockedCount: results.filter((r) => r.disposition === "blocked").length,
+      };
+    },
+  }),
+
+  startGenerationQueue: defineAction({
+    description:
+      "整链排队生成： queues a whole 接上一段 video chain for generation in chain order, one segment at a time through the same background generation as single segments (same prompt assembly, reference order/roles and seam rule; each result appends a version). Default mode queues only segments without a result plus failed ones and records existing-result segments as skipped; includeCompleted=true （全部重新生成， explicit opt-in) also re-runs segments that already have a result, appending new versions without overwriting. The precheck excludes blocked segments with reasons recorded instead of failing mid-queue. Queue state is persisted server-side and survives refresh; a segment already queued/running cannot be queued again, and a chain with an active queue cannot start another. A failed segment is recorded and the rest continue.",
+    request: z.object({
+      nodeId: z.number().int(),
+      pathNodeIds: z.array(z.number().int()).max(50).optional(),
+      includeCompleted: z.boolean().default(false),
+    }),
+    response: z.object({ queue: queueOut }),
+    async handler(ctx, args) {
+      return withQueueLock(async () => {
+        const chain = await resolveStitchChain(ctx, args.nodeId, args.pathNodeIds, "queue");
+        const db = ctx.db<typeof schema>();
+        const existing = await db
+          .select()
+          .from(schema.generationQueues)
+          .where(eq(schema.generationQueues.canvasId, chain.canvasId))
+          .orderBy(desc(schema.generationQueues.id));
+        const activeSameChain = existing.find(
+          (q) =>
+            q.chainKey === chain.chainKey &&
+            (q.status === "running" || q.status === "cancelling"),
+        );
+        if (activeSameChain) {
+          throw new Error(
+            "这条链已有批量队列在进行（排队中/生成中的段不能重复入队），等它结束或先取消队列，再重新排队",
+          );
+        }
+        const entries = chainEntries(chain.segments);
+        const results = await precheckQueueEntries(ctx, entries, args.includeCompleted);
+        const queue = await createAndStartQueue(ctx, {
+          canvasId: chain.canvasId,
+          chainKey: chain.chainKey,
+          mode: args.includeCompleted ? "all" : "missing",
+          entries,
+          results,
+        });
+        return { queue };
+      });
+    },
+  }),
+
+  cancelGenerationQueue: defineAction({
+    description:
+      "取消队列： cancels every not-yet-started segment of a batch generation queue so nothing further starts. A segment already generating cannot truly be cancelled — it finishes and saves its version, the queue shows as cancelling until it returns, then settles as cancelled. Already done/failed/skipped items keep their recorded state, and the chain can be queued again afterwards.",
+    request: z.object({ queueId: z.number().int() }),
+    response: z.object({ queue: queueOut }),
+    async handler(ctx, args) {
+      return withQueueLock(async () => {
+        const queue = await getQueue(ctx, args.queueId);
+        if (queue.status === "done" || queue.status === "cancelled") {
+          return { queue: await toQueueOut(ctx, queue) };
+        }
+        const items = await queueItemsOf(ctx, queue.id);
+        for (const item of items.filter((i) => i.status === "queued")) {
+          await updateQueueItem(ctx, item.id, {
+            status: "cancelled",
+            reason: "队列已取消，这一段没有启动",
+            finishedAt: new Date(),
+          });
+        }
+        const db = ctx.db<typeof schema>();
+        const hasRunning = items.some((i) => i.status === "running");
+        await db
+          .update(schema.generationQueues)
+          .set({
+            status: hasRunning ? "cancelling" : "cancelled",
+            finishedAt: hasRunning ? null : new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.generationQueues.id, queue.id));
+        ctx.invalidateQueries();
+        return { queue: await toQueueOut(ctx, await getQueue(ctx, queue.id)) };
+      });
+    },
+  }),
+
+  retryFailedQueue: defineAction({
+    description:
+      "只重试失败段： creates a new batch queue containing only the failed segments of an earlier queue, in their original chain order, re-running the precheck first (a segment that is now blocked is recorded as skipped with the reason instead of starting). Segments that already succeeded are not re-run. Execution is sequential like any queue, and results append versions.",
+    request: z.object({ queueId: z.number().int() }),
+    response: z.object({ queue: queueOut }),
+    async handler(ctx, args) {
+      return withQueueLock(async () => {
+        const source = await getQueue(ctx, args.queueId);
+        if (source.status === "running" || source.status === "cancelling") {
+          throw new Error("这个队列还在进行，等它结束后再只重试失败段");
+        }
+        const sourceItems = await queueItemsOf(ctx, source.id);
+        const failed = sourceItems.filter((i) => i.status === "failed");
+        if (failed.length === 0) {
+          throw new Error("这个队列没有失败的段，不需要重试");
+        }
+        const db = ctx.db<typeof schema>();
+        const chainIds = source.chainKey.split("-").map(Number);
+        const entries: QueuePrecheckEntry[] = [];
+        for (const item of failed) {
+          const rows = await db
+            .select()
+            .from(schema.nodes)
+            .where(eq(schema.nodes.id, item.nodeId))
+            .limit(1);
+          const segment = rows[0];
+          if (
+            !segment ||
+            segment.deletedAt ||
+            segment.kind !== "video" ||
+            isStitchedOutputNode(segment)
+          ) {
+            throw new Error(
+              `失败段「${item.titleSnapshot}」的节点已删除或不再是视频段，不能重试这一段；先恢复或整理画布，再整链重新排队`,
+            );
+          }
+          const prevId = chainIds[item.position - 2];
+          let prevSegment: NodeRow | null = null;
+          if (prevId != null && Number.isInteger(prevId)) {
+            const prevRows = await db
+              .select()
+              .from(schema.nodes)
+              .where(eq(schema.nodes.id, prevId))
+              .limit(1);
+            prevSegment =
+              prevRows[0] && !prevRows[0].deletedAt ? prevRows[0] : null;
+          }
+          entries.push({ segment, position: item.position, prevSegment });
+        }
+        const results = await precheckQueueEntries(ctx, entries, true);
+        const queue = await createAndStartQueue(ctx, {
+          canvasId: source.canvasId,
+          chainKey: source.chainKey,
+          mode: "retry",
+          entries,
+          results,
+        });
+        return { queue };
+      });
+    },
+  }),
+
+  listNodeVersions: defineAction({
+    description:
+      "Lists a node's saved generation-result versions, newest first, with media URL, generation time, method （文生图/图生图/视频生成/上传/已有结果/拼接导出）, model snapshot, and which one is current. Old versions are kept until deleted by hand; there is no auto-cleanup or cap.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: z.object({
+      versions: z.array(versionOut),
+      versionCount: z.number(),
+      currentVersionNumber: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      const rows = await versionsOf(ctx, args.nodeId);
+      const versions = await Promise.all(
+        [...rows].reverse().map(async (v) => ({
+          id: v.id,
+          versionNumber: v.versionNumber,
+          mediaUrl: await ctx.blobs.getUrl(v.blobKey),
+          contentType: v.contentType,
+          method: v.method,
+          modelName: v.modelName,
+          createdAt: v.createdAt.toISOString(),
+          isCurrent: v.id === node.currentVersionId,
+        })),
+      );
+      return {
+        versions,
+        versionCount: rows.length,
+        currentVersionNumber:
+          rows.find((v) => v.id === node.currentVersionId)?.versionNumber ?? null,
+      };
+    },
+  }),
+
+  restoreNodeVersion: defineAction({
+    description:
+      "设为当前： makes a saved result version the node's current version again, so the card, detail panel, frame extraction, convert-to-reference and reference feeding all use that version. Refused while the node is generating, to avoid racing the incoming result.",
+    request: z.object({ nodeId: z.number().int(), versionId: z.number().int() }),
+    response: z.object({
+      ok: z.literal(true),
+      versionNumber: z.number(),
+      versionCount: z.number(),
+    }),
+    async handler(ctx, args): Promise<{
+      ok: true;
+      versionNumber: number;
+      versionCount: number;
+    }> {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.status === "generating") {
+        throw new Error("正在生成中，等新结果保存后再恢复版本，避免和生成写回冲突");
+      }
+      await assertNotQueued(ctx, args.nodeId, "恢复版本");
+      const rows = await versionsOf(ctx, args.nodeId);
+      const version = rows.find((v) => v.id === args.versionId);
+      if (!version) throw new Error("这一版不存在，可能已被删除");
+      const db = ctx.db<typeof schema>();
+      const meta = parseMeta(node.meta);
+      await db
+        .update(schema.nodes)
+        .set({
+          blobKey: version.blobKey,
+          contentType: version.contentType,
+          currentVersionId: version.id,
+          status: "done",
+          meta: JSON.stringify({ ...meta, error: undefined }),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, args.nodeId));
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        versionNumber: version.versionNumber,
+        versionCount: rows.length,
+      };
+    },
+  }),
+
+  deleteNodeVersion: defineAction({
+    description:
+      "删除单版结果（可撤销）： soft-deletes one saved result version into the trash, keeping its media until purge; other versions and the node's links are untouched. Deleting the current version switches the node to the newest remaining version, or back to no result when none remain; undo/回收站 restore returns the version to history and, if the current version has not changed meanwhile, sets it back as current. Refused while the node is generating.",
+    request: z.object({ nodeId: z.number().int(), versionId: z.number().int() }),
+    response: z.object({
+      ok: z.literal(true),
+      deletedVersionNumber: z.number(),
+      currentVersionNumber: z.number().nullable(),
+      versionCount: z.number(),
+      trashId: z.number(),
+      title: z.string(),
+      message: z.string(),
+    }),
+    async handler(ctx, args): Promise<{
+      ok: true;
+      deletedVersionNumber: number;
+      currentVersionNumber: number | null;
+      versionCount: number;
+      trashId: number;
+      title: string;
+      message: string;
+    }> {
+      return withQueueLock(async () => {
+        const node = await getNode(ctx, args.nodeId);
+        if (node.status === "generating") {
+          throw new Error("正在生成中，等新结果保存后再删除版本，避免和生成写回冲突");
+        }
+        await assertNotQueued(ctx, args.nodeId, "删除版本");
+        const rows = await versionsOf(ctx, args.nodeId);
+        const version = rows.find((v) => v.id === args.versionId);
+        if (!version) throw new Error("这一版不存在，可能已被删除");
+        const remaining = rows.filter((v) => v.id !== version.id);
+        const wasCurrent = node.currentVersionId === version.id;
+        const next = wasCurrent ? remaining[remaining.length - 1] : undefined;
+        const nodeMeta = parseMeta(node.meta);
+        const title = `「${node.title || "节点"}」第${version.versionNumber}版`;
+        const record = await createDeletionRecord(ctx, {
+          kind: "version",
+          canvasId: node.canvasId,
+          entityId: version.id,
+          title,
+          detail: `结果版本 · 第${version.versionNumber}版${version.modelName ? ` · ${version.modelName}` : ""}${wasCurrent ? " · 删除时是当前版" : ""}`,
+          payload: {
+            nodeId: node.id,
+            versionNumber: version.versionNumber,
+            wasCurrent,
+            fallbackCurrentVersionId: wasCurrent ? (next?.id ?? null) : node.currentVersionId,
+            nodeStatusBefore: node.status,
+            nodeErrorBefore: nodeMeta.error,
+            modelResponseTextBefore: nodeMeta.modelResponseText,
+          },
+        });
+        const db = ctx.db<typeof schema>();
+        await db
+          .update(schema.nodeResultVersions)
+          .set({ deletedAt: new Date(), deletionRecordId: record.id })
+          .where(eq(schema.nodeResultVersions.id, version.id));
+        let currentVersionNumber: number | null =
+          remaining.find((v) => v.id === node.currentVersionId)?.versionNumber ?? null;
+        if (wasCurrent) {
+          if (next) {
+            await db
+              .update(schema.nodes)
+              .set({
+                blobKey: next.blobKey,
+                contentType: next.contentType,
+                currentVersionId: next.id,
+                status: "done",
+                meta: JSON.stringify({ ...nodeMeta, error: undefined }),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.nodes.id, args.nodeId));
+            currentVersionNumber = next.versionNumber;
+          } else {
+            await db
+              .update(schema.nodes)
+              .set({
+                blobKey: null,
+                contentType: null,
+                currentVersionId: null,
+                status: "draft",
+                meta: JSON.stringify({
+                  ...nodeMeta,
+                  error: undefined,
+                  modelResponseText: undefined,
+                }),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.nodes.id, args.nodeId));
+            currentVersionNumber = null;
+          }
+        }
+        await touchCanvas(ctx, node.canvasId);
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          deletedVersionNumber: version.versionNumber,
+          currentVersionNumber,
+          versionCount: remaining.length,
+          trashId: record.id,
+          title,
+          message: wasCurrent
+            ? currentVersionNumber != null
+              ? `已删除第${version.versionNumber}版并进回收站，可撤销；当前版已切到第${currentVersionNumber}版`
+              : `已删除第${version.versionNumber}版并进回收站，可撤销；这个节点已回到无结果状态`
+            : `已删除第${version.versionNumber}版并进回收站，可撤销；其余${remaining.length}版和当前版都不受影响`,
+        };
+      });
+    },
+  }),
+
+  listTrash: defineAction({
+    description:
+      "回收站： lists every soft-deleted node, edge, result version, reference group and preset model still restorable (newest first) with title, type, owning canvas and deletion time, plus whether restoring needs its endpoint/owner node restored first or together. Nothing is auto-emptied; whole-canvas deletions never appear here.",
+    request: z.object({}),
+    response: z.object({ items: z.array(trashItemOut) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const records = await db
+        .select()
+        .from(schema.deletionRecords)
+        .where(
+          and(
+            isNull(schema.deletionRecords.restoredAt),
+            isNull(schema.deletionRecords.purgedAt),
+          ),
+        )
+        .orderBy(desc(schema.deletionRecords.id));
+      const canvasRows = await db.select().from(schema.canvases);
+      const canvasTitleById = new Map(canvasRows.map((c) => [c.id, c.title]));
+      return {
+        items: await Promise.all(
+          records.map((r) => toTrashItemOut(ctx, r, canvasTitleById)),
+        ),
+      };
+    },
+  }),
+
+  restoreDeletion: defineAction({
+    description:
+      "撤销删除/从回收站恢复： restores one trash entry exactly — node geometry/body/meta/media/current+history versions and its links in original order, an edge to its original 图N place, a version to history (back as current when unchanged meanwhile), a reference group with members in order, or a preset with node selections. When an edge endpoint or version owner node is also in the trash, returns needsDependencyRestore unless restoreDependencies=true, which restores those nodes first and then the entry; never creates a dangling link.",
+    request: z.object({
+      trashId: z.number().int(),
+      restoreDependencies: z.boolean().default(false),
+    }),
+    response: restoreDeletionResponse,
+    async handler(ctx, args): Promise<RestoreDeletionResult> {
+      return withQueueLock(async () => {
+        const record = await getDeletionRecord(ctx, args.trashId);
+        if (!record) throw new Error("回收站里没有这一项，可能已经处理过了");
+        const result = await restoreDeletionRecord(
+          ctx,
+          record,
+          args.restoreDependencies,
+        );
+        ctx.invalidateQueries();
+        return result;
+      });
+    },
+  }),
+
+  purgeDeletion: defineAction({
+    description:
+      "彻底删除回收站一项： permanently hard-deletes a trash entry — for a node also its links and every result version (individually trashed links/versions of it are settled as purged) — and only then cleans media files nothing else references. Irreversible; the entry can no longer be restored.",
+    request: z.object({ trashId: z.number().int() }),
+    response: z.object({
+      ok: z.literal(true),
+      trashId: z.number(),
+      kind: z.enum(["node", "edge", "version", "reference_group", "preset"]),
+      canvasId: z.number().nullable(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      return withQueueLock(async () => {
+        const record = await getDeletionRecord(ctx, args.trashId);
+        if (!record) throw new Error("回收站里没有这一项，可能已经处理过了");
+        const { message, advanceQueueIds } = await purgeDeletionRecord(ctx, record);
+        for (const queueId of advanceQueueIds) {
+          await advanceQueue(ctx, queueId);
+        }
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          trashId: record.id,
+          kind: record.kind,
+          canvasId: record.canvasId,
+          message,
+        };
+      });
+    },
+  }),
+
+  createImageFromReference: defineAction({
+    description:
+      "以此图新建图片节点： creates a new image node beside a reference node and auto-links the reference into it with its lock role, ready for the user to write a prompt and run 图生图 (image-to-image); the reference node itself is untouched.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: z.object({
+      id: z.number(),
+      sourceTitle: z.string(),
+      role: z.string(),
+    }),
+    async handler(ctx, args) {
+      const source = await getNode(ctx, args.nodeId);
+      if (source.kind !== "reference")
+        throw new Error("只能从参考图节点以此图新建图片节点");
+      if (!source.blobKey || !source.contentType?.startsWith("image/"))
+        throw new Error("这张参考图还没上传图片，先上传再以此图新建图片节点");
+      const role = parseMeta(source.meta).role || "自由参考";
+      const db = ctx.db<typeof schema>();
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, source.canvasId))
+      ).filter((n) => !n.deletedAt);
+      const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+
+      // Place the new image node to the right of the reference, stepping
+      // down/up and then into further columns until the spot is free, so
+      // repeated derivations don't stack on top of each other or of the
+      // nodes already chained to the right. Group frames don't block:
+      // landing inside the same frame is fine.
+      const w = 340;
+      // Tall enough for the card's bottom generate buttons + preview.
+      const h = 360;
+      const blockers = canvasNodes.filter((n) => n.kind !== "frame");
+      const overlaps = (x: number, y: number) =>
+        blockers.some(
+          (n) =>
+            x < n.x + n.w + 24 && x + w + 24 > n.x && y < n.y + n.h + 24 && y + h + 24 > n.y,
+        );
+      let px = source.x + source.w + 90;
+      let py = source.y;
+      placement: for (let col = 0; col < 4; col++) {
+        for (const dy of [0, 400, -400, 800, -800, 1200, -1200, 1600]) {
+          const cx = source.x + source.w + 90 + col * 430;
+          const cy = source.y + dy;
+          if (!overlaps(cx, cy)) {
+            px = cx;
+            py = cy;
+            break placement;
+          }
+        }
+      }
+
+      // Follow the reference card's aspect for the new image's orientation;
+      // the user can switch 横图/竖图/方图 in the panel before generating.
+      const orientation =
+        source.h >= source.w * 1.2
+          ? "portrait"
+          : source.w >= source.h * 1.2
+            ? "landscape"
+            : "square";
+      const sourceTitle = source.title || "参考图";
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          canvasId: source.canvasId,
+          kind: "image",
+          title: `${sourceTitle} · 新图`.slice(0, 200),
+          body: "",
+          x: px,
+          y: py,
+          w,
+          h,
+          z: maxZ + 1,
+          meta: JSON.stringify({ orientation }),
+        })
+        .returning({ id: schema.nodes.id });
+      if (!inserted) throw new Error("创建新图片节点失败");
+      await insertEdge(ctx, source.id, inserted.id, role);
+      await touchCanvas(ctx, source.canvasId);
+      ctx.invalidateQueries();
+      return { id: inserted.id, sourceTitle, role };
+    },
+  }),
+
+  convertImageToReference: defineAction({
+    description:
+      "转为参考图： turns an image node that already has a picture (generated or uploaded) into a reference node in place, keeping its current-version picture, its whole result version history, title, text, position, and links, so it gains a lock-role selector （锁脸/锁服装/锁背景/首帧/尾帧/自由参考） for feeding later image or video generation; restoring another version afterwards changes the picture it feeds downstream.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: z.object({ id: z.number(), title: z.string(), role: z.string() }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind === "reference")
+        throw new Error("这已经是参考图节点了，直接在面板里选锁定职责");
+      if (node.kind !== "image")
+        throw new Error("只有图片节点能转为参考图");
+      if (node.status === "generating")
+        throw new Error("这张图还在生成中，等它好了再转为参考图");
+      if (!node.blobKey || !node.contentType?.startsWith("image/"))
+        throw new Error("这个图片节点还没有图，先文生图/图生图生成一张，再转为参考图");
+      const meta = parseMeta(node.meta);
+      const role = meta.role || "自由参考";
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.nodes)
+        .set({
+          kind: "reference",
+          // The picture is now an input to lock from, not a generation
+          // target: drop the image-only orientation, keep everything else
+          // (the prompt text stays as this reference's description).
+          meta: JSON.stringify({
+            ...meta,
+            role,
+            orientation: undefined,
+            imageModelPresetId: undefined,
+          }),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, node.id));
+      // Links this node already feeds downstream keep working; generic
+      // 「参考」 labels become the lock role so the canvas reads correctly.
+      // Specific labels the user set （首帧 etc.) are left alone.
+      const outgoing = await db
+        .select()
+        .from(schema.edges)
+        .where(
+          and(eq(schema.edges.fromId, node.id), isNull(schema.edges.deletedAt)),
+        );
+      for (const edge of outgoing) {
+        if (edge.label === "" || edge.label === "参考") {
+          await db
+            .update(schema.edges)
+            .set({ label: role })
+            .where(eq(schema.edges.id, edge.id));
+        }
+      }
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      await db
+        .update(schema.referenceGroupMembers)
+        .set({
+          titleSnapshot: node.title || "参考图",
+          roleSnapshot: role,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.referenceGroupMembers.nodeId, node.id));
+      return { id: node.id, title: node.title || "参考图", role };
+    },
+  }),
+
+  createNextSegment: defineAction({
+    description:
+      "Creates the next video segment after this one, copying the prompt skeleton and reference links. If this segment's tail frame was extracted it becomes the next segment's first frame (no cut); otherwise the next segment defaults to shot-cut continuation （镜头切换承接）. With splitOverlong, an over-10-second brief is split: this segment is scoped to the first 10 seconds and the new segment carries the remainder.",
+    request: z.object({
+      nodeId: z.number().int(),
+      splitOverlong: z.boolean().optional(),
+      detectedSeconds: z.number().min(10).max(3600).optional(),
+    }),
+    response: z.object({
+      id: z.number(),
+      seamMode: z.enum(["first-frame", "shot-cut"]),
+      splitOverlong: z.boolean(),
+      nextDurationSec: z.number(),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      const meta = parseMeta(node.meta);
+      const db = ctx.db<typeof schema>();
+      // Decide the seam before creating: an already-extracted tail frame
+      // specifies the next first frame; without one, shot-cut is default.
+      const canvasNodesBefore = await db
+        .select()
+        .from(schema.nodes)
+        .where(eq(schema.nodes.canvasId, node.canvasId))
+        .orderBy(asc(schema.nodes.id));
+      const tailFrame = canvasNodesBefore
+        .filter((n) => {
+          const m = parseMeta(n.meta);
+          return !n.deletedAt && m.frameOf === node.id && m.role === "尾帧";
+        })
+        .at(-1);
+      const seamMode: "first-frame" | "shot-cut" = tailFrame ? "first-frame" : "shot-cut";
+      const openingState =
+        seamMode === "first-frame"
+          ? (meta.endingState ?? "")
+          : meta.endingState
+            ? `镜头切换承接：上一段结尾是「${meta.endingState}」。切到新镜头、新构图继续，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。`
+            : "镜头切换承接：切到新镜头、新构图继续上一段的叙事，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。";
+      // Over-10-second split: this segment keeps only the first 10 seconds
+      // of the brief (splitScope records that, so the reminder does not
+      // fire again on the full-length original text), and the new segment
+      // carries the remainder. If the brief runs past 20 seconds the new
+      // segment gets no scope yet, so it reminds again and can be split
+      // once more.
+      const splitOverlong = args.splitOverlong === true;
+      const detectedSeconds = args.detectedSeconds ?? meta.durationSec ?? 20;
+      const nextDurationSec = splitOverlong
+        ? Math.min(10, Math.max(1, detectedSeconds - 10 || 10))
+        : Math.min(meta.durationSec ?? 10, 10);
+      const formatSec = (n: number) =>
+        Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+      if (splitOverlong) {
+        await db
+          .update(schema.nodes)
+          .set({
+            meta: JSON.stringify({
+              ...meta,
+              durationSec: 10,
+              splitScope: "完整原稿的0-10秒",
+            }),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.nodes.id, node.id));
+      }
+      const all = await db
+        .select({ z: schema.nodes.z })
+        .from(schema.nodes)
+        .where(eq(schema.nodes.canvasId, node.canvasId));
+      const maxZ = all.reduce((m, r) => Math.max(m, r.z), 0);
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          canvasId: node.canvasId,
+          kind: "video",
+          title: nextSegmentTitle(node.title),
+          body: node.body,
+          x: node.x + node.w + 90,
+          y: node.y,
+          w: node.w,
+          h: node.h,
+          z: maxZ + 1,
+          meta: JSON.stringify({
+            // The next segment is a segment, never a 拼接成片, even when
+            // it was created from the output node.
+            ...stripStitchIdentity(meta),
+            durationSec: nextDurationSec,
+            dialogue: undefined,
+            openingState,
+            endingState: "",
+            splitScope:
+              splitOverlong && detectedSeconds <= 20
+                ? `完整原稿的10-${formatSec(detectedSeconds)}秒（本段内按0-${formatSec(nextDurationSec)}秒演）`
+                : undefined,
+            error: undefined,
+          }),
+        })
+        .returning({ id: schema.nodes.id });
+      if (!inserted) throw new Error("创建下一段失败");
+      // Carry the same reference links, in the same order — except this
+      // segment's own first/tail frame, which belonged to its opening and
+      // must not silently become the next segment's specified first frame.
+      const refs = await incomingRefs(ctx, node.id);
+      for (const r of refs) {
+        // A linked prompt node is this segment's brief skeleton; carry the
+        // link so the next segment generates from the same prompt too.
+        if (r.node.kind === "prompt") {
+          await insertEdge(ctx, r.node.id, inserted.id, "提示词");
+          continue;
+        }
+        if (r.node.kind !== "reference" && r.node.kind !== "image") continue;
+        const role = refRole(r);
+        if (role === "首帧" || role === "尾帧") continue;
+        await insertEdge(
+          ctx,
+          r.node.id,
+          inserted.id,
+          r.edge.label === "首帧" || r.edge.label === "尾帧" ? role : r.edge.label,
+        );
+      }
+      await insertEdge(ctx, node.id, inserted.id, "接上一段");
+      if (tailFrame) {
+        await insertEdge(ctx, tailFrame.id, inserted.id, "首帧");
+      }
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return { id: inserted.id, seamMode, splitOverlong, nextDurationSec };
+    },
+  }),
+
+  planSmartStoryboard: defineAction({
+    description:
+      "智能分镜拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-10-second video brief — node body plus linked prompt nodes, meta dialogue/sound/prohibitions, reference order and lock roles — into standalone segment prompts of at most about 10 seconds each, hologram-style: cuts on action pauses, full skeleton and shared anchors repeated every segment, shot-cut continuation （镜头切换承接） by default and first-frame lock only where a first/tail frame is specified. Returns a preview plan for the user to confirm, or an error with no nodes created; never uses preset image models.",
+    request: z.object({
+      nodeId: z.number().int(),
+      detectedSeconds: z.number().min(10).max(3600).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      plan: storyboardPlanSchema.nullable(),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "video") {
+        return { ok: false, error: "智能分镜只能用在视频段节点上。", plan: null };
+      }
+      const briefError = await generationBriefError(ctx, node);
+      if (briefError) return { ok: false, error: briefError, plan: null };
+      const source = await gatherStoryboardSource(ctx, node, args.detectedSeconds);
+      if (source.expectedSeconds <= 10) {
+        return {
+          ok: false,
+          error:
+            "没检测到超过10秒的原稿时长。把总时长写进标题、提示词或时长设置（如20秒）再智能分镜，或直接生成这一段。",
+          plan: null,
+        };
+      }
+      const prompt = buildStoryboardPrompt(node, source);
+      const system =
+        "你是一位视频分镜导演，专门把长视频原稿拆成每段约10秒、能独立生成的分镜提示词。你只按原稿拆分改写：切点落在动作停顿、叙事转折、时间跳跃或台词说完处；每段重复完整骨架与共享视觉锚点；没指定首帧时后段用镜头切换承接。台词逐字保留，不新增剧情、人物或元素。";
+      let lastErrors: string[] = [];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let raw: InferenceSegment[];
+        try {
+          const result = await ctx.inference.complete(
+            attempt === 0
+              ? prompt
+              : [
+                  prompt,
+                  "",
+                  `上一版拆分没通过校验：${lastErrors.join("；")}。请修正这些问题后重新给出完整拆分，其余规则不变。`,
+                ].join("\n"),
+            { schema: inferenceStoryboardSchema, system, timeout_secs: 240 },
+          );
+          raw = result.segments;
+        } catch (e) {
+          const detail = e instanceof Error ? e.message : "文本模型没有返回结果";
+          return {
+            ok: false,
+            error: `智能分镜没成功：${detail.slice(0, 400)}。没有建任何节点，可以重试，或改用机械一键拆段。`,
+            plan: null,
+          };
+        }
+        lastErrors = validateStoryboardSegments(
+          raw,
+          source.expectedSeconds,
+          source.requiredDialogue,
+        );
+        if (lastErrors.length === 0) {
+          const segments = finalizeStoryboardSegments(raw, node, source);
+          return {
+            ok: true,
+            error: null,
+            plan: {
+              sourceTitle: node.title,
+              totalDurationSec: segments.reduce((sum, s) => sum + s.durationSec, 0),
+              segments,
+            },
+          };
+        }
+      }
+      return {
+        ok: false,
+        error: `智能分镜的拆分结果没通过校验：${lastErrors.join("；")}。没有建任何节点，可以重试，或改用机械一键拆段。`,
+        plan: null,
+      };
+    },
+  }),
+
+  applySmartStoryboard: defineAction({
+    description:
+      "落画布 for a confirmed 智能分镜 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node so generation never re-joins the full brief), chained with 接上一段, reference links copied in original order and roles to every segment except first/tail-frame references which go only to the first segment. Validates the plan again before writing and creates nothing when it fails.",
+    request: z.object({
+      nodeId: z.number().int(),
+      totalDurationSec: z.number().min(1).max(3600),
+      segments: z.array(storyboardSegmentSchema).min(2).max(12),
+    }),
+    response: z.object({ ids: z.array(z.number()), firstId: z.number() }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "video") throw new Error("智能分镜只能用在视频段节点上");
+      const source = await gatherStoryboardSource(ctx, node, args.totalDurationSec);
+      const errors = validateStoryboardSegments(
+        args.segments,
+        args.totalDurationSec,
+        source.requiredDialogue,
+      );
+      if (errors.length) {
+        throw new Error(`智能分镜方案没通过校验：${errors.join("；")}。没有建任何节点。`);
+      }
+      // Re-derive titles, ranges and seams server-side so what lands on
+      // the canvas is exactly the validated plan shape.
+      const segments = finalizeStoryboardSegments(
+        args.segments.map((s) => ({
+          shortTitle: s.title.split("·").at(-1)?.trim() ?? "",
+          durationSec: s.durationSec,
+          cutReason: s.cutReason,
+          prompt: s.prompt,
+          openingState: s.openingState,
+          endingState: s.endingState,
+          dialogue: s.dialogue,
+        })),
+        node,
+        source,
+      );
+      const db = ctx.db<typeof schema>();
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, node.canvasId))
+      ).filter((n) => !n.deletedAt);
+      const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+      const rects = canvasNodes.map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h }));
+      const overlaps = (x: number, y: number) =>
+        rects.some(
+          (r) => x < r.x + r.w + 24 && x + node.w + 24 > r.x && y < r.y + r.h + 24 && y + node.h + 24 > r.y,
+        );
+      const findSpot = (index: number) => {
+        const baseX = node.x + node.w + 90;
+        for (let row = 0; row < 40; row++) {
+          const y = node.y + row * (node.h + 60);
+          const x = baseX + index * (node.w + 90);
+          if (!overlaps(x, y)) return { x, y };
+        }
+        for (let col = 0; col < 40; col++) {
+          const x = baseX + (index + col) * (node.w + 90);
+          if (!overlaps(x, node.y)) return { x, y: node.y };
+        }
+        return { x: baseX + index * (node.w + 90), y: node.y + 40 * (node.h + 60) };
+      };
+      const sourceMeta = parseMeta(node.meta);
+      const createdIds: number[] = [];
+      try {
+        for (const [i, seg] of segments.entries()) {
+          const spot = findSpot(i);
+          rects.push({ x: spot.x, y: spot.y, w: node.w, h: node.h });
+          const [inserted] = await db
+            .insert(schema.nodes)
+            .values({
+              canvasId: node.canvasId,
+              kind: "video",
+              title: seg.title,
+              body: seg.prompt,
+              x: spot.x,
+              y: spot.y,
+              w: node.w,
+              h: node.h,
+              z: maxZ + 1 + i,
+              meta: JSON.stringify({
+                orientation: sourceMeta.orientation,
+                durationSec: Math.min(10, seg.durationSec),
+                openingState:
+                  seg.seamMode === "shot-cut"
+                    ? `镜头切换承接：${seg.openingState}`
+                    : seg.openingState,
+                endingState: seg.endingState,
+                splitScope: `智能分镜第${i + 1}/${segments.length}段（原稿${fmtStoryboardSec(seg.startSec)}-${fmtStoryboardSec(seg.endSec)}秒，${seg.seamLabel}）`,
+              } satisfies Meta),
+            })
+            .returning({ id: schema.nodes.id });
+          if (!inserted) throw new Error("创建分镜段失败");
+          createdIds.push(inserted.id);
+        }
+        // Reference links in original order and roles; first/tail-frame
+        // references belong to the first segment only. The original
+        // prompt node is deliberately not linked: each segment prompt is
+        // already standalone.
+        for (const [i, segId] of createdIds.entries()) {
+          for (const r of source.mediaRefs) {
+            if (i > 0 && isFirstFrameRef(r)) continue;
+            await insertEdge(ctx, r.node.id, segId, r.edge.label);
+          }
+          const prevId =
+            i === 0 ? source.prevSegment?.node.id : createdIds[i - 1];
+          if (prevId != null) {
+            await insertEdge(ctx, prevId, segId, "接上一段");
+          }
+        }
+      } catch (e) {
+        // No half-built storyboard: remove anything this call created.
+        for (const id of createdIds) {
+          await db
+            .delete(schema.edges)
+            .where(or(eq(schema.edges.fromId, id), eq(schema.edges.toId, id)))
+            .catch(() => undefined);
+          await db.delete(schema.nodes).where(eq(schema.nodes.id, id)).catch(() => undefined);
+        }
+        throw e;
+      }
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return { ids: createdIds, firstId: createdIds[0] ?? node.id };
+    },
+  }),
+
+  exportStitchedVideo: defineAction({
+    description:
+      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), hard-cut stitches each segment's current version into one H.264/AAC MP4 via host ffmpeg, and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Returns the download URL and file name; failure creates no half-finished node.",
+    request: z.object({
+      nodeId: z.number().int(),
+      pathNodeIds: z.array(z.number().int()).max(50).optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      outputNodeId: z.number(),
+      outputTitle: z.string(),
+      mediaUrl: z.string(),
+      fileName: z.string(),
+      durationSec: z.number(),
+      width: z.number(),
+      height: z.number(),
+      fps: z.number(),
+      segmentCount: z.number(),
+      versionNumber: z.number(),
+      versionCount: z.number(),
+      reusedExistingOutput: z.boolean(),
+      segments: z.array(
+        z.object({
+          nodeId: z.number(),
+          title: z.string(),
+          versionNumber: z.number().nullable(),
+          durationSec: z.number(),
+        }),
+      ),
+    }),
+    privileged: [privileged.stitchVideos],
+    async handler(ctx, args): Promise<{
+      ok: true;
+      outputNodeId: number;
+      outputTitle: string;
+      mediaUrl: string;
+      fileName: string;
+      durationSec: number;
+      width: number;
+      height: number;
+      fps: number;
+      segmentCount: number;
+      versionNumber: number;
+      versionCount: number;
+      reusedExistingOutput: boolean;
+      segments: {
+        nodeId: number;
+        title: string;
+        versionNumber: number | null;
+        durationSec: number;
+      }[];
+    }> {
+      const chain = await resolveStitchChain(ctx, args.nodeId, args.pathNodeIds);
+      const results = await Promise.all(
+        chain.segments.map((node) => currentVideoResult(ctx, node)),
+      );
+      const blockers: string[] = [];
+      chain.segments.forEach((node, i) => {
+        const label = `第${i + 1}段「${node.title || "未命名视频段"}」`;
+        const result = results[i];
+        if (node.status === "generating") {
+          blockers.push(`${label}正在生成中`);
+        } else if (!result?.blobKey) {
+          blockers.push(
+            node.status === "failed"
+              ? `${label}生成失败、还没有当前结果`
+              : `${label}还没有生成（无当前结果）`,
+          );
+        } else if (!result.contentType?.startsWith("video/")) {
+          blockers.push(`${label}的当前结果不是视频文件`);
+        }
+      });
+      if (blockers.length > 0) {
+        throw new Error(
+          `还不能拼接：${blockers.join("；")}。补齐或等生成完成后再导出，不会拼出缺段的成片；没有拼接，也没有建节点。`,
+        );
+      }
+
+      const lockKey = `${chain.canvasId}:${chain.chainKey}`;
+      if (stitchInFlight.has(lockKey)) {
+        throw new Error("这条链正在拼接中，等这次完成再导出");
+      }
+      stitchInFlight.add(lockKey);
+      try {
+        let stitched: PrivilegedResponse<typeof privileged.stitchVideos>;
+        try {
+          stitched = await ctx.executePrivileged(privileged.stitchVideos, {
+            spaceDir: ctx.spaceDir,
+            segments: chain.segments.map((node, i) => ({
+              blobKey: results[i]?.blobKey as string,
+              title: node.title || `第${i + 1}段`,
+            })),
+          });
+        } catch (error) {
+          const message = (
+            error instanceof Error ? error.message : "拼接服务没有返回结果"
+          ).replace(/。$/, "");
+          throw new Error(
+            message.includes("逐段下载")
+              ? message
+              : `拼接失败：${message}。没有建半成品节点，原段不受影响；可以先在拼接区逐段下载原文件手动拼接。`,
+          );
+        }
+
+        const head = chain.segments[0] as NodeRow;
+        const fileName = stitchFileName(
+          head.title || "视频",
+          stitched.durationSec,
+        );
+        const segmentSnapshots = chain.segments.map((node, i) => ({
+          nodeId: node.id,
+          title: (node.title || `第${i + 1}段`).slice(0, 200),
+          versionNumber: results[i]?.versionNumber ?? null,
+          durationSec: stitched.segments[i]?.durationSec ?? 0,
+        }));
+        const composition =
+          `由 ${chain.segments.length} 段当前版按链顺序硬切拼接（无转场、不改内容）：\n` +
+          segmentSnapshots
+            .map(
+              (s, i) =>
+                `${i + 1}. 「${s.title}」${
+                  s.versionNumber != null ? `第${s.versionNumber}版` : "当前版"
+                } · ${s.durationSec.toFixed(1)}秒`,
+            )
+            .join("\n") +
+          `\n成片 ${stitched.width}×${stitched.height} · ${stitched.fps}fps · H.264/AAC · 总时长 ${stitched.durationSec.toFixed(1)}秒。重新拼接同一条链会给这个节点新增一版，旧成片保留在版本历史里。`;
+        const metaPatch: Partial<Meta> = {
+          isStitchedOutput: true,
+          stitchChainKey: chain.chainKey,
+          stitchedFrom: segmentSnapshots,
+          stitchWidth: stitched.width,
+          stitchHeight: stitched.height,
+          stitchFps: stitched.fps,
+          stitchFileName: fileName,
+          durationSec: Math.min(3600, Math.max(0.1, stitched.durationSec)),
+          orientation:
+            stitched.width > stitched.height
+              ? "landscape"
+              : stitched.width < stitched.height
+                ? "portrait"
+                : "square",
+          splitScope: undefined,
+        };
+
+        const blobKey = `media/stitch-${chain.chainKey}-${Date.now()}.mp4`;
+        await ctx.blobs.put(
+          blobKey,
+          Buffer.from(stitched.dataBase64, "base64"),
+          { contentType: "video/mp4" },
+        );
+
+        const db = ctx.db<typeof schema>();
+        const canvasNodes = (
+          await db
+            .select()
+            .from(schema.nodes)
+            .where(eq(schema.nodes.canvasId, chain.canvasId))
+            .orderBy(asc(schema.nodes.id))
+        ).filter((n) => !n.deletedAt);
+        const existingOutput = canvasNodes
+          .filter((n) => {
+            const m = parseMeta(n.meta);
+            return (
+              n.kind === "video" &&
+              m.isStitchedOutput === true &&
+              m.stitchChainKey === chain.chainKey
+            );
+          })
+          .sort(
+            (a, b) =>
+              b.updatedAt.getTime() - a.updatedAt.getTime() || b.id - a.id,
+          )[0];
+
+        let outputNodeId: number;
+        let outputTitle: string;
+        let saved: { versionNumber: number; versionCount: number };
+        if (existingOutput) {
+          if (existingOutput.status === "generating") {
+            await deleteBlobIfUnreferenced(ctx, blobKey);
+            throw new Error("已有成片节点正在生成中，等它完成再重新拼接");
+          }
+          outputNodeId = existingOutput.id;
+          outputTitle =
+            existingOutput.title ||
+            `${head.title || "视频"} · 拼接成片`.slice(0, 200);
+          try {
+            saved = await appendResultVersion(ctx, existingOutput.id, {
+              blobKey,
+              contentType: "video/mp4",
+              method: "stitch",
+              modelName: `硬切拼接 · ${chain.segments.length}段`,
+              metaPatch,
+            });
+          } catch (error) {
+            await deleteBlobIfUnreferenced(ctx, blobKey);
+            throw error;
+          }
+          await db
+            .update(schema.nodes)
+            .set({ title: outputTitle, body: composition, updatedAt: new Date() })
+            .where(eq(schema.nodes.id, existingOutput.id));
+        } else {
+          // Beside the chain, in a free spot; deliberately NOT linked
+          // with 接上一段, so it is never read back as a segment.
+          const w = 340;
+          const h =
+            stitched.width > stitched.height
+              ? 400
+              : stitched.width < stitched.height
+                ? 560
+                : 460;
+          const rects = canvasNodes.map((n) => ({
+            x: n.x,
+            y: n.y,
+            w: n.w,
+            h: n.h,
+          }));
+          const overlaps = (x: number, y: number) =>
+            rects.some(
+              (r) =>
+                x < r.x + r.w + 24 &&
+                x + w + 24 > r.x &&
+                y < r.y + r.h + 24 &&
+                y + h + 24 > r.y,
+            );
+          const baseX =
+            Math.max(...chain.segments.map((n) => n.x + n.w)) + 90;
+          let spot = { x: baseX, y: head.y };
+          outer: for (let col = 0; col < 12; col++) {
+            for (let row = 0; row < 24; row++) {
+              const x = baseX + col * (w + 90);
+              const y = head.y + row * (h + 60);
+              if (!overlaps(x, y)) {
+                spot = { x, y };
+                break outer;
+              }
+            }
+          }
+          outputTitle = `${head.title || "视频"} · 拼接成片`.slice(0, 200);
+          const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+          const [inserted] = await db
+            .insert(schema.nodes)
+            .values({
+              canvasId: chain.canvasId,
+              kind: "video",
+              title: outputTitle,
+              body: composition,
+              x: spot.x,
+              y: spot.y,
+              w,
+              h,
+              z: maxZ + 1,
+              status: "draft",
+              meta: JSON.stringify(metaPatch),
+            })
+            .returning({ id: schema.nodes.id });
+          if (!inserted) {
+            await deleteBlobIfUnreferenced(ctx, blobKey);
+            throw new Error("拼接成片保存失败，没有建半成品节点");
+          }
+          outputNodeId = inserted.id;
+          try {
+            saved = await appendResultVersion(ctx, inserted.id, {
+              blobKey,
+              contentType: "video/mp4",
+              method: "stitch",
+              modelName: `硬切拼接 · ${chain.segments.length}段`,
+              metaPatch,
+            });
+          } catch (error) {
+            await db
+              .delete(schema.nodes)
+              .where(eq(schema.nodes.id, inserted.id))
+              .catch(() => undefined);
+            await deleteBlobIfUnreferenced(ctx, blobKey);
+            throw error;
+          }
+        }
+
+        await touchCanvas(ctx, chain.canvasId);
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          outputNodeId,
+          outputTitle,
+          mediaUrl: await ctx.blobs.getUrl(blobKey),
+          fileName,
+          durationSec: stitched.durationSec,
+          width: stitched.width,
+          height: stitched.height,
+          fps: stitched.fps,
+          segmentCount: chain.segments.length,
+          versionNumber: saved.versionNumber,
+          versionCount: saved.versionCount,
+          reusedExistingOutput: !!existingOutput,
+          segments: segmentSnapshots,
+        };
+      } finally {
+        stitchInFlight.delete(lockKey);
+      }
+    },
+  }),
+
+  seedStarterCanvas: defineAction({
+    description:
+      "Loads a generic starter workflow onto an empty canvas: a prompt node, ordered reference placeholders with lock roles, an image node, and two linked video segments.",
+    request: z.object({ canvasId: z.number().int().optional() }),
+    response: z.object({ seeded: z.boolean() }),
+    async handler(ctx, args) {
+      const canvas = await resolveCanvas(ctx, args.canvasId);
+      const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select({ id: schema.nodes.id, deletedAt: schema.nodes.deletedAt })
+        .from(schema.nodes)
+        .where(eq(schema.nodes.canvasId, canvas.id));
+      if (existing.some((n) => !n.deletedAt)) return { seeded: false };
+
+      const insert = async (
+        kind: NodeRow["kind"],
+        title: string,
+        body: string,
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        meta: Meta = {},
+      ): Promise<number> => {
+        const [row] = await db
+          .insert(schema.nodes)
+          .values({
+            canvasId: canvas.id,
+            kind,
+            title,
+            body,
+            x,
+            y,
+            w,
+            h,
+            z: kind === "frame" ? -1 : 1,
+            meta: JSON.stringify(meta),
+          })
+          .returning({ id: schema.nodes.id });
+        if (!row) throw new Error("载入失败");
+        return row.id;
+      };
+      const link = async (fromId: number, toId: number, label: string) => {
+        await insertEdge(ctx, fromId, toId, label);
+      };
+
+      await insert("frame", "示例工作流", "", -40, -40, 1420, 760);
+      const prompt = await insert(
+        "prompt",
+        "主提示词",
+        "在这里写完整的风格、人物、场景、镜头、声音和禁止项。把这个节点连到图片或视频节点后，生成会带上这里的全文；目标节点正文可作为本段补充。",
+        0,
+        30,
+        360,
+        240,
+      );
+      const characterRef = await insert(
+        "reference",
+        "图1 · 人物参考",
+        "上传人物参考图，并把连线职责设为锁脸或锁人物。生成时只从这张图取人物身份与发型，不带入它的背景。",
+        400,
+        30,
+        260,
+        300,
+        { role: "锁脸" },
+      );
+      const outfitRef = await insert(
+        "reference",
+        "图2 · 服装参考",
+        "上传服装参考图，并把连线职责设为锁服装。生成时只从这张图取服装款式、颜色和材质。",
+        700,
+        30,
+        260,
+        300,
+        { role: "锁服装" },
+      );
+      const backgroundRef = await insert(
+        "reference",
+        "图3 · 背景参考",
+        "上传背景参考图，并把连线职责设为锁背景。生成时只从这张图取地点、光线和空间关系。",
+        1000,
+        30,
+        300,
+        300,
+        { role: "锁背景" },
+      );
+      const image = await insert(
+        "image",
+        "示例图片",
+        "按主提示词和已连接的参考图生成一张关键帧。文生图只使用文字；图生图会按图1、图2、图3的顺序发送参考图。",
+        0,
+        330,
+        360,
+        300,
+      );
+      const segmentA = await insert(
+        "video",
+        "示例视频 · 第1段",
+        "0-3秒：建立场景与人物位置。\n3-7秒：完成主要动作。\n7-10秒：在一个稳定停顿处结束，为下一段留出承接点。",
+        400,
+        380,
+        360,
+        280,
+        {
+          durationSec: 10,
+          dialogue: "",
+          sound: "环境声",
+          negative: "字幕、水印、logo",
+          openingState: "人物位于画面左侧，背景光线稳定",
+          endingState: "人物停在画面中央，动作自然收住",
+        },
+      );
+      const segmentB = await insert(
+        "video",
+        "示例视频 · 第2段",
+        "承接上一段的人物、服装、背景、光线和声音。没有指定首帧时使用镜头切换承接；指定上一段尾帧时从该帧状态继续。",
+        800,
+        380,
+        360,
+        280,
+        {
+          durationSec: 10,
+          dialogue: "",
+          sound: "环境声延续",
+          negative: "字幕、水印、logo",
+          openingState: "同一人物与场景锚点，换一个构图继续叙事",
+          endingState: "动作完成，画面停在稳定状态",
+        },
+      );
+      await link(prompt, image, "提示词");
+      await link(prompt, segmentA, "提示词");
+      await link(prompt, segmentB, "提示词");
+      await link(characterRef, segmentA, "锁脸");
+      await link(outfitRef, segmentA, "锁服装");
+      await link(backgroundRef, segmentA, "锁背景");
+      await link(characterRef, segmentB, "锁脸");
+      await link(outfitRef, segmentB, "锁服装");
+      await link(backgroundRef, segmentB, "锁背景");
+      await link(segmentA, segmentB, "接上一段");
+      await insert(
+        "note",
+        "拆段一致性规则",
+        "每段最长约10秒，长镜头拆段不压缩。\n1. 参考图顺序和分工每段不变。\n2. 没指定首帧画面时，默认镜头切换承接；指定首帧或上一段尾帧时才首帧锁定。\n3. 提示词骨架每段重复，只换动作。\n4. 视觉锚点每段都写。\n5. 切点落在动作停顿处，不切在动作中间。",
+        0,
+        680,
+        760,
+        170,
+      );
+
+      await touchCanvas(ctx, canvas.id);
+      ctx.invalidateQueries();
+      return { seeded: true };
+    },
+  }),
+} satisfies ActionsModule;
+
+function nextSegmentTitle(title: string): string {
+  const trimmed = title.trim();
+  if (!trimmed) return "下一段";
+  if (trimmed.includes("上段")) return trimmed.replace("上段", "下段");
+  const match = trimmed.match(/第(\d+)段/);
+  if (match) return trimmed.replace(/第\d+段/, `第${Number(match[1]) + 1}段`);
+  return `${trimmed} · 下一段`;
+}
