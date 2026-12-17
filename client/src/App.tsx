@@ -1341,13 +1341,32 @@ interface Override {
   h?: number;
 }
 
+/**
+ * Minimum rendered height for a card that has a current result.
+ * Nodes created outside the canvas UI (e.g. by the agent through the
+ * createNode action with default size 300×220) or shrunk by hand used
+ * to squeeze the media area to zero height — header, title, chips and
+ * the generate bar ate the whole card, so the generated picture only
+ * showed after opening the detail panel. The floor lives in nodeGeom
+ * so the card, edges, minimap, fit-view and drag/resize all agree on
+ * the size actually on screen; dragging such a card persists the
+ * floored height, healing the stored size. The stored node itself is
+ * not rewritten just by viewing it.
+ */
+function mediaCardMinHeight(n: CanvasNode): number {
+  if (!n.mediaUrl) return 0;
+  if (n.kind === "image" || n.kind === "video") return 410;
+  if (n.kind === "reference") return 390;
+  return 0;
+}
+
 function nodeGeom(n: CanvasNode, overrides: Record<number, Override>) {
   const o = overrides[n.id];
   return {
     x: o?.x ?? n.x,
     y: o?.y ?? n.y,
     w: o?.w ?? n.w,
-    h: o?.h ?? n.h,
+    h: Math.max(o?.h ?? n.h, mediaCardMinHeight(n)),
   };
 }
 
@@ -2237,6 +2256,15 @@ function CanvasApp() {
   const canvasesQuery = useQuery({
     queryKey: ["canvases"],
     queryFn: () => api.listCanvases({}),
+    // External changes (the agent building a workflow through actions
+    // while this page is open) must appear without a manual refresh:
+    // poll the canvas list and the open canvas below. Background
+    // polling stays on because the usual flow is the user chatting
+    // with the agent while the canvas sits behind the chat; the panel
+    // draft is local state, so a refetch never clobbers unsaved typing.
+    refetchInterval: 8000,
+    refetchIntervalInBackground: true,
+    staleTime: 0,
   });
   const canvasList = useMemo(
     () => canvasesQuery.data?.canvases ?? [],
@@ -2272,7 +2300,12 @@ function CanvasApp() {
         (q) => q.status === "running" || q.status === "cancelling",
       )
         ? 4000
-        : false,
+        : // Idle poll: nodes created/generated outside this page (agent
+          // actions) show up on the canvas within seconds, result
+          // picture included, instead of waiting for a manual refresh.
+          8000,
+    refetchIntervalInBackground: true,
+    staleTime: 0,
   });
   const invalidate = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ["canvas"] });
@@ -2732,7 +2765,7 @@ function CanvasApp() {
       fittedForRef.current = fresh.canvas.id;
       fitView(fresh.nodes);
       invalidate();
-      showNotice("创作线已铺到这张画布上");
+      showNotice("示例工作流已铺到这张画布上");
     },
     onError,
   });
@@ -3546,7 +3579,7 @@ function CanvasApp() {
                 className="pointer-events-auto mt-4 rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-2.5 text-sm font-medium shadow disabled:opacity-60"
                 onClick={() => seed.mutate()}
               >
-                把创作线载入这张画布
+                把示例工作流载入这张画布
               </button>
             </div>
           </div>
@@ -4772,7 +4805,7 @@ function CanvasManager({
             className="mt-3 flex w-full items-center justify-center gap-2 rounded-full border border-[var(--border)] px-4 py-3 text-sm font-medium disabled:opacity-60"
             onClick={onSeed}
           >
-            <Sparkles size={15} /> 把创作线载入当前空白画布
+            <Sparkles size={15} /> 把示例工作流载入当前空白画布
           </button>
         )}
       </section>
@@ -6669,6 +6702,17 @@ function NodeCard({
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const openImageLightbox = useOpenImageLightbox();
+  // Card media load failure: remember which URL failed (a regenerated
+  // result is a new URL and clears this by mismatch) and a retry nonce
+  // that remounts the element, so a failed thumbnail shows an explicit
+  // placeholder with 重试 instead of a blank area.
+  const [failedMediaUrl, setFailedMediaUrl] = useState<string | null>(null);
+  const [mediaRetryNonce, setMediaRetryNonce] = useState(0);
+  const mediaFailed = !!node.mediaUrl && failedMediaUrl === node.mediaUrl;
+  const retryMedia = () => {
+    setFailedMediaUrl(null);
+    setMediaRetryNonce((n) => n + 1);
+  };
   if (node.kind === "frame") {
     return (
       <div
@@ -6804,7 +6848,7 @@ function NodeCard({
           </span>
         )}
       </header>
-      <h2 className="font-display shrink-0 px-3.5 text-[17px] leading-snug">
+      <h2 className="font-display line-clamp-2 shrink-0 px-3.5 text-[17px] leading-snug">
         {node.title || "未命名"}
       </h2>
 
@@ -6847,17 +6891,41 @@ function NodeCard({
 
       {showMedia ? (
         isVideoMedia ? (
-          <div className="mx-3.5 mb-2 mt-2 min-h-0 flex-1 overflow-hidden rounded-xl bg-black/85">
-            <video
-              key={node.mediaUrl ?? "none"}
-              ref={videoRef}
-              src={node.mediaUrl ?? undefined}
-              controls
-              playsInline
-              preload="metadata"
-              className="h-full w-full object-contain"
-              aria-label={`${node.title} 视频`}
-            />
+          // min-h keeps the result visible even on a short card: the
+          // media area is the point of the card, secondary text below
+          // clips first (nodeGeom also floors media-card height).
+          <div className="relative mx-3.5 mb-2 mt-2 min-h-[120px] flex-1 overflow-hidden rounded-xl bg-black/85">
+            {mediaFailed ? (
+              <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-2 px-4 text-center">
+                <p className="text-xs leading-relaxed text-white/85">
+                  视频加载失败，当前版还在，点重试重新加载
+                </p>
+                <button
+                  type="button"
+                  aria-label={`重新加载「${node.title || "视频段"}」视频`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    retryMedia();
+                  }}
+                  style={{ minHeight: 32 }}
+                  className="rounded-full bg-white/15 px-4 py-1 text-xs font-semibold text-white"
+                >
+                  重试
+                </button>
+              </div>
+            ) : (
+              <video
+                key={`${node.mediaUrl ?? "none"}:${mediaRetryNonce}`}
+                ref={videoRef}
+                src={node.mediaUrl ?? undefined}
+                controls
+                playsInline
+                preload="metadata"
+                onError={() => setFailedMediaUrl(node.mediaUrl)}
+                className="h-full w-full object-contain"
+                aria-label={`${node.title} 视频`}
+              />
+            )}
           </div>
         ) : (
           // Whole-picture thumbnail: contain (never cropped, portrait
@@ -6865,7 +6933,7 @@ function NodeCard({
           // lightbox via the canvas gesture handler (data-zoom-*),
           // a drag still moves the node; keyboard Enter/Space too.
           <div
-            data-zoom-src={node.mediaUrl ?? undefined}
+            data-zoom-src={mediaFailed ? undefined : (node.mediaUrl ?? undefined)}
             data-zoom-title={node.title || KIND_LABEL[node.kind]}
             role="button"
             tabIndex={0}
@@ -6880,20 +6948,44 @@ function NodeCard({
                 });
               }
             }}
-            className="relative mx-3.5 mb-2 mt-2 min-h-0 flex-1 cursor-zoom-in overflow-hidden rounded-xl bg-[var(--surface-2)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            className="relative mx-3.5 mb-2 mt-2 min-h-[120px] flex-1 cursor-zoom-in overflow-hidden rounded-xl bg-[var(--surface-2)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
-            <img
-              src={node.mediaUrl ?? undefined}
-              alt={node.title || KIND_LABEL[node.kind]}
-              className="h-full w-full object-contain"
-              draggable={false}
-            />
-            <span
-              aria-hidden
-              className="pointer-events-none absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white"
-            >
-              <Maximize size={11} /> 放大
-            </span>
+            {mediaFailed ? (
+              <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-2 px-4 text-center">
+                <p className="text-xs leading-relaxed text-[var(--dim)]">
+                  图片加载失败，当前版还在，点重试重新加载
+                </p>
+                <button
+                  type="button"
+                  aria-label={`重新加载「${node.title || KIND_LABEL[node.kind]}」图片`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    retryMedia();
+                  }}
+                  style={{ minHeight: 32 }}
+                  className="rounded-full border border-[var(--accent)] px-4 py-1 text-xs font-semibold text-[var(--accent)]"
+                >
+                  重试
+                </button>
+              </div>
+            ) : (
+              <>
+                <img
+                  key={`${node.mediaUrl ?? "none"}:${mediaRetryNonce}`}
+                  src={node.mediaUrl ?? undefined}
+                  alt={node.title || KIND_LABEL[node.kind]}
+                  onError={() => setFailedMediaUrl(node.mediaUrl)}
+                  className="h-full w-full object-contain"
+                  draggable={false}
+                />
+                <span
+                  aria-hidden
+                  className="pointer-events-none absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white"
+                >
+                  <Maximize size={11} /> 放大
+                </span>
+              </>
+            )}
           </div>
         )
       ) : (node.kind === "reference" || node.kind === "image" || node.kind === "video") && (
@@ -6960,7 +7052,12 @@ function NodeCard({
       )}
       {(chips.length > 0 || durationWarning || node.currentConsistency) && (
         <div
-          className={`flex flex-wrap gap-1.5 px-3.5 pt-1 ${generateBar ? "pb-1.5" : "pb-3"}`}
+          className={`flex flex-wrap gap-1.5 px-3.5 pt-1 ${generateBar ? "pb-1.5" : "pb-3"} ${
+            // With a result on the card, chips get one row: extra rows
+            // used to squeeze the picture away on short cards. The
+            // full set stays readable in the detail panel.
+            showMedia ? "max-h-[30px] shrink-0 overflow-hidden" : ""
+          }`}
         >
           {node.currentConsistency && (
             <span
@@ -10121,6 +10218,11 @@ function GenerationPreviewSection({
                     <AlertTriangle size={13} className="shrink-0" />
                     {activeMode.label}的警告（{activeMode.warnings.length} 条）
                   </p>
+                  {activeMode.warnings.some((w) => w.code.startsWith("health-")) && (
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--amber)]">
+                      带「体检」的为本地规则检查（零消耗）：只提醒，不拦生成，也不会自动改提示词；改掉矛盾处会自动消失。
+                    </p>
+                  )}
                   <ul className="mt-1 space-y-1">
                     {activeMode.warnings.map((w) => (
                       <li key={w.code + w.message} className="text-xs leading-relaxed text-[var(--amber)]">
@@ -10132,7 +10234,7 @@ function GenerationPreviewSection({
               ) : (
                 <p role="status" className="flex items-center gap-1.5 rounded-xl border border-[var(--cyan)]/40 bg-[var(--cyan)]/8 px-3 py-2.5 text-xs font-medium text-[var(--cyan)]">
                   <Check size={13} className="shrink-0" />
-                  无警告：提示词、连线方向、参考图、模型配置{data.kind === "video" ? "、时长和承接方式" : ""}都没发现问题。
+                  无警告 · 体检通过：提示词、连线方向、参考图、模型配置{data.kind === "video" ? "、时长和承接方式" : ""}都没发现问题。
                 </p>
               )}
 
@@ -10821,6 +10923,24 @@ function GenerationQueueSection({
                         {note}
                       </p>
                     ))}
+                    {segment.healthWarnings.length > 0 && (
+                      <div
+                        role="alert"
+                        className="mt-1.5 rounded-xl border border-[var(--amber)]/60 bg-[var(--amber)]/10 px-2.5 py-2"
+                      >
+                        <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--amber)]">
+                          <AlertTriangle size={13} className="shrink-0" />
+                          提示词体检（{segment.healthWarnings.length} 条 · 本地检查，只提醒，不拦排队）
+                        </p>
+                        <ul className="mt-1 space-y-1">
+                          {segment.healthWarnings.map((warning) => (
+                            <li key={warning} className="text-xs leading-relaxed text-[var(--amber)]">
+                              · {warning}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                     <GenerationPreviewSection
                       nodeId={segment.nodeId}
                       draft={segment.nodeId === node.id ? draft : undefined}
@@ -11939,7 +12059,7 @@ function Inspector({
               node.kind === "video"
                 ? "0-3秒：…\n3-7秒：…\n7-10秒：…"
                 : node.kind === "character"
-                  ? "如：年龄感、发型、脸型、眉眼与五官特征…"
+                  ? "如：二十岁左右，东亚女性，黑色长直发，瓜子脸，眉眼间距…"
                   : node.kind === "image" && refCount > 0
                     ? "写想把参考图改成什么样：换服装、换背景、换姿势…（参考图按锁定职责带入）"
                     : "把风格、人物、场景、动作写在这里"
@@ -11990,7 +12110,7 @@ function Inspector({
             <TextField
               label="结尾状态（供下一段承接，停在动作停顿处）"
               value={meta.endingState ?? ""}
-              placeholder="人物停下，动作自然收住"
+              placeholder="她停下仰头看雪，裙摆静止"
               onChange={(v) => setMetaField({ endingState: v })}
               multiline
             />

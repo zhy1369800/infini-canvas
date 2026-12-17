@@ -58,8 +58,15 @@
 //   assembly functions, no preview-only copy), with model, seam,
 //   linked-prompt inclusion and concentrated warnings, so silent
 //   failures (reversed links, missing reference pictures, 文生图
-//   ignoring references) are visible before generating. Generation
-//   itself is unchanged and never gated on the preview.
+//   ignoring references) are visible before generating. The same
+//   warning area carries 提示词体检： pure local rules (no model call,
+//   zero quota) flagging self-contradictions — dialogue vs 无对白，
+//   lock-face wording with no profile/lock-face picture, duplicate lock
+//   roles, 图N mentions beyond the linked pictures, timeline vs segment
+//   duration, first-frame lock vs shot-cut wording, subtitle conflicts,
+//   and 图N role mismatches — each quoting both snippets. The queue
+//   precheck carries the same health warnings as non-blocking notes.
+//   Generation itself is unchanged and never gated on the preview.
 // - 删除撤销/回收站： deleting a node, edge, single result version,
 //   reference group or preset model soft-deletes it server-side
 //   (deletion_records + deletedAt) instead of destroying it: an undo
@@ -2742,13 +2749,516 @@ function queueOverlongReason(
  * preview so both flag exactly the same declarations.
  */
 function declaresFirstFrameLock(meta: Meta, body: string): boolean {
-  const declaredText = `${meta.splitScope ?? ""}\n${meta.openingState ?? ""}\n${body}`;
-  return (
-    (meta.splitScope?.includes("首帧锁定") ?? false) ||
-    /首帧锁定|尾帧锁定|锁定首帧|锁定尾帧|以上一段尾帧为首帧|以尾帧为首帧|与上一段尾帧一致|与上段尾帧一致|不切镜接续上一段|不切镜接续上段/.test(
-      declaredText,
-    )
+  // Negated mentions （不是首帧锁定 / 不要首帧锁定） declare the opposite.
+  const declaredText = `${meta.splitScope ?? ""}\n${meta.openingState ?? ""}\n${body}`.replace(
+    /(不要|不是|没有|未指定|避免|禁止|别)\s*(首帧锁定|尾帧锁定|锁定首帧|锁定尾帧)/g,
+    "",
   );
+  return /首帧锁定|尾帧锁定|锁定首帧|锁定尾帧|以上一段尾帧为首帧|以尾帧为首帧|与上一段尾帧一致|与上段尾帧一致|不切镜接续上一段|不切镜接续上段/.test(
+    declaredText,
+  );
+}
+
+// ── 提示词体检 (prompt health check, local rules only) ────────────────────
+//
+// Pure local text/link rules — no model call, no token/quota spend, ever.
+// Runs inside the generation preview (panel + queue per-segment preview)
+// and the batch-queue precheck, over exactly the texts generation would
+// assemble: node body, linked prompt nodes (body/dialogue/sound/
+// negative), node meta fields, linked 人物档案 text, and the effective
+// reference list (首帧 → 档案 → 直连, duplicates already sent once).
+// Every warning quotes the two conflicting snippets with their source
+// labels so the user can find and fix them; fixing the text and letting
+// the preview refresh makes the warning disappear. Warnings only —
+// generation and queueing are never blocked and the prompt is never
+// auto-edited. Rules are deliberately narrow （宁缺毋滥）: quoted dialogue
+// is masked out of prohibition searches, negated mentions （不要锁脸 /
+// 不是首帧锁定 / 不要出现字幕） do not count, a split-scoped segment's
+// full-original timeline is not re-judged, and the over-10-second
+// warning already reported by queueOverlongReason is never repeated.
+
+interface PromptHealthWarning {
+  code: string;
+  message: string;
+}
+
+interface HealthTextSource {
+  label: string;
+  text: string;
+  kind: "brief" | "dialogue" | "negative" | "sound" | "profile";
+  /** Part of the brief proper (body / linked prompt / seam states). */
+  brief: boolean;
+  /** Body text a timed-beat timeline would be written in. */
+  timeline: boolean;
+}
+
+function healthSnippet(text: string, index: number, length: number): string {
+  const start = Math.max(0, index - 14);
+  const end = Math.min(text.length, index + length + 14);
+  const core = text.slice(start, end).replace(/\s+/g, " ").trim();
+  return `${start > 0 ? "…" : ""}${core}${end < text.length ? "…" : ""}`;
+}
+
+/** Blank out quoted speech (same length, indices preserved). */
+function healthMaskQuoted(text: string): string {
+  return text.replace(/「[^」]*」|“[^”]*”|"[^"\n]*"/g, (m) =>
+    " ".repeat(m.length),
+  );
+}
+
+interface HealthHit {
+  label: string;
+  snippet: string;
+  matched: string;
+}
+
+function healthFind(
+  sources: HealthTextSource[],
+  pattern: RegExp,
+  opts?: { maskQuotes?: boolean; negationGuard?: boolean },
+): HealthHit | null {
+  for (const source of sources) {
+    if (!source.text.trim()) continue;
+    const haystack = opts?.maskQuotes
+      ? healthMaskQuoted(source.text)
+      : source.text;
+    const re = new RegExp(pattern.source, "g");
+    for (const m of haystack.matchAll(re)) {
+      const index = m.index ?? 0;
+      if (opts?.negationGuard) {
+        const before = haystack.slice(Math.max(0, index - 8), index);
+        if (/(不要|不是|没有|未指定|避免|禁止|别|未|非|不)\s*$/.test(before)) {
+          continue;
+        }
+      }
+      return {
+        label: source.label,
+        snippet: healthSnippet(source.text, index, m[0].length),
+        matched: m[0],
+      };
+    }
+  }
+  return null;
+}
+
+function promptHealthWarnings(args: {
+  node: NodeRow;
+  linkedPrompts: NodeRow[];
+  effective: EffectiveRefs;
+  seam: SeamMode | null;
+  prevSegment: NodeRow | null;
+  /** queueOverlongReason already reported this node — don't repeat it. */
+  overlongReported: boolean;
+}): PromptHealthWarning[] {
+  const { node, linkedPrompts, effective, seam, prevSegment } = args;
+  const meta = parseMeta(node.meta);
+  const warnings: PromptHealthWarning[] = [];
+  const isVideo = node.kind === "video";
+
+  const sources: HealthTextSource[] = [];
+  const add = (
+    label: string,
+    text: string | undefined,
+    kind: HealthTextSource["kind"],
+    brief = false,
+    timeline = false,
+  ) => {
+    if (text && text.trim()) sources.push({ label, text, kind, brief, timeline });
+  };
+  add(isVideo ? "这一段正文" : "本节点正文", node.body, "brief", true, true);
+  add("台词字段", meta.dialogue, "dialogue");
+  add("负面词字段", meta.negative, "negative");
+  add("声音字段", meta.sound, "sound");
+  add("开头状态", meta.openingState, "brief", true);
+  add("结尾状态", meta.endingState, "brief", true);
+  add("拆段范围", meta.splitScope, "brief", true);
+  for (const p of linkedPrompts) {
+    const pm = parseMeta(p.meta);
+    const name = `提示词「${p.title || "提示词"}」`;
+    add(`${name}正文`, p.body, "brief", true, true);
+    add(`${name}台词字段`, pm.dialogue, "dialogue");
+    add(`${name}负面词字段`, pm.negative, "negative");
+    add(`${name}声音字段`, pm.sound, "sound");
+  }
+  for (const profile of effective.profiles) {
+    const pm = parseMeta(profile.node.meta);
+    const name = `人物档案「${characterName(profile.node)}」`;
+    add(`${name}特征`, profile.node.body, "profile");
+    add(`${name}固定服装`, pm.outfit, "profile");
+    add(`${name}禁止项`, pm.prohibitions, "negative");
+  }
+  const briefSources = sources.filter((s) => s.brief);
+  const prohibitionSources = sources.filter(
+    (s) => s.kind === "negative" || s.kind === "brief" || s.kind === "sound",
+  );
+
+  // Effective references in composed-prompt numbering: direct references
+  // keep a lock line even without a picture; profile pictures without an
+  // image file are skipped there. A one-take segment still waiting for
+  // its tail frame will gain 图1 automatically at generation, shifting
+  // every other picture one place — numbering below follows that.
+  const autoTailPending =
+    seam === "one-take" &&
+    prevSegment != null &&
+    !effective.refs.some(
+      (r) =>
+        parseMeta(r.node.meta).frameOf === prevSegment.id && isFirstFrameRef(r),
+    );
+  const indexShift = autoTailPending ? 1 : 0;
+  interface HealthRef {
+    displayIndex: number;
+    title: string;
+    role: string;
+    normalizedRole: string;
+    sourceLabel: string;
+  }
+  const healthRefs: HealthRef[] = [];
+  let composeCounter = 0;
+  for (const r of effective.refs) {
+    if (r.source !== "direct" && !hasImageFile(r.node)) continue;
+    composeCounter += 1;
+    const role = refRole(r);
+    const normalizedRole = role.includes("锁脸")
+      ? "锁脸"
+      : role.includes("锁服装")
+        ? "锁服装"
+        : role.includes("锁背景")
+          ? "锁背景"
+          : isFirstFrameRef(r)
+            ? "首帧"
+            : role;
+    healthRefs.push({
+      displayIndex: composeCounter + indexShift,
+      title: r.node.title || "参考图",
+      role,
+      normalizedRole,
+      sourceLabel:
+        (r.source === "character" && r.character
+          ? `档案「${characterName(r.character)}」`
+          : "直连") +
+        (r.alsoSources.length > 0
+          ? `，也在${r.alsoSources.join("、")}，只发一次`
+          : ""),
+    });
+  }
+  const refListText =
+    healthRefs.length > 0
+      ? healthRefs
+          .map((r) => `图${r.displayIndex}「${r.title}」${r.role}·${r.sourceLabel}`)
+          .join("、")
+      : "没有参考图";
+
+  // ① 台词 vs 无对白.
+  const meaningfulDialogue = (text: string) => {
+    const t = text.trim().replace(/[。．.]$/, "");
+    return t.length > 0 && !/^(无|没有|无对白|无台词|无对话|none|n\/a)$/i.test(t);
+  };
+  let dialogueHit: HealthHit | null = null;
+  for (const s of sources.filter((x) => x.kind === "dialogue")) {
+    if (!meaningfulDialogue(s.text)) continue;
+    dialogueHit = {
+      label: s.label,
+      snippet: s.text.trim().replace(/\s+/g, " ").slice(0, 48),
+      matched: s.text.trim(),
+    };
+    break;
+  }
+  if (!dialogueHit) {
+    for (const s of briefSources) {
+      const m =
+        s.text.match(
+          /(?:台词|对白)\s*[:：]\s*「?([^」\n。]{1,60})/,
+        ) ??
+        s.text.match(
+          /(?:说道|说|喊道|喊|叫道|低语|问道|回答)[^「“"\n]{0,10}[「“"]([^」”"]{1,80})[」”"]/,
+        );
+      if (!m || !meaningfulDialogue(m[1] ?? "")) continue;
+      dialogueHit = {
+        label: s.label,
+        snippet: healthSnippet(s.text, m.index ?? 0, m[0].length),
+        matched: m[0],
+      };
+      break;
+    }
+  }
+  const noDialogueHit = healthFind(
+    prohibitionSources,
+    /(无对白|不要对白|没有对白|禁止对白|无台词|不要台词|没有台词|禁止台词|无对话|不要对话|不要说话|禁止说话|全程不说话|人物不说话)/,
+    { maskQuotes: true },
+  );
+  if (dialogueHit && noDialogueHit) {
+    warnings.push({
+      code: "health-dialogue-conflict",
+      message: `体检：台词和「无对白」打架——${dialogueHit.label}写了「${dialogueHit.snippet}」，${noDialogueHit.label}又写「${noDialogueHit.snippet}」。模型可能把台词去掉或照样说出来，删掉其中一处再生成。`,
+    });
+  }
+
+  // ② 提到锁脸/同一个人/定妆照，却没连人物档案也没有锁脸参考图.
+  const lockFaceHit = healthFind(
+    briefSources,
+    /(锁脸|锁定脸部|锁定面部|脸部锁定|面部锁定|同一个人|同一人物|同一张脸|定妆照|不换脸|不要换脸|保持长相不变|长相保持一致)/,
+    { maskQuotes: true, negationGuard: true },
+  );
+  const profileUsable = effective.profiles.some(
+    (p) => hasCharacterText(p.node) || p.refs.length > 0,
+  );
+  const hasLockFaceRef = healthRefs.some((r) => r.normalizedRole === "锁脸");
+  if (lockFaceHit && !profileUsable && !hasLockFaceRef) {
+    warnings.push({
+      code: "health-lock-face-missing",
+      message: `体检：${lockFaceHit.label}写了「${lockFaceHit.snippet}」，但没连人物档案，也没有锁脸参考图（当前${refListText}），脸没有可锁的依据、容易漂移。把定妆照连进来标「锁脸」或连上人物档案；不需要锁脸就删掉这句。`,
+    });
+  }
+
+  // ③ 同一锁定职责重复（同一张图档案+直连已去重，只发一次，不算）.
+  for (const role of ["锁脸", "锁服装", "锁背景", "首帧"]) {
+    const group = healthRefs.filter((r) => r.normalizedRole === role);
+    if (group.length < 2) continue;
+    warnings.push({
+      code: "health-duplicate-role",
+      message: `体检：同一职责重复——${group.map((r) => `图${r.displayIndex}「${r.title}」（${r.role}·${r.sourceLabel}）`).join("、")}都标了「${role}」，模型可能不知道以哪张为准。如果是有意多角度/多张参考可忽略；否则把其中一张改职责或断开连线。`,
+    });
+  }
+
+  // ④ 提示词引用图N，实际参考图不足N张.
+  const cnDigits: Record<string, number> = {
+    一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+  };
+  const availableCount = healthRefs.length + indexShift;
+  const figMentions = new Map<number, HealthHit>();
+  for (const s of briefSources) {
+    const masked = healthMaskQuoted(s.text);
+    for (const m of masked.matchAll(/图\s*(\d{1,2}|[一二三四五六七八九十])/g)) {
+      const token = m[1] ?? "";
+      const n = /^\d+$/.test(token) ? Number(token) : (cnDigits[token] ?? 0);
+      if (n <= 0 || figMentions.has(n)) continue;
+      figMentions.set(n, {
+        label: s.label,
+        snippet: healthSnippet(s.text, m.index ?? 0, m[0].length),
+        matched: m[0],
+      });
+    }
+  }
+  for (const n of [...figMentions.keys()].sort((a, b) => a - b)) {
+    if (n <= availableCount) continue;
+    const hit = figMentions.get(n);
+    if (!hit) continue;
+    warnings.push({
+      code: "health-figure-missing",
+      message: `体检：${hit.label}引用了图${n}「${hit.snippet}」，但实际只有 ${availableCount} 张参考图（${refListText}${autoTailPending ? "，图1是生成时自动取的上一段尾帧" : ""}），图${n}不存在、这句锁定不会生效。补连参考图，或把图号改对。`,
+    });
+  }
+
+  // ⑤ 分段时间轴合计/与段时长设置矛盾（超10秒已报过的不重复报）.
+  if (isVideo && !meta.splitScope && !args.overlongReported) {
+    const durationSec = meta.durationSec ?? 10;
+    const formatSec = (n: number) =>
+      Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+    interface Beat {
+      start: number;
+      end: number;
+      label: string;
+      snippet: string;
+    }
+    const beats = new Map<string, Beat>();
+    for (const s of sources.filter((x) => x.timeline)) {
+      const masked = healthMaskQuoted(s.text);
+      for (const m of masked.matchAll(
+        /(\d+(?:\.\d+)?)\s*[-–—~～至]\s*(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))/g,
+      )) {
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        if (!(end > start) || end > 60) continue;
+        const key = `${start}-${end}`;
+        if (!beats.has(key)) {
+          beats.set(key, {
+            start,
+            end,
+            label: s.label,
+            snippet: healthSnippet(s.text, m.index ?? 0, m[0].length),
+          });
+        }
+      }
+      for (const m of masked.matchAll(
+        /(\d{1,2}):([0-5]\d)\s*[-–—~～至]\s*(\d{1,2}):([0-5]\d)/g,
+      )) {
+        const start = Number(m[1]) * 60 + Number(m[2]);
+        const end = Number(m[3]) * 60 + Number(m[4]);
+        if (!(end > start) || end > 600) continue;
+        const key = `${start}-${end}`;
+        if (!beats.has(key)) {
+          beats.set(key, {
+            start,
+            end,
+            label: s.label,
+            snippet: healthSnippet(s.text, m.index ?? 0, m[0].length),
+          });
+        }
+      }
+    }
+    const beatList = [...beats.values()];
+    const maxBeat = beatList.reduce<Beat | null>(
+      (best, b) => (best == null || b.end > best.end ? b : best),
+      null,
+    );
+    const beatSum = beatList.reduce((sum, b) => sum + (b.end - b.start), 0);
+    if (maxBeat && maxBeat.end > 10) {
+      warnings.push({
+        code: "health-timeline-over-10s",
+        message: `体检：时间轴写到 ${formatSec(maxBeat.end)} 秒——${maxBeat.label}「${maxBeat.snippet}」，超过单段约10秒上限。拆段，或把时间轴改到10秒内。`,
+      });
+    } else if (maxBeat && maxBeat.end > durationSec + 0.5) {
+      warnings.push({
+        code: "health-timeline-duration-mismatch",
+        message: `体检：时间轴和段时长对不上——${maxBeat.label}写到 ${formatSec(maxBeat.end)} 秒「${maxBeat.snippet}」，但这一段时长设置是 ${formatSec(durationSec)} 秒，后面的动作会被截掉或压缩。改时长设置，或把时间轴收进 ${formatSec(durationSec)} 秒内。`,
+      });
+    } else if (beatList.length > 1 && beatSum > 10.5) {
+      const first = beatList[0];
+      warnings.push({
+        code: "health-timeline-sum-over-10s",
+        message: `体检：分段时间轴合计约 ${formatSec(beatSum)} 秒，超过单段约10秒——${beatList.map((b) => `${formatSec(b.start)}-${formatSec(b.end)}秒`).join("、")}${first ? `（${first.label}「${first.snippet}」起）` : ""}。拆段，或压缩每段时间。`,
+      });
+    } else {
+      const totalHit = (() => {
+        for (const s of briefSources) {
+          const masked = healthMaskQuoted(s.text);
+          const m = masked.match(/(?:总时长|总共|一共|共)\s*(\d+(?:\.\d+)?)\s*秒/);
+          if (!m) continue;
+          return {
+            total: Number(m[1]),
+            label: s.label,
+            snippet: healthSnippet(s.text, m.index ?? 0, m[0].length),
+          };
+        }
+        return null;
+      })();
+      if (totalHit && Math.abs(totalHit.total - durationSec) > 0.5) {
+        warnings.push({
+          code: "health-duration-total-mismatch",
+          message: `体检：写的总时长和段时长设置对不上——${totalHit.label}写「${totalHit.snippet}」，但这一段时长设置是 ${formatSec(durationSec)} 秒。改成一致，免得模型按错的时长排动作。`,
+        });
+      }
+    }
+  }
+
+  // ⑥ 首帧锁定与镜头切换承接同时出现.
+  if (isVideo) {
+    const firstFrameHit = healthFind(
+      briefSources,
+      /(首帧锁定|锁定首帧|尾帧锁定|与上一段尾帧一致|与上段尾帧一致|以上一段尾帧为首帧|以尾帧为首帧|不切镜接续|第一帧与[^，。]{0,12}尾帧一致)/,
+      { maskQuotes: true, negationGuard: true },
+    );
+    // The auto-written shot-cut opening note is stale once a frame is
+    // specified and composePrompt already suppresses it — not a conflict
+    // the user wrote.
+    const shotSources = briefSources.filter(
+      (s) =>
+        !(
+          s.label === "开头状态" &&
+          s.text.trimStart().startsWith("镜头切换承接") &&
+          seam !== "shot-cut"
+        ),
+    );
+    const shotCutHit = healthFind(
+      shotSources,
+      /(镜头切换承接|镜头切换|切到新镜头|切新镜头|新镜头构图|切到新构图)/,
+      { maskQuotes: true, negationGuard: true },
+    );
+    if (firstFrameHit && shotCutHit) {
+      warnings.push({
+        code: "health-seam-conflict",
+        message: `体检：承接方式自相矛盾——${firstFrameHit.label}写「${firstFrameHit.snippet}」（首帧锁定、不切镜），${shotCutHit.label}又写「${shotCutHit.snippet}」（镜头切换）。两种承接只能选一种，删掉不要的那处。`,
+      });
+    } else if (
+      shotCutHit &&
+      (seam === "first-frame" || seam === "one-take")
+    ) {
+      warnings.push({
+        code: "health-seam-conflict",
+        message: `体检：承接方式自相矛盾——${shotCutHit.label}写「${shotCutHit.snippet}」（镜头切换），但这一段实际是${seam === "one-take" ? "一镜到底（图1上一段尾帧、不切镜）" : "首帧锁定（已连首帧/尾帧图、不切镜）"}。删掉镜头切换的写法，或断开首帧图改走镜头切换。`,
+      });
+    }
+  }
+
+  // ⑦ 无字幕 vs 要求显示字幕.
+  const subtitleSources = sources.filter(
+    (s) =>
+      s.kind === "negative" ||
+      s.kind === "brief" ||
+      s.kind === "sound" ||
+      s.kind === "dialogue",
+  );
+  const noSubtitleHit = healthFind(
+    subtitleSources,
+    /(无字幕|不要字幕|禁止字幕|不加字幕|没有字幕|不带字幕|去掉字幕|不要出现字幕|不出现字幕)/,
+    { maskQuotes: true },
+  );
+  const showSubtitleHit = healthFind(
+    subtitleSources,
+    /(显示字幕|加上字幕|添加字幕|带上字幕|配上字幕|出现字幕|字幕显示|底部字幕|画面字幕|烧录字幕|字幕出现在|把台词做成字幕|台词以字幕)/,
+    { maskQuotes: true, negationGuard: true },
+  );
+  if (noSubtitleHit && showSubtitleHit) {
+    warnings.push({
+      code: "health-subtitle-conflict",
+      message: `体检：字幕要求打架——${noSubtitleHit.label}写「${noSubtitleHit.snippet}」，${showSubtitleHit.label}又写「${showSubtitleHit.snippet}」。删掉其中一处，免得模型随机选一边。`,
+    });
+  }
+
+  // ⑧ 正文说图N锁某职责，实际图N是别的职责（能可靠判断才报）.
+  const roleConflictSeen = new Set<string>();
+  for (const s of briefSources) {
+    const masked = healthMaskQuoted(s.text);
+    for (const clauseMatch of masked.matchAll(/[^，。；;、\n]+/g)) {
+      const clause = clauseMatch[0];
+      if (!clause.includes("锁") || clause.includes("分别")) continue;
+      if (/(不锁|不要锁|不是锁|别锁)/.test(clause)) continue;
+      const figs = [...clause.matchAll(/图\s*(\d{1,2}|[一二三四五六七八九十])/g)];
+      if (figs.length !== 1) continue;
+      const token = figs[0]?.[1] ?? "";
+      const n = /^\d+$/.test(token) ? Number(token) : (cnDigits[token] ?? 0);
+      if (n <= 0) continue;
+      const claimed = /锁脸|锁定脸|锁[^，。]{0,8}脸|脸[^，。]{0,4}锁/.test(clause)
+        ? "锁脸"
+        : /锁服装|锁定服装|锁[^，。]{0,8}(服装|衣服)|(服装|衣服)[^，。]{0,4}锁/.test(clause)
+          ? "锁服装"
+          : /锁背景|锁定背景|锁[^，。]{0,8}背景|背景[^，。]{0,4}锁/.test(clause)
+            ? "锁背景"
+            : null;
+      if (!claimed) continue;
+      const actual = healthRefs.find((r) => r.displayIndex === n);
+      if (!actual || actual.normalizedRole === claimed) continue;
+      if (
+        !["锁脸", "锁服装", "锁背景", "自由参考", "首帧"].includes(
+          actual.normalizedRole,
+        )
+      ) {
+        continue;
+      }
+      const key = `${n}-${claimed}`;
+      if (roleConflictSeen.has(key)) continue;
+      roleConflictSeen.add(key);
+      const clauseText = s.text
+        .slice(
+          clauseMatch.index ?? 0,
+          (clauseMatch.index ?? 0) + clause.length,
+        )
+        .trim();
+      warnings.push({
+        code: "health-role-mismatch",
+        message: `体检：参考图职责对不上——${s.label}写「${clauseText.slice(0, 48)}」（图${n}${claimed}），但实际图${n}「${actual.title}」的职责是「${actual.role}」·${actual.sourceLabel}。改正文图号，或把图${n}的职责改成「${claimed}」。`,
+      });
+    }
+  }
+
+  // Identical briefs linked twice must not double-report.
+  const seen = new Set<string>();
+  return warnings.filter((w) => {
+    const key = `${w.code}\n${w.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 interface QueuePrecheckEntry {
@@ -2767,6 +3277,8 @@ interface QueuePrecheckResult {
   disposition: "queue" | "skip" | "blocked";
   reasons: string[];
   notes: string[];
+  /** 提示词体检 warnings (local rules): shown, never blocking. */
+  healthWarnings: string[];
 }
 
 /**
@@ -2811,6 +3323,33 @@ async function precheckQueueSegment(
     nodeStatus: segment.status,
   };
 
+  // 提示词体检 (local rules, zero model calls) rides along on every
+  // precheck result — queued, skipped or blocked — as warnings only;
+  // it never changes the disposition. The seam follows the queue's
+  // one-take switch when one is given, since starting the queue writes
+  // that marking onto the chain.
+  const refs = await incomingRefs(ctx, segment.id);
+  const linkedPrompts = refs.filter((r) => r.node.kind === "prompt").map((r) => r.node);
+  const effective = await effectiveRefs(ctx, segment.id, refs);
+  const overlong = queueOverlongReason(segment, linkedPrompts);
+  const healthSeam: SeamMode | null = !prevSegment
+    ? null
+    : opts.oneTake != null
+      ? opts.oneTake
+        ? "one-take"
+        : effective.refs.some(isFirstFrameRef)
+          ? "first-frame"
+          : "shot-cut"
+      : seamModeOf(segment, [...refs, ...effective.refs]);
+  const healthWarnings = promptHealthWarnings({
+    node: segment,
+    linkedPrompts,
+    effective,
+    seam: healthSeam,
+    prevSegment,
+    overlongReported: overlong != null,
+  }).map((w) => w.message);
+
   const activeItem = await activeQueueItemForNode(ctx, segment.id, opts.excludeItemId);
   if (activeItem) {
     return {
@@ -2820,6 +3359,7 @@ async function precheckQueueSegment(
         `已在批量生成队列中（${activeItem.status === "running" ? "生成中" : "排队中"}），同一段不能重复入队`,
       ],
       notes: [],
+      healthWarnings,
     };
   }
   if (segment.status === "generating") {
@@ -2828,6 +3368,7 @@ async function precheckQueueSegment(
       disposition: "blocked",
       reasons: ["正在单独生成中，等它完成后再排队，避免双开"],
       notes: [],
+      healthWarnings,
     };
   }
   if (hasResult && !opts.includeCompleted) {
@@ -2838,11 +3379,10 @@ async function precheckQueueSegment(
         `已有结果${currentVersionNumber != null ? `（当前第${currentVersionNumber}版）` : ""}，默认跳过；勾选「全部重新生成」才会重跑这一段`,
       ],
       notes: [],
+      healthWarnings,
     };
   }
 
-  const refs = await incomingRefs(ctx, segment.id);
-  const linkedPrompts = refs.filter((r) => r.node.kind === "prompt").map((r) => r.node);
   const reasons: string[] = [];
   const notes: string[] = [];
 
@@ -2864,10 +3404,8 @@ async function precheckQueueSegment(
     }
   }
 
-  const overlong = queueOverlongReason(segment, linkedPrompts);
   if (overlong) reasons.push(overlong);
 
-  const effective = await effectiveRefs(ctx, segment.id, refs);
   const mediaRefs = effective.refs;
   // 人物档案 problems never block the segment — the broken picture is
   // skipped and the rest of the profile still injects — but they are
@@ -2984,6 +3522,7 @@ async function precheckQueueSegment(
     disposition: reasons.length > 0 ? "blocked" : "queue",
     reasons,
     notes,
+    healthWarnings,
   };
 }
 
@@ -3498,6 +4037,7 @@ const queuePreviewSegmentOut = z.object({
   disposition: z.enum(["queue", "skip", "blocked"]),
   reasons: z.array(z.string()),
   notes: z.array(z.string()),
+  healthWarnings: z.array(z.string()),
 });
 
 // ── Preset image models (user-entered, OpenAI-compatible) ─────────────────
@@ -5533,6 +6073,21 @@ async function buildGenerationPreview(
       commonWarnings.push({ code: "first-frame-without-tail", message });
     }
   }
+
+  // 提示词体检： local-rule contradiction warnings in the same warning
+  // area, quoting both snippets. Read-only like the rest of the preview
+  // (the unsaved draft is judged as-is, so fixing the text clears the
+  // warning on the next refresh); never blocks generation.
+  commonWarnings.push(
+    ...promptHealthWarnings({
+      node: effective,
+      linkedPrompts: linkedPromptNodes.map((r) => r.node),
+      effective: effRefs,
+      seam,
+      prevSegment,
+      overlongReported: commonWarnings.some((w) => w.code === "over-10s"),
+    }),
+  );
 
   // Base reference rows in effective order （首帧 → 人物档案 → 直连）;
   // each mode marks sent/not-sent. composeIndex is the 图N the built-in
@@ -7768,13 +8323,27 @@ export const Actions = {
       body: z.string().max(20000).default(""),
       x: z.number(),
       y: z.number(),
-      w: z.number().min(120).max(2400).default(300),
-      h: z.number().min(60).max(2400).default(220),
+      // Omitted size falls back to the same per-kind defaults the
+      // canvas UI uses. The old flat 300×220 default made externally
+      // created image/video cards too short to show their result
+      // thumbnail (header + chips + generate bar squeezed it to 0).
+      w: z.number().min(120).max(2400).optional(),
+      h: z.number().min(60).max(2400).optional(),
       meta: metaSchema.default({}),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const canvas = await resolveCanvas(ctx, args.canvasId);
+      const defaultSize: Record<string, { w: number; h: number }> = {
+        prompt: { w: 340, h: 260 },
+        reference: { w: 260, h: 320 },
+        image: { w: 340, h: 360 },
+        video: { w: 360, h: 340 },
+        note: { w: 300, h: 200 },
+        frame: { w: 720, h: 520 },
+        character: { w: 340, h: 330 },
+      };
+      const size = defaultSize[args.kind] ?? { w: 300, h: 220 };
       const db = ctx.db<typeof schema>();
       const all = await db
         .select({ z: schema.nodes.z })
@@ -7790,8 +8359,8 @@ export const Actions = {
           body: args.body,
           x: args.x,
           y: args.y,
-          w: args.w,
-          h: args.h,
+          w: args.w ?? size.w,
+          h: args.h ?? size.h,
           z: args.kind === "frame" ? -1 : maxZ + 1,
           // A hand-created / duplicated node never inherits a 拼接成片
           // identity; only an actual export writes one.
@@ -8867,7 +9436,7 @@ export const Actions = {
 
   previewGeneration: defineAction({
     description:
-      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), seam mode and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-10-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
+      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), seam mode and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-10-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references) plus 提示词体检 warnings from pure local rules (no model call, zero quota: dialogue vs 无对白， lock-face wording with no 人物档案/lock-face picture, duplicate lock roles, 图N beyond the linked pictures, timeline vs segment duration without repeating the over-10-second warning, first-frame lock vs shot-cut wording, subtitle conflicts, 图N role mismatches — each quoting both snippets, warning only, never blocking or auto-editing). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
     request: z.object({
       nodeId: z.number().int(),
       draft: z
@@ -9386,7 +9955,7 @@ export const Actions = {
 
   previewGenerationQueue: defineAction({
     description:
-      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-10-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons and seam notes, plus queue/skip/blocked counts. With oneTake=true the seam notes describe the automatic tail-frame hand-off instead (a missing tail frame is not a blocker; a previous segment that cannot supply one is). Creates nothing and starts no generation.",
+      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-10-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons, seam notes, per-segment 提示词体检 healthWarnings (pure local rules, no model call; shown for queued/skipped/blocked segments alike and never blocking), plus queue/skip/blocked counts. With oneTake=true the seam notes describe the automatic tail-frame hand-off instead (a missing tail frame is not a blocker; a previous segment that cannot supply one is). Creates nothing and starts no generation.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
