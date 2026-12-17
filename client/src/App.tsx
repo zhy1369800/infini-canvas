@@ -6,6 +6,7 @@ useRef,
 useState,
 type PointerEvent as ReactPointerEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 AlertTriangle,
@@ -25,6 +26,7 @@ EyeOff,
 Film,
 Frame,
 History,
+Image as ImageIcon,
 ImagePlus,
 Images,
 Layers,
@@ -45,6 +47,7 @@ StickyNote,
 Trash2,
 Type,
 Undo2,
+Unlink,
 Upload,
 X,
 } from "lucide-react";
@@ -1183,9 +1186,157 @@ function DeriveImageButton({
  * 「转为参考图」on an image node that already has a picture: converts it in
  * place into a reference node (same picture, position, and links), so it
  * gains the lock-role selector and can feed later 图生图 / video segments
- * as e.g. 锁脸. Only offered once there is a picture to lock from.
+ * as e.g. 锁脸. Only offered once there is a picture to lock from. Always
+ * behind a confirmation dialog (card and panel alike) so a stray tap
+ * cannot flip a generated node into a reference; cancelling changes
+ * nothing at all (the panel draft is not even flushed). The dialog is
+ * portaled to the space root so the card variant escapes the scaled
+ * canvas (a <body> portal renders but reads as clipped: body collapses
+ * around the fixed app root).
  */
 function ConvertToReferenceButton({
+  node,
+  variant,
+  onNotice,
+  beforeConvert,
+}: {
+  node: CanvasNode;
+  variant: "card" | "panel";
+  onNotice: NoticeFn;
+  beforeConvert?: () => Promise<void>;
+}) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const hasImage = !!node.mediaUrl && !!node.contentType?.startsWith("image/");
+  const generating = node.status === "generating";
+  const disabled = !hasImage || generating || busy;
+
+  const run = async () => {
+    if (disabled) return;
+    setBusy(true);
+    try {
+      await beforeConvert?.();
+      const r = await api.convertImageToReference({ nodeId: node.id });
+      queryClient.invalidateQueries();
+      setConfirming(false);
+      onNotice(
+        `「${r.title}」已转为参考图（先按「${r.role}」），点开它选锁定职责：锁脸、锁服装、锁背景…${
+          node.versionCount > 1 && node.currentVersionNumber != null
+            ? `版本历史保留，当前是第${node.currentVersionNumber}版，恢复其它版会改变它喂给下游的画面。`
+            : ""
+        }转错了可以点它卡片或面板里的「转回图片节点」恢复`,
+      );
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : "转为参考图失败，再试一次");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        disabled={disabled}
+        aria-label={
+          variant === "card" ? `转为参考图（${node.title || "图片"}）` : undefined
+        }
+        title={
+          generating
+            ? "还在生成中，等它好了再转为参考图"
+            : hasImage
+              ? undefined
+              : "先生成一张图，才能转为参考图"
+        }
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!disabled) setConfirming(true);
+        }}
+        style={variant === "card" ? { minHeight: 30 } : undefined}
+        className={
+          variant === "card"
+            ? "flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--amber)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--amber)] disabled:opacity-60"
+            : "flex w-full items-center justify-center gap-2 rounded-full border border-[var(--amber)] px-4 py-3 text-sm font-semibold text-[var(--amber)] disabled:opacity-60"
+        }
+      >
+        {busy ? (
+          <Loader2 size={variant === "card" ? 12 : 16} className="animate-spin" />
+        ) : (
+          <Layers size={variant === "card" ? 12 : 16} />
+        )}
+        {busy ? "正在转为参考图…" : "转为参考图"}
+      </button>
+      {confirming &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[80] flex items-end justify-center bg-black/40 text-[var(--text)] sm:items-center sm:p-6"
+            role="presentation"
+            onClick={() => {
+              if (!busy) setConfirming(false);
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <section
+              role="alertdialog"
+              aria-modal="true"
+              aria-label="确认转为参考图"
+              className="w-full max-w-md rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <p className="flex items-center gap-2 text-base font-semibold text-[var(--amber)]">
+                <Layers size={18} className="shrink-0" />
+                把「{node.title || "这张图"}」转为参考图？
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                它会原地变成参考图节点，用来给后面的图片/视频锁定脸、服装或背景；
+                文生图、图生图按钮和模型选择会消失，不能再在这里生成。
+                当前图、版本历史、正文、位置和已有连线都保留，选的模型也记着。
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                误触不用怕：转过去之后，点它卡片或面板里的「转回图片节点」
+                就能原样变回来，生成按钮和模型选择都会恢复。
+              </p>
+              <div className="mt-4 space-y-2 pb-safe">
+                <button
+                  type="button"
+                  autoFocus
+                  disabled={busy}
+                  onClick={() => setConfirming(false)}
+                  className="w-full rounded-full border border-[var(--border)] px-4 py-3 text-sm font-semibold disabled:opacity-60"
+                >
+                  取消，不转
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run()}
+                  className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--amber)] px-4 py-3 text-sm font-semibold text-[#241a08] disabled:opacity-60"
+                >
+                  {busy ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <Layers size={16} />
+                  )}
+                  {busy ? "正在转为参考图…" : "确认转为参考图"}
+                </button>
+              </div>
+            </section>
+          </div>,
+          document.querySelector("[data-hatch-space-root]") ?? document.body,
+        )}
+    </>
+  );
+}
+
+/**
+ * 「转回图片节点」on a reference node: the undo for an accidental
+ * 转为参考图 (and equally valid for a plain uploaded reference). Converts
+ * in place back to an image node — picture, version history, text,
+ * position and links kept, lock role cleared, 文生图/图生图 and the model
+ * selector restored (with the preset kept from before the conversion).
+ */
+function ConvertBackToImageButton({
   node,
   variant,
   onNotice,
@@ -1207,17 +1358,17 @@ function ConvertToReferenceButton({
     setBusy(true);
     try {
       await beforeConvert?.();
-      const r = await api.convertImageToReference({ nodeId: node.id });
+      const r = await api.convertReferenceToImage({ nodeId: node.id });
       queryClient.invalidateQueries();
       onNotice(
-        `「${r.title}」已转为参考图（先按「${r.role}」），点开它选锁定职责：锁脸、锁服装、锁背景…${
-          node.versionCount > 1 && node.currentVersionNumber != null
-            ? `版本历史保留，当前是第${node.currentVersionNumber}版，恢复其它版会改变它喂给下游的画面`
-            : ""
+        `「${r.title}」已转回图片节点：当前图、版本历史、正文和连线都保留，锁定职责已清除，文生图/图生图按钮恢复${
+          r.imageModelPresetId != null
+            ? "，模型恢复为转为参考图之前选的预设"
+            : "，当前用自带模型（可在面板里切换预设）"
         }`,
       );
     } catch (e) {
-      onNotice(e instanceof Error ? e.message : "转为参考图失败，再试一次");
+      onNotice(e instanceof Error ? e.message : "转回图片节点失败，再试一次");
     } finally {
       setBusy(false);
     }
@@ -1228,14 +1379,16 @@ function ConvertToReferenceButton({
       type="button"
       disabled={disabled}
       aria-label={
-        variant === "card" ? `转为参考图（${node.title || "图片"}）` : undefined
+        variant === "card"
+          ? `转回图片节点（${node.title || "参考图"}）`
+          : undefined
       }
       title={
         generating
-          ? "还在生成中，等它好了再转为参考图"
+          ? "还在生成中，等它好了再转回图片节点"
           : hasImage
-            ? undefined
-            : "先生成一张图，才能转为参考图"
+            ? "原地变回可生成的图片节点，图、版本和连线保留，锁定职责清除"
+            : "先上传图片，才能转回图片节点"
       }
       onClick={(e) => {
         e.stopPropagation();
@@ -1244,16 +1397,65 @@ function ConvertToReferenceButton({
       style={variant === "card" ? { minHeight: 30 } : undefined}
       className={
         variant === "card"
-          ? "flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--amber)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--amber)] disabled:opacity-60"
-          : "flex w-full items-center justify-center gap-2 rounded-full border border-[var(--amber)] px-4 py-3 text-sm font-semibold text-[var(--amber)] disabled:opacity-60"
+          ? "flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--dim)] disabled:opacity-60"
+          : "flex w-full items-center justify-center gap-2 rounded-full border border-[var(--border)] px-4 py-3 text-sm font-semibold text-[var(--text)] disabled:opacity-60"
       }
     >
       {busy ? (
         <Loader2 size={variant === "card" ? 12 : 16} className="animate-spin" />
       ) : (
-        <Layers size={variant === "card" ? 12 : 16} />
+        <ImageIcon size={variant === "card" ? 12 : 16} />
       )}
-      {busy ? "正在转为参考图…" : "转为参考图"}
+      {busy ? "正在转回图片节点…" : "转回图片节点"}
+    </button>
+  );
+}
+
+/**
+ * 「断开连线」for one edge, wherever it is listed (reference order list,
+ * 提示词/上一段 rows, generic incoming/outgoing lists). Goes through the
+ * existing soft delete: 10-second undo toast + 回收站， and the target's
+ * 图N numbering renumbers tightly on the server.
+ */
+function DisconnectEdgeButton({
+  edge,
+  ariaLabel,
+  onNotice,
+  onDisconnected,
+}: {
+  edge: CanvasEdge;
+  ariaLabel: string;
+  onNotice: NoticeFn;
+  onDisconnected?: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const remove = useMutation({
+    mutationFn: () => api.deleteEdge({ id: edge.id }),
+    onSuccess: (r) => {
+      queryClient.invalidateQueries();
+      onDisconnected?.();
+      onNotice(r.message, { trashId: r.trashId });
+    },
+    onError: (e) => onNotice(e instanceof Error ? e.message : "断开连线失败，再试一次"),
+  });
+  return (
+    <button
+      type="button"
+      aria-label={ariaLabel}
+      title="断开这条连线（可撤销，进回收站）"
+      disabled={remove.isPending}
+      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-[var(--accent)] disabled:opacity-50"
+      onClick={(e) => {
+        e.stopPropagation();
+        remove.mutate();
+      }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      {remove.isPending ? (
+        <Loader2 size={15} className="animate-spin" />
+      ) : (
+        <Unlink size={15} />
+      )}
     </button>
   );
 }
@@ -2365,7 +2567,7 @@ export function App() {
                     d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`}
                     fill="none"
                     stroke={active ? "var(--accent)" : "var(--dim)"}
-                    strokeWidth={active ? 3 : 2}
+                    strokeWidth={active ? 4 : 2}
                     strokeDasharray={edge.label === "接上一段" ? undefined : "7 6"}
                     opacity={0.85}
                   />
@@ -2403,6 +2605,39 @@ export function App() {
               </span>
             );
           })}
+          {selectedEdge &&
+            (() => {
+              const from = nodeById.get(selectedEdge.fromId);
+              const to = nodeById.get(selectedEdge.toId);
+              if (!from || !to) return null;
+              const fg = nodeGeom(from, overrides);
+              const tg = nodeGeom(to, overrides);
+              const mx = (fg.x + fg.w + tg.x) / 2;
+              const my = (fg.y + fg.h / 2 + (tg.y + tg.h / 2)) / 2;
+              return (
+                <span
+                  className="absolute"
+                  style={{
+                    left: mx,
+                    top: my,
+                    zIndex: 9999,
+                    transform: `translate(-50%, -170%) scale(${Math.min(2.5, Math.max(0.6, 1 / viewport.k))})`,
+                  }}
+                >
+                  <span className="flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--accent)] bg-[var(--surface)] py-1 pl-3 pr-1 shadow-xl">
+                    <span className="text-xs font-semibold text-[var(--accent)]">
+                      已选中连线
+                    </span>
+                    <DisconnectEdgeButton
+                      edge={selectedEdge}
+                      ariaLabel={`断开连线「${from.title || "节点"}」到「${to.title || "节点"}」`}
+                      onNotice={showNotice}
+                      onDisconnected={() => setSelectedEdgeId(null)}
+                    />
+                  </span>
+                </span>
+              );
+            })()}
           {nodes.map((node) => {
             const linkedPromptNodes = incomingFor(node.id, nodes, edges)
               .map((r) => r.from)
@@ -5068,26 +5303,56 @@ function ReferenceOrderSection({
                 >
                   <ArrowDown size={15} />
                 </button>
+                <DisconnectEdgeButton
+                  edge={edge}
+                  ariaLabel={`断开与参考图「${from.title || "参考图"}」的连线`}
+                  onNotice={onNotice}
+                />
               </li>
             ))}
           </ul>
           <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
             上移/下移立即保存，编号马上更新；复制完整提示词、文生图忽略提醒、图生图和视频生成都按这个顺序。
+            每行右边的断开按钮可以断开这条连线，图号自动收紧，断错了可撤销恢复。
           </p>
         </>
       )}
 
       {otherIncoming.length > 0 && (
-        <p className="mt-2 px-1 text-xs leading-relaxed text-[var(--dim)]">
-          其它连入：
-          {otherIncoming
-            .map(
-              ({ from }) =>
-                `${from.kind === "video" ? "上一段" : from.kind === "prompt" ? "提示词" : KIND_LABEL[from.kind]}「${from.title || KIND_LABEL[from.kind]}」`,
-            )
-            .join("、")}
-          （不占图号）
-        </p>
+        <div className="mt-2">
+          <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+            其它连入（不占图号）：
+          </p>
+          <ul className="mt-1.5 space-y-1.5">
+            {otherIncoming.map(({ edge, from }) => (
+              <li
+                key={edge.id}
+                className="flex items-center gap-2 rounded-xl border border-[var(--border)] px-2.5 py-2"
+              >
+                <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--dim)]">
+                  {from.kind === "video"
+                    ? "上一段"
+                    : from.kind === "prompt"
+                      ? "提示词"
+                      : KIND_LABEL[from.kind]}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`打开「${from.title || KIND_LABEL[from.kind]}」`}
+                  className="min-w-0 flex-1 truncate text-left text-sm font-medium"
+                  onClick={() => onSelectNode(from.id)}
+                >
+                  {from.title || KIND_LABEL[from.kind]}
+                </button>
+                <DisconnectEdgeButton
+                  edge={edge}
+                  ariaLabel={`断开与${from.kind === "prompt" ? "提示词" : from.kind === "video" ? "上一段" : KIND_LABEL[from.kind]}「${from.title || KIND_LABEL[from.kind]}」的连线`}
+                  onNotice={onNotice}
+                />
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       <div className="mt-3 border-t border-[var(--border)] pt-3">
@@ -5503,13 +5768,14 @@ function NodeCard({
       )}
 
       {showMedia && !isVideoMedia && node.kind === "reference" && (
-        <div className="px-3.5 pb-2">
+        <div className="space-y-1.5 px-3.5 pb-2">
           <DeriveImageButton
             node={node}
             variant="card"
             onNotice={onNotice}
             onCreated={onSelectNode}
           />
+          <ConvertBackToImageButton node={node} variant="card" onNotice={onNotice} />
         </div>
       )}
 
@@ -5681,11 +5947,12 @@ function EdgeInspector({
             className="flex items-center gap-1.5 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm text-[var(--accent)] disabled:opacity-60"
             onClick={() => remove.mutate()}
           >
-            <Trash2 size={15} /> 删除连线
+            <Unlink size={15} /> 断开连线
           </button>
         </div>
         <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
-          删除后进回收站，可撤销恢复到原来的顺序编号；刷新后也能在顶栏「回收站」里恢复。
+          断开后对方的参考图编号自动收紧；这条线进回收站，可撤销恢复到原来的顺序编号，
+          刷新后也能在顶栏「回收站」里恢复。也可以在节点面板的连线列表里逐条断开。
         </p>
       </div>
     </section>
@@ -9061,6 +9328,14 @@ function Inspector({
     (r) => r.from.kind === "video" && !isStitchedOutput(r.from),
   )?.from;
   const stitchedOutput = isStitchedOutput(node);
+  // Links out of this node, for the panel's 断开连线 list (the mirror of
+  // the incoming lists): disconnecting here is the same soft delete as
+  // clicking the line itself.
+  const outgoing = edges
+    .filter((e) => e.fromId === node.id)
+    .sort(compareEdges)
+    .map((edge) => ({ edge, to: nodes.find((n) => n.id === edge.toId) }))
+    .filter((r): r is { edge: CanvasEdge; to: CanvasNode } => !!r.to);
   const firstFrameRef = incoming.find(
     (r) =>
       (r.from.kind === "reference" || r.from.kind === "image") &&
@@ -9758,7 +10033,7 @@ function Inspector({
                 {body.trim()
                   ? "，生成只会按下面框里写的内容。"
                   : "，下面框里也是空的，还不能生成。"}
-                点那条线删掉它，再从提示词节点连到这个
+                在下面「连出去的节点」里断开这条线（或点画布上的线断开），再从提示词节点连到这个
                 {node.kind === "video" ? "视频段" : "图片节点"}（提示词 →{" "}
                 {node.kind === "video" ? "视频段" : "图片节点"}），提示词全文就会带入，
                 下面框里可以不写。
@@ -9871,11 +10146,11 @@ function Inspector({
           <Field label="连进来的节点（参考图顺序就是图1、图2、图3）">
             <ul className="space-y-1.5">
               {incoming.map(({ edge, from }) => (
-                <li key={edge.id}>
+                <li key={edge.id} className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => onSelectNode(from.id)}
-                    className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-left text-sm hover:bg-[var(--surface-2)]"
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-left text-sm hover:bg-[var(--surface-2)]"
                   >
                     <span className="text-xs text-[var(--dim)]">
                       {from.kind === "video"
@@ -9903,9 +10178,49 @@ function Inspector({
                       <span className="shrink-0 text-[11px] text-[var(--amber)]">还没图</span>
                     )}
                   </button>
+                  <DisconnectEdgeButton
+                    edge={edge}
+                    ariaLabel={`断开与「${from.title || KIND_LABEL[from.kind]}」的连线`}
+                    onNotice={onNotice}
+                  />
                 </li>
               ))}
             </ul>
+            <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+              每行右边的按钮断开这条连线，图号自动收紧，断错了可撤销恢复。
+            </p>
+          </Field>
+        )}
+
+        {outgoing.length > 0 && (
+          <Field label="连出去的节点（这个节点喂给谁）">
+            <ul className="space-y-1.5">
+              {outgoing.map(({ edge, to }) => (
+                <li key={edge.id} className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode(to.id)}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-left text-sm hover:bg-[var(--surface-2)]"
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      → {to.title || KIND_LABEL[to.kind]}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                      {edge.label || KIND_LABEL[to.kind]}
+                    </span>
+                  </button>
+                  <DisconnectEdgeButton
+                    edge={edge}
+                    ariaLabel={`断开连到「${to.title || KIND_LABEL[to.kind]}」的连线`}
+                    onNotice={onNotice}
+                  />
+                </li>
+              ))}
+            </ul>
+            <p className="mt-1.5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+              断开后对方就不再带这个节点生成；断错了可撤销恢复到原顺序。
+              也可以直接点画布上的连线断开。
+            </p>
           </Field>
         )}
 
@@ -9957,6 +10272,17 @@ function Inspector({
                 {node.mediaUrl
                   ? `一键在旁边新建图片节点（不是新建参考图）并自动连线，按当前「${meta.role ?? "自由参考"}」职责带图；这张参考图本身不会被覆盖。写好提示词后，在新节点点「图生图（带参考图）」，生成满意了再把那个图片节点「转为参考图」。`
                   : "先上传图片，才能以此图新建图片节点。"}
+              </p>
+              <ConvertBackToImageButton
+                node={node}
+                variant="panel"
+                onNotice={onNotice}
+                beforeConvert={saveThen}
+              />
+              <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
+                {node.mediaUrl
+                  ? "误触「转为参考图」转过来的，或想直接拿这张图继续生成，点「转回图片节点」：原地变回图片节点，当前图、版本历史、正文、位置和全部连线保留，文生图/图生图和模型选择恢复（转为参考图前选的预设会一并恢复）；锁定职责会被清除，之后再转为参考图时重新选。"
+                  : "先上传图片，才能转回图片节点。"}
               </p>
             </>
           )}
@@ -10043,7 +10369,7 @@ function Inspector({
               </p>
               <p className="px-1 text-xs leading-relaxed text-[var(--dim)]">
                 {node.mediaUrl
-                  ? "对当前版满意、想拿它当下一张图或视频段的参考时，点「转为参考图」：原地变成参考图节点，当前版、版本历史和已有连线都不动，之后能选锁定职责（锁脸、锁服装、锁背景、首帧…）。转过去之后就不能再在这里文生图/图生图了。"
+                  ? "对当前版满意、想拿它当下一张图或视频段的参考时，点「转为参考图」（会先弹确认，防误触）：原地变成参考图节点，当前版、版本历史和已有连线都不动，之后能选锁定职责（锁脸、锁服装、锁背景、首帧…）。转过去之后不能再在这里文生图/图生图，但随时可以「转回图片节点」原样恢复。"
                   : "先生成一张图，之后点上面的「转为参考图」，就能把这张图变成能选锁定职责的参考图节点。"}
               </p>
             </>

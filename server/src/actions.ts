@@ -6219,7 +6219,7 @@ export const Actions = {
           ok: true as const,
           trashId: record.id,
           title,
-          message: `已删除连线${title}${edge.label ? `（${edge.label}）` : ""}，已进回收站，可撤销恢复到原顺序`,
+          message: `已断开连线${title}${edge.label ? `（${edge.label}）` : ""}，已进回收站，可撤销恢复到原顺序`,
         };
       });
     },
@@ -7877,7 +7877,7 @@ export const Actions = {
 
   convertImageToReference: defineAction({
     description:
-      "转为参考图： turns an image node that already has a picture (generated or uploaded) into a reference node in place, keeping its current-version picture, its whole result version history, title, text, position, and links, so it gains a lock-role selector （锁脸/锁服装/锁背景/首帧/尾帧/自由参考） for feeding later image or video generation; restoring another version afterwards changes the picture it feeds downstream.",
+      "转为参考图： turns an image node that already has a picture (generated or uploaded) into a reference node in place, keeping its current-version picture, its whole result version history, title, text, position, links, orientation, and selected image-model preset (kept in meta so 转回图片节点 restores them), so it gains a lock-role selector （锁脸/锁服装/锁背景/首帧/尾帧/自由参考） for feeding later image or video generation; restoring another version afterwards changes the picture it feeds downstream. Reversible via convertReferenceToImage.",
     request: z.object({ nodeId: z.number().int() }),
     response: z.object({ id: z.number(), title: z.string(), role: z.string() }),
     async handler(ctx, args) {
@@ -7898,13 +7898,14 @@ export const Actions = {
         .set({
           kind: "reference",
           // The picture is now an input to lock from, not a generation
-          // target: drop the image-only orientation, keep everything else
-          // (the prompt text stays as this reference's description).
+          // target. Keep orientation and imageModelPresetId in meta
+          // (unused while it is a reference) so 转回图片节点 restores
+          // the exact model/orientation the node had — an accidental
+          // conversion must not lose the user's preset choice. The
+          // prompt text stays as this reference's description.
           meta: JSON.stringify({
             ...meta,
             role,
-            orientation: undefined,
-            imageModelPresetId: undefined,
           }),
           updatedAt: new Date(),
         })
@@ -7937,6 +7938,60 @@ export const Actions = {
         })
         .where(eq(schema.referenceGroupMembers.nodeId, node.id));
       return { id: node.id, title: node.title || "参考图", role };
+    },
+  }),
+
+  convertReferenceToImage: defineAction({
+    description:
+      "转回图片节点： turns a reference node back into an image node in place — the undo for an accidental 转为参考图， and equally valid for a plain uploaded reference. Keeps the current-version picture, whole result version history, title, text, position, and every link; clears the lock role (and any 取帧 marking); restores the orientation and image-model preset kept in meta at conversion time (nodes converted before that was kept simply return on the built-in model). 文生图/图生图 and the model selector come back. Refused while generating.",
+    request: z.object({ nodeId: z.number().int() }),
+    response: z.object({
+      id: z.number(),
+      title: z.string(),
+      imageModelPresetId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind === "image")
+        throw new Error("这已经是图片节点了，可以直接文生图/图生图");
+      if (node.kind !== "reference")
+        throw new Error("只有参考图节点能转回图片节点");
+      if (node.status === "generating")
+        throw new Error("这个节点还在生成中，等它好了再转回图片节点");
+      if (!node.blobKey || !node.contentType?.startsWith("image/"))
+        throw new Error("这张参考图还没有图，先上传图片，再转回图片节点");
+      const meta = parseMeta(node.meta);
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.nodes)
+        .set({
+          kind: "image",
+          // Lock role and 取帧 marking belong to reference duty; drop
+          // them. Orientation and imageModelPresetId stay in meta —
+          // they are exactly what the image node resumes with (absent
+          // on nodes converted before they were preserved, which then
+          // resume on the built-in model / default orientation).
+          // Links are untouched: downstream edges keep their labels,
+          // so this node keeps feeding them as 图N in the same place.
+          meta: JSON.stringify({
+            ...meta,
+            role: undefined,
+            frameOf: undefined,
+            frameAtSec: undefined,
+            frameVersionId: undefined,
+            frameVersionNumber: undefined,
+            autoTailFrame: undefined,
+          }),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, node.id));
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return {
+        id: node.id,
+        title: node.title || "图片",
+        imageModelPresetId: meta.imageModelPresetId ?? null,
+      };
     },
   }),
 
