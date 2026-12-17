@@ -66,6 +66,11 @@ type ImageModelPreset = ApiResponse<
   typeof api,
   "listImageModelPresets"
 >["presets"][number];
+type VisionModelPreset = ApiResponse<
+  typeof api,
+  "listVisionModelPresets"
+>["presets"][number];
+type ModelPresetKind = "image" | "vision";
 type CanvasData = ApiResponse<typeof api, "getCanvas">;
 type CanvasInfo = ApiResponse<typeof api, "listCanvases">["canvases"][number];
 type CanvasNode = CanvasData["nodes"][number];
@@ -2043,7 +2048,7 @@ function CanvasApp() {
   const [notice, setNotice] = useState("");
   const [dismissedEmptyIds, setDismissedEmptyIds] = useState<ReadonlySet<number>>(new Set());
   const [managerOpen, setManagerOpen] = useState(false);
-  const [modelManagerOpen, setModelManagerOpen] = useState(false);
+  const [modelManagerTab, setModelManagerTab] = useState<ModelPresetKind | null>(null);
   const [groupManagerOpen, setGroupManagerOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   // Node search panel (expandable from the top bar so phones keep a
@@ -2278,6 +2283,16 @@ function CanvasApp() {
     () => presetsQuery.data?.presets ?? [],
     [presetsQuery.data],
   );
+  const visionPresetsQuery = useQuery({
+    queryKey: ["visionModelPresets"],
+    queryFn: () => api.listVisionModelPresets({}),
+  });
+  const visionModelPresets = useMemo(
+    () => visionPresetsQuery.data?.presets ?? [],
+    [visionPresetsQuery.data],
+  );
+  const selectedVisionPresetId =
+    visionPresetsQuery.data?.selectedPresetId ?? null;
   const trashQuery = useQuery({
     queryKey: ["trash"],
     queryFn: () => api.listTrash({}),
@@ -2371,6 +2386,37 @@ function CanvasApp() {
     [armUndoToastTimer],
   );
 
+  // The check-model choice is global and remembered server-side; update
+  // the selector at once, then persist (revert + notice on failure).
+  const selectVisionPreset = useCallback(
+    (presetId: number | null) => {
+      const previous = queryClient.getQueryData<{
+        presets: VisionModelPreset[];
+        selectedPresetId: number | null;
+      }>(["visionModelPresets"]);
+      if (previous) {
+        queryClient.setQueryData(["visionModelPresets"], {
+          ...previous,
+          selectedPresetId: presetId,
+        });
+      }
+      void api
+        .setConsistencyVisionModel({ presetId })
+        .then(() =>
+          queryClient.invalidateQueries({ queryKey: ["visionModelPresets"] }),
+        )
+        .catch((e: unknown) => {
+          if (previous) {
+            queryClient.setQueryData(["visionModelPresets"], previous);
+          }
+          showNotice(
+            e instanceof Error ? e.message : "检查模型没保存上，再选一次",
+          );
+        });
+    },
+    [queryClient, showNotice],
+  );
+
   /**
    * Restore one trash entry (undo toast or 回收站）. On success the user
    * lands on the restored thing: its canvas (switched if needed) with
@@ -2428,7 +2474,7 @@ function CanvasApp() {
         } else if (result.groupId != null) {
           setGroupManagerOpen(true);
         } else if (result.presetId != null) {
-          setModelManagerOpen(true);
+          setModelManagerTab(result.presetKind ?? "image");
         }
         showNotice(result.message);
         return true;
@@ -3289,7 +3335,7 @@ function CanvasApp() {
                     onGenInFlightChange={setGenInFlightMode}
                     onImageGenModeChange={setImageGenMode}
                     onNotice={showNotice}
-                    onOpenModelPresets={() => setModelManagerOpen(true)}
+                    onOpenModelPresets={() => setModelManagerTab("image")}
                     onSelectNode={(id) => {
                       setSelectedId(id);
                       setSelectedEdgeId(null);
@@ -3417,15 +3463,15 @@ function CanvasApp() {
         </button>
         <button
           type="button"
-          aria-label="生图模型配置"
-          onClick={() => setModelManagerOpen(true)}
+          aria-label="模型配置"
+          onClick={() => setModelManagerTab("image")}
           className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 px-2.5 py-2.5 sm:px-3 text-xs font-medium shadow-lg backdrop-blur hover:bg-[var(--surface-2)]"
         >
           <Cpu size={14} className="shrink-0 text-[var(--accent)]" />
-          <span className="hidden min-[520px]:inline">生图模型</span>
-          {imageModelPresets.length > 0 && (
+          <span className="hidden min-[520px]:inline">模型</span>
+          {imageModelPresets.length + visionModelPresets.length > 0 && (
             <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--dim)]">
-              {imageModelPresets.length}
+              {imageModelPresets.length + visionModelPresets.length}
             </span>
           )}
         </button>
@@ -3690,10 +3736,12 @@ function CanvasApp() {
         />
       )}
 
-      {modelManagerOpen && (
-        <ImageModelPresetManager
-          presets={imageModelPresets}
-          onClose={() => setModelManagerOpen(false)}
+      {modelManagerTab && (
+        <ModelPresetManager
+          initialTab={modelManagerTab}
+          imagePresets={imageModelPresets}
+          visionPresets={visionModelPresets}
+          onClose={() => setModelManagerTab(null)}
           onNotice={showNotice}
         />
       )}
@@ -3746,7 +3794,12 @@ function CanvasApp() {
           onOpenReferenceGroups={() => setGroupManagerOpen(true)}
           imageModelPresets={imageModelPresets}
           presetsLoaded={!presetsQuery.isPending}
-          onOpenModelPresets={() => setModelManagerOpen(true)}
+          onOpenModelPresets={() => setModelManagerTab("image")}
+          visionModelPresets={visionModelPresets}
+          visionPresetsLoaded={!visionPresetsQuery.isPending}
+          selectedVisionPresetId={selectedVisionPresetId}
+          onSelectVisionPreset={selectVisionPreset}
+          onOpenVisionModelPresets={() => setModelManagerTab("vision")}
           onClose={() => setSelectedId(null)}
           onNotice={showNotice}
           onConnectStart={() => {
@@ -3778,7 +3831,7 @@ function CanvasApp() {
               onGenInFlightChange={setGenInFlightMode}
               onImageGenModeChange={setImageGenMode}
               onNotice={showNotice}
-              onOpenModelPresets={() => setModelManagerOpen(true)}
+              onOpenModelPresets={() => setModelManagerTab("image")}
               onSelectNode={(id) => {
                 setSelectedId(id);
                 setSelectedEdgeId(null);
@@ -3812,7 +3865,7 @@ function CanvasApp() {
               onGenInFlightChange={setGenInFlightMode}
               onImageGenModeChange={setImageGenMode}
               onNotice={showNotice}
-              onOpenModelPresets={() => setModelManagerOpen(true)}
+              onOpenModelPresets={() => setModelManagerTab("image")}
               onSelectNode={(id) => {
                 setSelectedId(id);
                 setSelectedEdgeId(null);
@@ -4823,28 +4876,129 @@ interface PresetDraft {
 }
 
 /**
- * Global preset image-model configurations, shared across canvases. The
- * user enters their own endpoint / model / key here; nothing is wired
- * into the built-in flow. A fresh manager opens on a template carrying
- * the example model name, with endpoint and key left blank to fill in —
- * an incomplete preset can be saved but cannot generate.
+ * Preset model manager with two tabs: 生图模型 (image generation) and
+ * 视觉模型 (consistency checking), both global across canvases and
+ * sharing the same form experience. Opens on the tab the entry point
+ * asked for; switching tabs keeps each tab's own list and draft state
+ * separate (keyed remount).
  */
-function ImageModelPresetManager({
-  presets,
+function ModelPresetManager({
+  initialTab,
+  imagePresets,
+  visionPresets,
   onClose,
   onNotice,
 }: {
-  presets: ImageModelPreset[];
+  initialTab: ModelPresetKind;
+  imagePresets: ImageModelPreset[];
+  visionPresets: VisionModelPreset[];
   onClose: () => void;
   onNotice: NoticeFn;
 }) {
+  const [tab, setTab] = useState<ModelPresetKind>(initialTab);
+  const tabs: { kind: ModelPresetKind; label: string; count: number }[] = [
+    { kind: "image", label: "生图模型", count: imagePresets.length },
+    { kind: "vision", label: "视觉模型", count: visionPresets.length },
+  ];
+  return (
+    <div
+      className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 sm:items-center sm:p-6"
+      onClick={onClose}
+      role="presentation"
+    >
+      <section
+        aria-label="预设模型配置"
+        className="max-h-[90%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display flex items-center gap-2 text-xl leading-snug">
+              <Cpu size={19} className="text-[var(--accent)]" />
+              预设模型配置
+              <Hint label="预设模型配置">
+                生图模型在每个图片节点的「生图模型」里选择；视觉模型在一致性检查的「检查模型」里选择，
+                只用来看图比对、回文字结论，不生成图片。不选预设时都走自带模型，原流程不变；预设跨画布共用。
+              </Hint>
+            </h2>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭模型配置"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+        <div
+          role="tablist"
+          aria-label="预设模型类型"
+          className="mt-4 flex rounded-full border border-[var(--border)] bg-[var(--surface-2)] p-1"
+        >
+          {tabs.map(({ kind, label, count }) => (
+            <button
+              key={kind}
+              type="button"
+              role="tab"
+              aria-selected={tab === kind}
+              aria-label={`${label}预设`}
+              onClick={() => setTab(kind)}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-full px-3 py-2 text-sm font-medium ${
+                tab === kind
+                  ? "bg-[var(--surface)] shadow"
+                  : "text-[var(--dim)] hover:text-[var(--text)]"
+              }`}
+            >
+              {label}
+              {count > 0 && (
+                <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--dim)]">
+                  {count}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+        <ModelPresetTab
+          key={tab}
+          kind={tab}
+          presets={tab === "vision" ? visionPresets : imagePresets}
+          onNotice={onNotice}
+        />
+      </section>
+    </div>
+  );
+}
+
+/**
+ * One tab of the preset model manager (生图 or 视觉）: the user enters
+ * their own endpoint / model / key here; nothing is wired into the
+ * built-in flow. A fresh tab opens on a template (the image tab carries
+ * the example model name) with endpoint and key blank to fill in — an
+ * incomplete preset can be saved but cannot generate/check. Editing
+ * with a blank key keeps the saved key; deletion goes to the trash.
+ */
+function ModelPresetTab({
+  kind,
+  presets,
+  onNotice,
+}: {
+  kind: ModelPresetKind;
+  presets: (ImageModelPreset | VisionModelPreset)[];
+  onNotice: NoticeFn;
+}) {
+  const isVision = kind === "vision";
+  const kindLabel = isVision ? "视觉" : "生图";
+  const fields = isVision
+    ? FIELDS.createVisionModelPreset
+    : FIELDS.createImageModelPreset;
   const queryClient = useQueryClient();
   const invalidate = () => queryClient.invalidateQueries();
   const template = (): PresetDraft => ({
     id: null,
-    name: "我的生图模型",
+    name: isVision ? "我的视觉模型" : "我的生图模型",
     endpoint: "",
-    model: "gemini-2.5-flash-image-preview",
+    model: isVision ? "" : "gemini-2.5-flash-image-preview",
     apiKey: "",
     clearApiKey: false,
   });
@@ -4861,7 +5015,10 @@ function ImageModelPresetManager({
   const save = useMutation({
     mutationFn: async (d: PresetDraft) => {
       if (d.id != null) {
-        return api.updateImageModelPreset({
+        const update = isVision
+          ? api.updateVisionModelPreset
+          : api.updateImageModelPreset;
+        return update({
           id: d.id,
           name: d.name.trim(),
           endpoint: d.endpoint.trim(),
@@ -4871,7 +5028,10 @@ function ImageModelPresetManager({
           protocol: "openai-chat-completions",
         });
       }
-      return api.createImageModelPreset({
+      const create = isVision
+        ? api.createVisionModelPreset
+        : api.createImageModelPreset;
+      return create({
         name: d.name.trim(),
         endpoint: d.endpoint.trim(),
         model: d.model.trim(),
@@ -4886,14 +5046,19 @@ function ImageModelPresetManager({
       setShowKey(false);
       onNotice(
         r.preset.complete
-          ? `预设「${r.preset.name}」已保存，在图片节点的「生图模型」里选它就能生成`
-          : `预设「${r.preset.name}」已保存，但还没填完整（缺${r.preset.missingFields.join("、")}），补齐前不能用它生成`,
+          ? isVision
+            ? `视觉预设「${r.preset.name}」已保存，在一致性检查的「检查模型」里选它就能用它检查`
+            : `预设「${r.preset.name}」已保存，在图片节点的「生图模型」里选它就能生成`
+          : `预设「${r.preset.name}」已保存，但还没填完整（缺${r.preset.missingFields.join("、")}），补齐前不能用它${isVision ? "检查" : "生成"}`,
       );
     },
     onError,
   });
   const duplicate = useMutation({
-    mutationFn: (id: number) => api.duplicateImageModelPreset({ id }),
+    mutationFn: (id: number) =>
+      isVision
+        ? api.duplicateVisionModelPreset({ id })
+        : api.duplicateImageModelPreset({ id }),
     onSuccess: (r) => {
       invalidate();
       onNotice(`已复制为「${r.preset.name}」（含已保存的 Key，可改名区分）`);
@@ -4901,7 +5066,10 @@ function ImageModelPresetManager({
     onError,
   });
   const remove = useMutation({
-    mutationFn: (id: number) => api.deleteImageModelPreset({ id }),
+    mutationFn: (id: number) =>
+      isVision
+        ? api.deleteVisionModelPreset({ id })
+        : api.deleteImageModelPreset({ id }),
     onSuccess: (r) => {
       invalidate();
       setConfirmDeleteId(null);
@@ -4937,297 +5105,277 @@ function ImageModelPresetManager({
     "mt-1.5 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--accent)]";
 
   return (
-    <div
-      className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 sm:items-center sm:p-6"
-      onClick={onClose}
-      role="presentation"
+    <>
+{draft ? (
+  <div className="mt-4 rounded-2xl border border-[var(--accent)]/50 bg-[var(--surface-2)]/60 p-4">
+    <p className="text-sm font-semibold">
+      {draft.id != null ? `编辑预设「${editingPreset?.name ?? draft.name}」` : `新增${kindLabel}预设`}
+    </p>
+    {draft.id == null && presets.length === 0 && !isVision && (
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        已预填示例模型名，接口地址和 API Key 待录入。
+      </p>
+    )}
+    <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-name">
+      配置名称
+    </label>
+    <input
+      id="preset-name"
+      {...fields.name}
+      value={draft.name}
+      onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+      placeholder={isVision ? "如：我的 Gemini 视觉" : "如：我的 Gemini 生图"}
+      className={inputClass}
+    />
+    <label className="mt-3 flex items-center gap-0.5 text-xs font-medium text-[var(--dim)]" htmlFor="preset-endpoint">
+      接口完整地址
+      <Hint label="接口完整地址">
+        填完整地址；只填到 https://你的域名/v1 也会自动补 /chat/completions。
+      </Hint>
+    </label>
+    <input
+      id="preset-endpoint"
+      {...fields.endpoint}
+      value={draft.endpoint}
+      onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
+      placeholder="https://你的域名/v1/chat/completions"
+      inputMode="url"
+      autoCapitalize="off"
+      autoCorrect="off"
+      className={inputClass}
+    />
+    <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-model">
+      模型名
+    </label>
+    <input
+      id="preset-model"
+      {...fields.model}
+      value={draft.model}
+      onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+      placeholder={isVision ? "填支持看图的模型名" : "如：gemini-2.5-flash-image-preview"}
+      autoCapitalize="off"
+      autoCorrect="off"
+      className={inputClass}
+    />
+    <label className="mt-3 flex items-center gap-0.5 text-xs font-medium text-[var(--dim)]" htmlFor="preset-protocol">
+      协议类型
+      <Hint label="协议类型">
+        {isVision
+          ? "检查时发 text + image_url 数组：结果图（视频首/中/尾3帧）和参考图以 data URI 带入，模型回文字逐项结论；需要接口支持多模态看图。"
+          : "文生图发纯文本 content；图生图发 text + image_url 数组，参考图按连接顺序以 data URI 带入，锁定职责写在文字里。"}
+      </Hint>
+    </label>
+    <select
+      id="preset-protocol"
+      aria-label="协议类型"
+      value="openai-chat-completions"
+      onChange={() => undefined}
+      className={inputClass}
     >
-      <section
-        aria-label="预设生图模型配置"
-        className="max-h-[90%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
-        onClick={(e) => e.stopPropagation()}
+      <option value="openai-chat-completions">
+        OpenAI 兼容 · POST /v1/chat/completions
+      </option>
+    </select>
+    <label className="mt-3 flex items-center gap-0.5 text-xs font-medium text-[var(--dim)]" htmlFor="preset-api-key">
+      API Key
+      <Hint label="API Key">
+        Key 只保存在这个空间的服务端，保存后只显示已设置/掩码，不回显完整内容；
+        {isVision ? "检查" : "生成"}请求由服务端带 Authorization: Bearer 发出。
+      </Hint>
+    </label>
+    <div className="relative">
+      <input
+        id="preset-api-key"
+        {...fields.apiKey}
+        type={showKey ? "text" : "password"}
+        value={draft.apiKey}
+        onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
+        placeholder={
+          editingPreset?.hasApiKey
+            ? "已设置（••••••••），留空不修改"
+            : "粘贴你的 API Key"
+        }
+        autoComplete="off"
+        autoCapitalize="off"
+        autoCorrect="off"
+        className={`${inputClass} pr-11`}
+      />
+      <button
+        type="button"
+        aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+        className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface)]"
+        style={{ minHeight: 32 }}
+        onClick={() => setShowKey((v) => !v)}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="font-display flex items-center gap-2 text-xl leading-snug">
-              <Cpu size={19} className="text-[var(--accent)]" />
-              预设生图模型配置
-              <Hint label="预设生图模型配置">
-                录入你自己的生图接口，保存后在每个图片节点的「生图模型」里选择。
-                不选预设的节点仍走自带模型，原流程不变；预设跨画布共用。
-              </Hint>
-            </h2>
+        {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
+      </button>
+    </div>
+    {editingPreset?.hasApiKey && (
+      <label className="mt-2 flex items-center gap-2 text-sm text-[var(--dim)]">
+        <input
+          type="checkbox"
+          checked={draft.clearApiKey}
+          onChange={(e) => setDraft({ ...draft, clearApiKey: e.target.checked })}
+          className="h-4 w-4"
+        />
+        清除已保存的 API Key
+      </label>
+    )}
+    {formError && (
+      <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm text-[var(--accent)]">
+        {formError}
+      </p>
+    )}
+    <div className="mt-4 flex gap-2">
+      <button
+        type="button"
+        disabled={save.isPending}
+        onClick={submitDraft}
+        className="flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+      >
+        {save.isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
+        {draft.id != null ? "保存修改" : "保存预设"}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setDraft(null);
+          setFormError("");
+          setShowKey(false);
+        }}
+        className="rounded-full border border-[var(--border)] px-5 py-3 text-sm"
+      >
+        取消
+      </button>
+    </div>
+  </div>
+) : (
+  <button
+    type="button"
+    onClick={() => setDraft({ ...template(), name: "" })}
+    className="mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)]"
+  >
+    <Plus size={16} /> 新增{kindLabel}预设
+  </button>
+)}
+
+{presets.length === 0 && !draft && (
+  <p className="mt-4 px-1 text-sm leading-relaxed text-[var(--dim)]">
+    还没有预设。
+  </p>
+)}
+
+<ul className="mt-4 space-y-2 pb-safe">
+  {presets.map((preset) => {
+    if (confirmDeleteId === preset.id) {
+      return (
+        <li
+          key={preset.id}
+          className="rounded-2xl border border-[var(--accent)] bg-[var(--accent)]/8 p-3.5"
+        >
+          <p className="text-sm leading-relaxed">
+            {isVision ? (
+                <>
+                  删除视觉预设「{preset.name}」？如果它正被选作检查模型，
+                  一致性检查会回到自带视觉模型，已有结论不受影响。
+                  删除后进回收站，可撤销恢复并重新选回。
+                </>
+              ) : (
+                <>
+                  删除预设「{preset.name}」？用它的图片节点会回到自带模型，
+                节点和已有图片不受影响。删除后进回收站，可撤销恢复预设，
+                并重新选回没有改过模型的节点。
+                </>
+              )}
+          </p>
+          <div className="mt-3 flex gap-2">
+            <button
+              type="button"
+              disabled={remove.isPending}
+              className="flex-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+              onClick={() => remove.mutate(preset.id)}
+            >
+              确认删除这个预设
+            </button>
+            <button
+              type="button"
+              className="flex-1 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm"
+              onClick={() => setConfirmDeleteId(null)}
+            >
+              取消
+            </button>
           </div>
+        </li>
+      );
+    }
+    return (
+      <li key={preset.id} className="rounded-2xl border border-[var(--border)] p-3.5">
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
+            {preset.name}
+          </span>
+          {preset.complete ? (
+            <span className="shrink-0 rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--cyan)]">
+              {isVision ? "可检查" : "可生成"}
+            </span>
+          ) : (
+            <span className="shrink-0 rounded-full bg-[var(--amber)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--amber)]">
+              未填完整 · 缺{preset.missingFields.join("、")}
+            </span>
+          )}
+        </div>
+        <p className="mt-1.5 break-all text-xs leading-relaxed text-[var(--dim)]">
+          模型：{preset.model || "未填模型名"}
+          <br />
+          接口：{preset.endpoint || "未填接口地址"}
+          <br />
+          协议：OpenAI 兼容 · POST /v1/chat/completions
+          <br />
+          API Key：{preset.hasApiKey ? `已设置 ${preset.apiKeyMasked ?? "••••••••"}` : "未设置"}
+        </p>
+        <div className="mt-2.5 flex gap-2">
           <button
             type="button"
-            aria-label="关闭生图模型配置"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--surface-2)]"
-            onClick={onClose}
+            aria-label={`编辑预设「${preset.name}」`}
+            onClick={() => {
+              setDraft({
+                id: preset.id,
+                name: preset.name,
+                endpoint: preset.endpoint,
+                model: preset.model,
+                apiKey: "",
+                clearApiKey: false,
+              });
+              setFormError("");
+              setShowKey(false);
+            }}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm hover:bg-[var(--surface-2)]"
           >
-            <X size={18} />
+            <Pencil size={14} /> 编辑
+          </button>
+          <button
+            type="button"
+            aria-label={`复制预设「${preset.name}」`}
+            disabled={duplicate.isPending}
+            onClick={() => duplicate.mutate(preset.id)}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm hover:bg-[var(--surface-2)] disabled:opacity-60"
+          >
+            <Copy size={14} /> 复制
+          </button>
+          <button
+            type="button"
+            aria-label={`删除预设「${preset.name}」`}
+            onClick={() => setConfirmDeleteId(preset.id)}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm text-[var(--accent)] hover:bg-[var(--surface-2)]"
+          >
+            <Trash2 size={14} /> 删除
           </button>
         </div>
-
-        {draft ? (
-          <div className="mt-4 rounded-2xl border border-[var(--accent)]/50 bg-[var(--surface-2)]/60 p-4">
-            <p className="text-sm font-semibold">
-              {draft.id != null ? `编辑预设「${editingPreset?.name ?? draft.name}」` : "新增预设"}
-            </p>
-            {draft.id == null && presets.length === 0 && (
-              <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                已预填示例模型名，接口地址和 API Key 待录入。
-              </p>
-            )}
-            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-name">
-              配置名称
-            </label>
-            <input
-              id="preset-name"
-              {...FIELDS.createImageModelPreset.name}
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              placeholder="如：我的 Gemini 生图"
-              className={inputClass}
-            />
-            <label className="mt-3 flex items-center gap-0.5 text-xs font-medium text-[var(--dim)]" htmlFor="preset-endpoint">
-              接口完整地址
-              <Hint label="接口完整地址">
-                填完整地址；只填到 https://你的域名/v1 也会自动补 /chat/completions。
-              </Hint>
-            </label>
-            <input
-              id="preset-endpoint"
-              {...FIELDS.createImageModelPreset.endpoint}
-              value={draft.endpoint}
-              onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
-              placeholder="https://你的域名/v1/chat/completions"
-              inputMode="url"
-              autoCapitalize="off"
-              autoCorrect="off"
-              className={inputClass}
-            />
-            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="preset-model">
-              模型名
-            </label>
-            <input
-              id="preset-model"
-              {...FIELDS.createImageModelPreset.model}
-              value={draft.model}
-              onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-              placeholder="如：gemini-2.5-flash-image-preview"
-              autoCapitalize="off"
-              autoCorrect="off"
-              className={inputClass}
-            />
-            <label className="mt-3 flex items-center gap-0.5 text-xs font-medium text-[var(--dim)]" htmlFor="preset-protocol">
-              协议类型
-              <Hint label="协议类型">
-                文生图发纯文本 content；图生图发 text + image_url 数组，
-                参考图按连接顺序以 data URI 带入，锁定职责写在文字里。
-              </Hint>
-            </label>
-            <select
-              id="preset-protocol"
-              aria-label="协议类型"
-              value="openai-chat-completions"
-              onChange={() => undefined}
-              className={inputClass}
-            >
-              <option value="openai-chat-completions">
-                OpenAI 兼容 · POST /v1/chat/completions
-              </option>
-            </select>
-            <label className="mt-3 flex items-center gap-0.5 text-xs font-medium text-[var(--dim)]" htmlFor="preset-api-key">
-              API Key
-              <Hint label="API Key">
-                Key 只保存在这个空间的服务端，保存后只显示已设置/掩码，不回显完整内容；
-                生成请求由服务端带 Authorization: Bearer 发出。
-              </Hint>
-            </label>
-            <div className="relative">
-              <input
-                id="preset-api-key"
-                {...FIELDS.createImageModelPreset.apiKey}
-                type={showKey ? "text" : "password"}
-                value={draft.apiKey}
-                onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                placeholder={
-                  editingPreset?.hasApiKey
-                    ? "已设置（••••••••），留空不修改"
-                    : "粘贴你的 API Key"
-                }
-                autoComplete="off"
-                autoCapitalize="off"
-                autoCorrect="off"
-                className={`${inputClass} pr-11`}
-              />
-              <button
-                type="button"
-                aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface)]"
-                style={{ minHeight: 32 }}
-                onClick={() => setShowKey((v) => !v)}
-              >
-                {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
-            </div>
-            {editingPreset?.hasApiKey && (
-              <label className="mt-2 flex items-center gap-2 text-sm text-[var(--dim)]">
-                <input
-                  type="checkbox"
-                  checked={draft.clearApiKey}
-                  onChange={(e) => setDraft({ ...draft, clearApiKey: e.target.checked })}
-                  className="h-4 w-4"
-                />
-                清除已保存的 API Key
-              </label>
-            )}
-            {formError && (
-              <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm text-[var(--accent)]">
-                {formError}
-              </p>
-            )}
-            <div className="mt-4 flex gap-2">
-              <button
-                type="button"
-                disabled={save.isPending}
-                onClick={submitDraft}
-                className="flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
-              >
-                {save.isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
-                {draft.id != null ? "保存修改" : "保存预设"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDraft(null);
-                  setFormError("");
-                  setShowKey(false);
-                }}
-                className="rounded-full border border-[var(--border)] px-5 py-3 text-sm"
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setDraft({ ...template(), name: "" })}
-            className="mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-[var(--on-accent)]"
-          >
-            <Plus size={16} /> 新增预设
-          </button>
-        )}
-
-        {presets.length === 0 && !draft && (
-          <p className="mt-4 px-1 text-sm leading-relaxed text-[var(--dim)]">
-            还没有预设。
-          </p>
-        )}
-
-        <ul className="mt-4 space-y-2 pb-safe">
-          {presets.map((preset) => {
-            if (confirmDeleteId === preset.id) {
-              return (
-                <li
-                  key={preset.id}
-                  className="rounded-2xl border border-[var(--accent)] bg-[var(--accent)]/8 p-3.5"
-                >
-                  <p className="text-sm leading-relaxed">
-                    删除预设「{preset.name}」？用它的图片节点会回到自带模型，
-                    节点和已有图片不受影响。删除后进回收站，可撤销恢复预设，
-                    并重新选回没有改过模型的节点。
-                  </p>
-                  <div className="mt-3 flex gap-2">
-                    <button
-                      type="button"
-                      disabled={remove.isPending}
-                      className="flex-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
-                      onClick={() => remove.mutate(preset.id)}
-                    >
-                      确认删除这个预设
-                    </button>
-                    <button
-                      type="button"
-                      className="flex-1 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm"
-                      onClick={() => setConfirmDeleteId(null)}
-                    >
-                      取消
-                    </button>
-                  </div>
-                </li>
-              );
-            }
-            return (
-              <li key={preset.id} className="rounded-2xl border border-[var(--border)] p-3.5">
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
-                    {preset.name}
-                  </span>
-                  {preset.complete ? (
-                    <span className="shrink-0 rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--cyan)]">
-                      可生成
-                    </span>
-                  ) : (
-                    <span className="shrink-0 rounded-full bg-[var(--amber)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--amber)]">
-                      未填完整 · 缺{preset.missingFields.join("、")}
-                    </span>
-                  )}
-                </div>
-                <p className="mt-1.5 break-all text-xs leading-relaxed text-[var(--dim)]">
-                  模型：{preset.model || "未填模型名"}
-                  <br />
-                  接口：{preset.endpoint || "未填接口地址"}
-                  <br />
-                  协议：OpenAI 兼容 · POST /v1/chat/completions
-                  <br />
-                  API Key：{preset.hasApiKey ? `已设置 ${preset.apiKeyMasked ?? "••••••••"}` : "未设置"}
-                </p>
-                <div className="mt-2.5 flex gap-2">
-                  <button
-                    type="button"
-                    aria-label={`编辑预设「${preset.name}」`}
-                    onClick={() => {
-                      setDraft({
-                        id: preset.id,
-                        name: preset.name,
-                        endpoint: preset.endpoint,
-                        model: preset.model,
-                        apiKey: "",
-                        clearApiKey: false,
-                      });
-                      setFormError("");
-                      setShowKey(false);
-                    }}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm hover:bg-[var(--surface-2)]"
-                  >
-                    <Pencil size={14} /> 编辑
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`复制预设「${preset.name}」`}
-                    disabled={duplicate.isPending}
-                    onClick={() => duplicate.mutate(preset.id)}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm hover:bg-[var(--surface-2)] disabled:opacity-60"
-                  >
-                    <Copy size={14} /> 复制
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`删除预设「${preset.name}」`}
-                    onClick={() => setConfirmDeleteId(preset.id)}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm text-[var(--accent)] hover:bg-[var(--surface-2)]"
-                  >
-                    <Trash2 size={14} /> 删除
-                  </button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      </section>
-    </div>
+      </li>
+    );
+  })}
+</ul>
+    </>
   );
 }
 
@@ -8504,7 +8652,7 @@ function ConsistencyCheckDetail({ check }: { check: ConsistencyCheck }) {
         <Eye size={13} className="shrink-0" />
         一致性：{CONSISTENCY_STATUS_LABEL[check.overall]}
         <span className="font-normal text-[var(--dim)]">
-          {formatVersionTime(check.checkedAt)} 手动检查
+          {formatVersionTime(check.checkedAt)} 手动检查 · {check.modelName}
           {check.frameCount > 1 ? "（首/中/尾3帧）" : ""}
         </span>
       </p>
@@ -9246,20 +9394,33 @@ type StitchExportResult = ApiResponse<typeof api, "exportStitchedVideo">;
  * no quota is spent until the user asks. The click packs the current
  * result (picture, or a video's first/middle/last frames) plus the
  * selected 锁脸/锁服装/锁背景 references (downscaled) and sends them
- * to checkConsistency; the verdict lands on that result version and
- * shows here, in version history, and as a card chip. Report only:
- * nothing is regenerated or edited.
+ * to checkConsistency with the chosen check model （自带视觉模型 by
+ * default, or a preset vision model — the global choice is remembered
+ * server-side; an incomplete preset disables the button with the
+ * reason, never a silent fallback). The verdict lands on that result
+ * version with the check model named, and shows here, in version
+ * history, and as a card chip. Report only: nothing is regenerated.
  */
 function ConsistencyCheckSection({
   node,
   nodes,
   edges,
   onNotice,
+  visionModelPresets,
+  visionPresetsLoaded,
+  selectedVisionPresetId,
+  onSelectVisionPreset,
+  onOpenVisionModelPresets,
 }: {
   node: CanvasNode;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   onNotice: NoticeFn;
+  visionModelPresets: VisionModelPreset[];
+  visionPresetsLoaded: boolean;
+  selectedVisionPresetId: number | null;
+  onSelectVisionPreset: (presetId: number | null) => void;
+  onOpenVisionModelPresets: () => void;
 }) {
   const queryClient = useQueryClient();
   const [checking, setChecking] = useState(false);
@@ -9274,9 +9435,25 @@ function ConsistencyCheckSection({
   });
   const currentCheck =
     versionsQuery.data?.versions.find((v) => v.isCurrent)?.consistency ?? null;
+  const selectedVisionPreset =
+    selectedVisionPresetId != null
+      ? visionModelPresets.find((preset) => preset.id === selectedVisionPresetId)
+      : undefined;
+  const visionPresetMissing =
+    selectedVisionPresetId != null && visionPresetsLoaded && !selectedVisionPreset;
+  const visionPresetIncomplete =
+    !!selectedVisionPreset && !selectedVisionPreset.complete;
+  const visionBlockedReason = !visionPresetsLoaded
+    ? "正在读取检查模型设置…"
+    : visionPresetMissing
+      ? "选中的视觉预设已被删除，请重新选择检查模型（不会自动改用自带视觉模型）"
+      : visionPresetIncomplete && selectedVisionPreset
+        ? `预设视觉模型「${selectedVisionPreset.name}」还没填完整（缺${selectedVisionPreset.missingFields.join("、")}），补齐前不能用它检查，也不会改用自带视觉模型`
+        : null;
 
   const runCheck = async () => {
-    if (checking || selection.blockedReason || !node.mediaUrl) return;
+    if (checking || selection.blockedReason || visionBlockedReason || !node.mediaUrl)
+      return;
     setChecking(true);
     setError(null);
     try {
@@ -9322,6 +9499,7 @@ function ConsistencyCheckSection({
         nodeId: node.id,
         resultImages,
         referenceImages,
+        visionPresetId: selectedVisionPresetId,
       });
       if (!result.ok || !result.check) {
         setError(result.error ?? "一致性检查没成功，没有写入结论，可以再点一次重试。");
@@ -9329,7 +9507,7 @@ function ConsistencyCheckSection({
       }
       queryClient.invalidateQueries();
       onNotice(
-        `一致性检查完成：第${result.versionNumber}版${CONSISTENCY_STATUS_LABEL[result.check.overall]}，逐项结论在面板和版本历史里`,
+        `一致性检查完成（${result.check.modelName}）：第${result.versionNumber}版${CONSISTENCY_STATUS_LABEL[result.check.overall]}，逐项结论在面板和版本历史里`,
       );
     } catch (e) {
       setError(
@@ -9352,7 +9530,7 @@ function ConsistencyCheckSection({
         一致性检查
         <Hint label="一致性检查">
           点按钮才检查，不自动跑：把当前版{node.kind === "video" ? "的首/中/尾3帧" : "图片"}
-          和连入的锁脸/锁服装/锁背景参考图（人物档案或直连，每项最多2张）、档案固定服装与禁止项一起发给自带视觉模型，逐项判断脸、服装、背景、禁止项。没有参考的项标「无参考，未检查」。结论存在这一版上，重新生成的新版不带旧结论；只提示，不自动重生成、不改图。
+          和连入的锁脸/锁服装/锁背景参考图（人物档案或直连，每项最多2张）、档案固定服装与禁止项一起发给选中的检查模型（自带视觉模型，或你在「模型配置 · 视觉模型」里录入的预设；选择会记住），逐项判断脸、服装、背景、禁止项。没有参考的项标「无参考，未检查」。结论存在这一版上并记下所用模型，重新生成的新版不带旧结论；只提示，不自动重生成、不改图。
         </Hint>
         <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
           {node.currentVersionNumber != null
@@ -9361,6 +9539,45 @@ function ConsistencyCheckSection({
         </span>
       </p>
       {currentCheck && <ConsistencyCheckDetail check={currentCheck} />}
+      <div className="mt-3 flex items-center gap-2">
+        <label
+          htmlFor={`consistency-model-${node.id}`}
+          className="shrink-0 text-xs font-medium text-[var(--dim)]"
+        >
+          检查模型
+        </label>
+        <select
+          id={`consistency-model-${node.id}`}
+          aria-label="一致性检查模型"
+          disabled={checking || !visionPresetsLoaded}
+          value={selectedVisionPresetId != null ? String(selectedVisionPresetId) : ""}
+          onChange={(e) =>
+            onSelectVisionPreset(e.target.value ? Number(e.target.value) : null)
+          }
+          className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-sm outline-none focus:border-[var(--accent)] disabled:opacity-60"
+        >
+          <option value="">自带视觉模型（默认）</option>
+          {visionPresetMissing && selectedVisionPresetId != null && (
+            <option value={String(selectedVisionPresetId)}>
+              已删除的视觉预设（请重新选择）
+            </option>
+          )}
+          {visionModelPresets.map((preset) => (
+            <option key={preset.id} value={String(preset.id)}>
+              预设「{preset.name}」{preset.model ? ` · ${preset.model}` : ""}
+              {preset.complete ? "" : `（未填完整 · 缺${preset.missingFields.join("、")}）`}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          aria-label="管理视觉模型预设"
+          onClick={onOpenVisionModelPresets}
+          className="shrink-0 rounded-full border border-[var(--border)] px-3 py-2 text-xs font-medium hover:bg-[var(--surface-2)]"
+        >
+          管理
+        </button>
+      </div>
       <button
         type="button"
         aria-label={
@@ -9368,7 +9585,7 @@ function ConsistencyCheckSection({
             ? `重新检查一致性（当前第${node.currentVersionNumber}版）`
             : `检查一致性（当前第${node.currentVersionNumber ?? ""}版）`
         }
-        disabled={checking || selection.blockedReason != null}
+        disabled={checking || selection.blockedReason != null || visionBlockedReason != null}
         onClick={() => void runCheck()}
         className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-sm font-semibold disabled:opacity-60"
       >
@@ -9386,13 +9603,39 @@ function ConsistencyCheckSection({
           </>
         )}
       </button>
-      {selection.blockedReason ? (
-        <p className="mt-2 text-xs leading-relaxed text-[var(--amber)]">
-          {selection.blockedReason}
-        </p>
+      {visionBlockedReason || selection.blockedReason ? (
+        <div className="mt-2 space-y-1">
+          {visionBlockedReason && (
+            <p className="text-xs leading-relaxed text-[var(--amber)]">
+              {visionBlockedReason}
+              {visionPresetIncomplete && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    onClick={onOpenVisionModelPresets}
+                    className="font-medium underline underline-offset-2"
+                    style={{ minHeight: 0 }}
+                  >
+                    去补齐
+                  </button>
+                </>
+              )}
+            </p>
+          )}
+          {selection.blockedReason && (
+            <p className="text-xs leading-relaxed text-[var(--amber)]">
+              {selection.blockedReason}
+            </p>
+          )}
+        </div>
       ) : (
         <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
-          点击才检查，会消耗模型额度（{node.kind === "video" ? "视频3帧" : "结果图1张"}
+          点击才检查，
+          {selectedVisionPreset
+            ? `会消耗预设「${selectedVisionPreset.name}」接口额度，不消耗自带额度`
+            : "会消耗自带视觉模型额度"}
+          （{node.kind === "video" ? "视频3帧" : "结果图1张"}
           {selection.refs.length > 0 ? ` + 参考图${selection.refs.length}张` : " + 档案文字"}
           ，已缩小发送）
         </p>
@@ -11008,6 +11251,11 @@ function Inspector({
   imageModelPresets,
   presetsLoaded,
   onOpenModelPresets,
+  visionModelPresets,
+  visionPresetsLoaded,
+  selectedVisionPresetId,
+  onSelectVisionPreset,
+  onOpenVisionModelPresets,
   onClose,
   onNotice,
   onConnectStart,
@@ -11037,6 +11285,11 @@ function Inspector({
   imageModelPresets: ImageModelPreset[];
   presetsLoaded: boolean;
   onOpenModelPresets: () => void;
+  visionModelPresets: VisionModelPreset[];
+  visionPresetsLoaded: boolean;
+  selectedVisionPresetId: number | null;
+  onSelectVisionPreset: (presetId: number | null) => void;
+  onOpenVisionModelPresets: () => void;
   onClose: () => void;
   onNotice: NoticeFn;
   onConnectStart: () => void;
@@ -11472,6 +11725,11 @@ function Inspector({
             nodes={nodes}
             edges={edges}
             onNotice={onNotice}
+            visionModelPresets={visionModelPresets}
+            visionPresetsLoaded={visionPresetsLoaded}
+            selectedVisionPresetId={selectedVisionPresetId}
+            onSelectVisionPreset={onSelectVisionPreset}
+            onOpenVisionModelPresets={onOpenVisionModelPresets}
           />
         )}
 

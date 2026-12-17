@@ -85,6 +85,13 @@
       "when": 1797508622167,
       "tag": "0012_generation_params_per_version",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797538274866,
+      "tag": "0013_vision_model_presets_and_settings",
+      "breakpoints": true
     }
   ]
 }

@@ -291,6 +291,8 @@ const consistencyCheckOut = z.object({
   skipped: z.array(z.string()),
   /** 1 for a picture result, 3 for a video （首/中/尾帧）. */
   frameCount: z.number(),
+  /** Which checker judged: 自带视觉模型 or 预设「name」· model. */
+  modelName: z.string(),
   checkedAt: z.string(),
 });
 type ConsistencyCheck = z.infer<typeof consistencyCheckOut>;
@@ -302,8 +304,15 @@ function parseConsistencyCheck(row: {
 }): ConsistencyCheck | null {
   if (!row.consistencyCheck || !row.consistencyCheckedAt) return null;
   try {
+    const stored: unknown = JSON.parse(row.consistencyCheck);
     const parsed = consistencyCheckOut.safeParse({
-      ...JSON.parse(row.consistencyCheck),
+      ...(isRecord(stored) ? stored : {}),
+      // Verdicts stored before preset vision models existed were all
+      // judged by the built-in vision model — say so, never guess.
+      modelName:
+        isRecord(stored) && typeof stored.modelName === "string" && stored.modelName
+          ? stored.modelName
+          : "自带视觉模型",
       checkedAt: row.consistencyCheckedAt.toISOString(),
     });
     return parsed.success ? parsed.data : null;
@@ -4040,21 +4049,34 @@ const queuePreviewSegmentOut = z.object({
   healthWarnings: z.array(z.string()),
 });
 
-// ── Preset image models (user-entered, OpenAI-compatible) ─────────────────
+// ── Preset models (user-entered, OpenAI-compatible) ───────────────────────
 //
-// A preset is the user's own image endpoint speaking
-// POST /v1/chat/completions: 文生图 sends the prompt as plain-text
+// A preset is the user's own endpoint speaking POST /v1/chat/completions.
+// kind "image" generates pictures: 文生图 sends the prompt as plain-text
 // content, 图生图 sends a content array of one text part (prompt with the
 // lock-role rules) plus one image_url data-URI part per linked reference,
-// in link order. The request is made here on the server with
-// Authorization: Bearer <key>; the key is stored only in
-// image_model_presets and never returned to the client or put in errors.
+// in link order. Kind "vision" judges the manual consistency check: the
+// same content-array shape (text + image_url data URIs) and a text
+// verdict back — it never generates a picture. The request is made here
+// on the server with Authorization: Bearer <key>; the key is stored only
+// in image_model_presets and never returned to the client or put in
+// errors. Both kinds share the table (trash/undo/purge included) and are
+// always filtered by kind, so a vision preset can never generate and an
+// image preset can never check.
 
 const presetProtocolSchema = z.enum(["openai-chat-completions"]);
+const presetKindSchema = z.enum(["image", "vision"]);
+type PresetKind = z.infer<typeof presetKindSchema>;
 type PresetRow = typeof schema.imageModelPresets.$inferSelect;
+
+const PRESET_KIND_LABEL: Record<PresetKind, string> = {
+  image: "生图",
+  vision: "视觉",
+};
 
 const presetOut = z.object({
   id: z.number(),
+  kind: presetKindSchema,
   name: z.string(),
   endpoint: z.string(),
   model: z.string(),
@@ -4078,6 +4100,7 @@ function toPresetOut(row: PresetRow): z.infer<typeof presetOut> {
   const missingFields = missingPresetFields(row);
   return {
     id: row.id,
+    kind: row.kind,
     name: row.name,
     endpoint: row.endpoint,
     model: row.model,
@@ -4091,7 +4114,11 @@ function toPresetOut(row: PresetRow): z.infer<typeof presetOut> {
   };
 }
 
-async function getPreset(ctx: Ctx, id: number): Promise<PresetRow | null> {
+async function getPreset(
+  ctx: Ctx,
+  id: number,
+  kind?: PresetKind,
+): Promise<PresetRow | null> {
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select()
@@ -4099,7 +4126,60 @@ async function getPreset(ctx: Ctx, id: number): Promise<PresetRow | null> {
     .where(eq(schema.imageModelPresets.id, id))
     .limit(1);
   const row = rows[0];
-  return row && !row.deletedAt ? row : null;
+  if (!row || row.deletedAt) return null;
+  if (kind && row.kind !== kind) return null;
+  return row;
+}
+
+async function listPresets(ctx: Ctx, kind: PresetKind): Promise<PresetRow[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.imageModelPresets)
+    .orderBy(asc(schema.imageModelPresets.id));
+  return rows.filter((r) => !r.deletedAt && r.kind === kind);
+}
+
+// ── Global settings (app_settings) ────────────────────────────────────────
+// The consistency check's vision-model choice is global (not per node or
+// per canvas) and remembered server-side: absent/empty = built-in vision
+// model, otherwise the id of a kind="vision" preset.
+
+const CONSISTENCY_VISION_SETTING = "consistencyVisionPresetId";
+
+async function getConsistencyVisionPresetId(ctx: Ctx): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, CONSISTENCY_VISION_SETTING))
+    .limit(1);
+  const value = rows[0]?.value.trim() ?? "";
+  const id = Number(value);
+  return value && Number.isInteger(id) && id > 0 ? id : null;
+}
+
+async function setConsistencyVisionPresetId(
+  ctx: Ctx,
+  presetId: number | null,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const value = presetId == null ? "" : String(presetId);
+  const rows = await db
+    .select({ key: schema.appSettings.key })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, CONSISTENCY_VISION_SETTING))
+    .limit(1);
+  if (rows.length > 0) {
+    await db
+      .update(schema.appSettings)
+      .set({ value, updatedAt: new Date() })
+      .where(eq(schema.appSettings.key, CONSISTENCY_VISION_SETTING));
+  } else {
+    await db
+      .insert(schema.appSettings)
+      .values({ key: CONSISTENCY_VISION_SETTING, value });
+  }
 }
 
 /** Returns an error message when a non-empty endpoint is not a usable URL. */
@@ -4502,6 +4582,383 @@ async function fetchWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+// ── Preset vision model: consistency verdict parsing ──────────────────────
+//
+// The preset endpoint is asked for one JSON object, but real multimodal
+// interfaces answer in several shapes, so parsing is tolerant in layers:
+// strict JSON (whole reply, ```json fence, or the first balanced {...}
+// inside prose), JSON with Chinese keys/status words or an items map, and
+// finally plain per-item text lines (「脸：一致，…」). Anything that yields
+// no per-item verdict at all is a readable error and writes nothing —
+// the caller never falls back to the built-in model silently.
+
+interface JudgedConsistency {
+  summary: string;
+  items: {
+    key: ConsistencyItemKey;
+    status: z.infer<typeof consistencyStatusSchema>;
+    note: string;
+  }[];
+}
+
+function consistencyStatusFromText(
+  text: string,
+): z.infer<typeof consistencyStatusSchema> | null {
+  const t = text.toLowerCase();
+  if (
+    /unchecked|未检查|无参考|无法判断|未能确认|看不清|不能判断/.test(t)
+  )
+    return "unchecked";
+  if (/minor|轻微漂移|轻微不一致|小幅漂移|略有不同|细节有变化/.test(t))
+    return "minor";
+  if (/major|inconsistent|明显不一致|不一致|换了人|换了服装|场景串/.test(t))
+    return "major";
+  if (/consistent|一致|相同|同一/.test(t)) return "consistent";
+  return null;
+}
+
+function consistencyKeyFromText(text: string): ConsistencyItemKey | null {
+  const t = text.toLowerCase();
+  if (/prohibitions?|禁止项|违禁/.test(t)) return "prohibitions";
+  if (/background|背景|场景/.test(t)) return "background";
+  if (/outfit|服装|衣服|穿着/.test(t)) return "outfit";
+  if (/face|脸|面部|五官/.test(t)) return "face";
+  return null;
+}
+
+const CONSISTENCY_STATUS_WORDS =
+  /consistent|minor|major|unchecked|inconsistent|明显不一致|轻微漂移|轻微不一致|小幅漂移|略有不同|细节有变化|未检查|无参考|无法判断|未能确认|看不清|不能判断|不一致|一致|相同|同一/i;
+
+/** Note text left after the label and status word are taken out. */
+function cleanVerdictNote(raw: string): string {
+  return raw
+    .replace(/^[\s\-*•·、，,。；;：:（）()【】\[\]"'“”]+/, "")
+    .replace(/[\s，,。；;]+$/, "")
+    .trim()
+    .slice(0, 400);
+}
+
+function normalizeJudged(value: unknown): JudgedConsistency | null {
+  if (!isRecord(value)) return null;
+  // One unwrap level for {result: {...}} / {data: {...}} envelopes.
+  const root =
+    !("items" in value) && !("verdicts" in value) && isRecord(value.result)
+      ? value.result
+      : !("items" in value) && !("verdicts" in value) && isRecord(value.data)
+        ? value.data
+        : value;
+  const rawItems =
+    root.items ?? root.verdicts ?? root.results ?? root.checks ?? root["逐项"];
+  const items: JudgedConsistency["items"] = [];
+  const pushItem = (keyRaw: unknown, statusRaw: unknown, noteRaw: unknown) => {
+    const key =
+      typeof keyRaw === "string" ? consistencyKeyFromText(keyRaw) : null;
+    if (!key || items.some((i) => i.key === key)) return;
+    const status =
+      typeof statusRaw === "string"
+        ? consistencyStatusFromText(statusRaw)
+        : null;
+    if (!status) return;
+    items.push({
+      key,
+      status,
+      note: typeof noteRaw === "string" ? cleanVerdictNote(noteRaw) : "",
+    });
+  };
+  if (Array.isArray(rawItems)) {
+    for (const entry of rawItems) {
+      if (!isRecord(entry)) continue;
+      pushItem(
+        entry.key ?? entry.item ?? entry.name ?? entry.label ?? entry["项目"],
+        entry.status ?? entry.verdict ?? entry.result ?? entry["结论"] ?? entry["状态"],
+        entry.note ?? entry.reason ?? entry.detail ?? entry["说明"] ?? entry["备注"],
+      );
+    }
+  } else if (isRecord(rawItems)) {
+    for (const [k, v] of Object.entries(rawItems)) {
+      if (isRecord(v)) {
+        pushItem(
+          k,
+          v.status ?? v.verdict ?? v.result ?? v["结论"] ?? v["状态"],
+          v.note ?? v.reason ?? v.detail ?? v["说明"] ?? v["备注"],
+        );
+      } else if (typeof v === "string") {
+        const status = consistencyStatusFromText(v);
+        if (status) {
+          pushItem(k, v, cleanVerdictNote(v.replace(CONSISTENCY_STATUS_WORDS, "")));
+        }
+      }
+    }
+  }
+  if (items.length === 0) return null;
+  const summaryRaw =
+    root.summary ?? root["总结"] ?? root["整体结论"] ?? root["结论"];
+  const summary =
+    typeof summaryRaw === "string" &&
+    !consistencyStatusFromText(summaryRaw.trim())?.length
+      ? summaryRaw.trim().slice(0, 400)
+      : typeof summaryRaw === "string" && summaryRaw.trim().length > 12
+        ? summaryRaw.trim().slice(0, 400)
+        : "";
+  return { summary, items };
+}
+
+/** First balanced {...} object in text (string-aware), for prose-wrapped JSON. */
+function firstJsonObjectText(text: string): string | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+function parseVisionVerdictText(text: string): JudgedConsistency | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const candidates: string[] = [];
+  for (const m of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (m[1]) candidates.push(m[1].trim());
+  }
+  candidates.push(trimmed);
+  const objectText = firstJsonObjectText(trimmed);
+  if (objectText && objectText !== trimmed) candidates.push(objectText);
+  for (const candidate of candidates) {
+    try {
+      const judged = normalizeJudged(JSON.parse(candidate));
+      if (judged) return judged;
+    } catch {
+      // Not JSON in this shape; try the next layer.
+    }
+  }
+  // Plain per-item text: one line per item, label + status word + note.
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const items: JudgedConsistency["items"] = [];
+  // The summary line often names items too ("整体一致，服装有轻微漂移");
+  // it is never an item line.
+  const itemLines = lines.filter(
+    (l) => !/^(?:总结|总体|整体|结论|summary)\s*[:：]/i.test(l),
+  );
+  for (const { key, label } of CONSISTENCY_ITEMS) {
+    // Prefer a line whose first segment names the item; fall back to any
+    // line naming it, so a note mentioning another item cannot steal it.
+    const line =
+      itemLines.find((l) => {
+        const head = l.replace(/^[\s\-*•·\d.、）)]+/, "");
+        const segment = head.split(/[:：\-—\s，,。；;]/)[0] ?? "";
+        return consistencyKeyFromText(segment) === key;
+      }) ?? itemLines.find((l) => consistencyKeyFromText(l) === key);
+    if (!line) continue;
+    const status = consistencyStatusFromText(line);
+    if (!status) continue;
+    const note = cleanVerdictNote(
+      line
+        .replace(new RegExp(`^[^：:]*?(?:${label}|${key})`, "i"), "")
+        .replace(CONSISTENCY_STATUS_WORDS, ""),
+    );
+    items.push({ key, status, note });
+  }
+  if (items.length === 0) return null;
+  const summaryLine = lines.find((l) =>
+    /^(?:总结|总体|整体|结论|summary)\s*[:：]/i.test(l),
+  );
+  const summary = summaryLine
+    ? summaryLine.replace(/^[^：:]*[:：]\s*/, "").trim().slice(0, 400)
+    : "";
+  return { summary, items };
+}
+
+/** Text candidates from a chat-completions reply, best shape first. */
+function visionReplyTexts(parsed: unknown, rawText: string): string[] {
+  const texts: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && value.trim() && !texts.includes(value)) {
+      texts.push(value);
+    }
+  };
+  const pushContent = (content: unknown) => {
+    if (typeof content === "string") push(content);
+    else if (Array.isArray(content)) {
+      const parts = content
+        .map((part) =>
+          typeof part === "string"
+            ? part
+            : isRecord(part) && typeof part.text === "string"
+              ? part.text
+              : "",
+        )
+        .filter(Boolean);
+      if (parts.length > 0) push(parts.join("\n"));
+    }
+  };
+  if (isRecord(parsed)) {
+    const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+    for (const choice of choices) {
+      if (!isRecord(choice)) continue;
+      if (isRecord(choice.message)) pushContent(choice.message.content);
+      if (isRecord(choice.delta)) pushContent(choice.delta.content);
+      pushContent(choice.text);
+    }
+    pushContent(parsed.output_text);
+    pushContent(parsed.content);
+    pushContent(parsed.text);
+    // The envelope itself may carry summary/items at the root.
+    if ("items" in parsed || "verdicts" in parsed) push(rawText);
+  }
+  if (texts.length === 0 && rawText.includes("data:")) {
+    // Some interfaces stream SSE despite stream:false; join the deltas.
+    const deltas: string[] = [];
+    for (const line of rawText.split(/\r?\n/)) {
+      const payload = line.replace(/^data:\s*/, "").trim();
+      if (!payload || payload === "[DONE]") continue;
+      try {
+        const chunk: unknown = JSON.parse(payload);
+        if (!isRecord(chunk)) continue;
+        const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+        for (const choice of choices) {
+          if (!isRecord(choice)) continue;
+          const holder = isRecord(choice.delta)
+            ? choice.delta
+            : isRecord(choice.message)
+              ? choice.message
+              : null;
+          if (holder && typeof holder.content === "string") {
+            deltas.push(holder.content);
+          }
+        }
+      } catch {
+        // Ignore keep-alive / non-JSON SSE lines.
+      }
+    }
+    if (deltas.length > 0) push(deltas.join(""));
+  }
+  if (texts.length === 0) push(rawText);
+  return texts;
+}
+
+// Under the action worker's own request ceiling, so a hung endpoint
+// surfaces this readable timeout instead of an infrastructure failure.
+const VISION_PRESET_TIMEOUT_MS = 110_000;
+
+/**
+ * One manual consistency check through a preset vision endpoint:
+ * text + image_url data-URI parts, non-streaming, asking for a JSON
+ * verdict (parsing above tolerates fences and plain per-item text).
+ * Every failure is a readable error with the key scrubbed out; nothing
+ * is written by this function and there is no silent built-in fallback.
+ */
+async function callPresetVisionCheck(
+  preset: PresetRow,
+  prompt: string,
+  images: { dataBase64: string; mimeType: string }[],
+): Promise<
+  { ok: true; judged: JudgedConsistency } | { ok: false; error: string }
+> {
+  const name = preset.name || "未命名预设";
+  const fail = (message: string) => ({
+    ok: false as const,
+    error: sanitizeExternalText(message, preset.apiKey).slice(0, 800),
+  });
+  const endpoint = normalizeEndpoint(preset.endpoint);
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: `Bearer ${preset.apiKey.trim()}`,
+        },
+        body: JSON.stringify({
+          model: preset.model.trim(),
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: prompt },
+                ...images.map((image) => ({
+                  type: "image_url" as const,
+                  image_url: {
+                    url: `data:${image.mimeType};base64,${image.dataBase64}`,
+                  },
+                })),
+              ],
+            },
+          ],
+          stream: false,
+        }),
+      },
+      VISION_PRESET_TIMEOUT_MS,
+    );
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      return fail(
+        `预设视觉模型「${name}」接口超时了（等了约2分钟还没返回）。没有写入结论，可以稍后再试，或换自带视觉模型重试。`,
+      );
+    }
+    const detail = e instanceof Error ? e.message : "网络错误";
+    return fail(
+      `预设视觉模型「${name}」接口连不上（${detail}）。没有写入结论，检查接口地址和网络后再试，或换自带视觉模型重试。`,
+    );
+  }
+  const rawText = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok) {
+    const detail = responseTextSnippet(parsed, rawText);
+    const hint =
+      res.status === 401 || res.status === 403
+        ? "，多半是 API Key 不对或没权限"
+        : res.status === 404
+          ? "，多半是接口地址或模型名不对"
+          : res.status === 429
+            ? "，接口限流或额度不足"
+            : "";
+    return fail(
+      `预设视觉模型「${name}」接口返回 HTTP ${res.status}${hint}${detail ? `：${detail}` : ""}。没有写入结论，改好配置后再试，或换自带视觉模型重试。`,
+    );
+  }
+  const texts = visionReplyTexts(parsed, rawText);
+  for (const text of texts) {
+    const judged = parseVisionVerdictText(text);
+    if (judged) return { ok: true, judged };
+  }
+  const snippet = stripImagesFromText(texts[0] ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200)
+    .replace(/[。．.]+$/, "");
+  return fail(
+    snippet
+      ? `预设视觉模型「${name}」返回了文字，但没解析出逐项结论（期望 JSON，或逐项「脸：一致…」格式）。接口说：${snippet}。没有写入结论，可以再点一次，或换自带视觉模型重试。`
+      : `预设视觉模型「${name}」返回了空内容，没有逐项结论。没有写入结论，可以再点一次，或换自带视觉模型重试。`,
+  );
 }
 
 async function downloadImageCandidate(
@@ -4992,7 +5449,8 @@ async function enrichGenerationParams(
       params.model.presetId != null
         ? presetById.get(params.model.presetId)
         : undefined;
-    const livePreset = preset && !preset.deletedAt ? preset : null;
+    const livePreset =
+      preset && !preset.deletedAt && preset.kind === "image" ? preset : null;
     const prevLive = params.seam ? liveNode(params.seam.prevNodeId) : null;
     return {
       capturedAt: params.capturedAt,
@@ -5149,7 +5607,7 @@ async function createNodeFromGenerationParams(
   let presetId: number | undefined =
     params.sourceMeta.imageModelPresetId ?? undefined;
   if (params.model.kind === "preset" && params.model.presetId != null) {
-    const preset = await getPreset(ctx, params.model.presetId);
+    const preset = await getPreset(ctx, params.model.presetId, "image");
     if (!preset) {
       presetId = undefined;
       skipped.push(
@@ -5463,7 +5921,7 @@ async function generateWithPreset(
   const meta = parseMeta(node.meta);
   const presetId = meta.imageModelPresetId;
   if (presetId == null) return { ok: false, error: "这个节点没有选预设模型" };
-  const preset = await getPreset(ctx, presetId);
+  const preset = await getPreset(ctx, presetId, "image");
   if (!preset) {
     return {
       ok: false,
@@ -5474,7 +5932,7 @@ async function generateWithPreset(
   if (missing.length > 0) {
     return {
       ok: false,
-      error: `预设「${preset.name || "未命名预设"}」还没填完整（缺${missing.join("、")}），先去「生图模型配置」补齐再生成。不会改用自带模型冒充外部结果。`,
+      error: `预设「${preset.name || "未命名预设"}」还没填完整（缺${missing.join("、")}），先去「模型配置 · 生图模型」补齐再生成。不会改用自带模型冒充外部结果。`,
     };
   }
   const badEndpoint = endpointError(preset.endpoint);
@@ -5894,7 +6352,7 @@ async function buildGenerationPreview(
 
   // Model: video always built-in; image follows its preset selection.
   const presetId = effective.kind === "image" ? (meta.imageModelPresetId ?? null) : null;
-  const preset = presetId != null ? await getPreset(ctx, presetId) : null;
+  const preset = presetId != null ? await getPreset(ctx, presetId, "image") : null;
   const presetMissingFields = preset ? missingPresetFields(preset) : [];
   const presetBadEndpoint = preset ? endpointError(preset.endpoint) : null;
   const model: GenerationPreview["model"] =
@@ -6905,6 +7363,9 @@ const deletionPayloadSchema = z
     modelResponseTextBefore: z.string().max(2000).optional(),
     memberIds: z.array(z.number().int()).max(500).optional(),
     affectedNodeIds: z.array(z.number().int()).max(5000).optional(),
+    /** Preset deletions: which kind, and whether it was the check model. */
+    presetKind: presetKindSchema.optional(),
+    wasVisionSelection: z.boolean().optional(),
     fromId: z.number().int().optional(),
     toId: z.number().int().optional(),
     label: z.string().max(60).optional(),
@@ -6960,6 +7421,7 @@ const restoreDeletionResponse = z.object({
   groupId: z.number().nullable(),
   versionId: z.number().nullable(),
   presetId: z.number().nullable(),
+  presetKind: presetKindSchema.nullable(),
   needsDependencyRestore: z.boolean(),
   dependencies: z.array(trashDependencyOut),
 });
@@ -7354,7 +7816,8 @@ function trashTypeLabel(record: DeletionRecordRow): string {
   if (record.kind === "edge") return "连线";
   if (record.kind === "version") return "结果版本";
   if (record.kind === "reference_group") return "参考图组";
-  return "预设模型";
+  const presetKind = parseDeletionPayload(record.payload).presetKind;
+  return presetKind ? `预设${PRESET_KIND_LABEL[presetKind]}模型` : "预设模型";
 }
 
 async function toTrashItemOut(
@@ -7393,6 +7856,7 @@ function restoreResultBase(
     groupId: null,
     versionId: null,
     presetId: null,
+    presetKind: null,
     needsDependencyRestore: false,
     dependencies: [],
   };
@@ -7659,6 +8123,15 @@ async function restoreDeletionRecord(
     .set({ deletedAt: null, deletionRecordId: null, updatedAt: new Date() })
     .where(eq(schema.imageModelPresets.id, preset.id));
   let reassigned = 0;
+  let visionSelectionRestored = false;
+  if (
+    preset.kind === "vision" &&
+    payload.wasVisionSelection &&
+    (await getConsistencyVisionPresetId(ctx)) == null
+  ) {
+    await setConsistencyVisionPresetId(ctx, preset.id);
+    visionSelectionRestored = true;
+  }
   for (const nodeId of payload.affectedNodeIds ?? []) {
     const node = await getNodeIncludingDeleted(ctx, nodeId);
     if (!node) continue;
@@ -7679,7 +8152,11 @@ async function restoreDeletionRecord(
     ...base,
     ok: true,
     presetId: preset.id,
-    message: `已恢复预设「${preset.name}」${reassigned > 0 ? `，${reassigned}个图片节点重新选回它` : ""}`,
+    presetKind: preset.kind,
+    message:
+      preset.kind === "vision"
+        ? `已恢复视觉预设「${preset.name}」${visionSelectionRestored ? "，一致性检查重新选回它" : ""}`
+        : `已恢复预设「${preset.name}」${reassigned > 0 ? `，${reassigned}个图片节点重新选回它` : ""}`,
   };
 }
 
@@ -7825,6 +8302,9 @@ async function purgeDeletionRecord(
           .where(eq(schema.nodes.id, row.id));
       }
     }
+    if ((await getConsistencyVisionPresetId(ctx)) === record.entityId) {
+      await setConsistencyVisionPresetId(ctx, null);
+    }
     await db
       .delete(schema.imageModelPresets)
       .where(eq(schema.imageModelPresets.id, record.entityId));
@@ -7875,6 +8355,164 @@ const inferenceConsistencySchema = z.object({
     .min(1)
     .max(4),
 });
+
+// ── Preset CRUD shared by image and vision presets ────────────────────────
+// Same experience for both kinds: incomplete drafts can be saved, editing
+// with a blank key keeps the saved key, duplicate copies the key
+// server-side only, and deletion is a soft delete into the trash (image
+// presets clear node selections, the vision preset clears the global
+// consistency-check selection; restore puts them back when nothing else
+// was chosen meanwhile).
+
+function defaultPresetName(kind: PresetKind): string {
+  return kind === "vision" ? "我的视觉模型" : "我的生图模型";
+}
+
+interface PresetWriteArgs {
+  name: string;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+  protocol: z.infer<typeof presetProtocolSchema>;
+}
+
+async function createPreset(
+  ctx: Ctx,
+  kind: PresetKind,
+  args: PresetWriteArgs,
+): Promise<PresetRow> {
+  const badEndpoint = endpointError(args.endpoint);
+  if (badEndpoint) throw new Error(badEndpoint);
+  const db = ctx.db<typeof schema>();
+  const [inserted] = await db
+    .insert(schema.imageModelPresets)
+    .values({
+      kind,
+      name: args.name || defaultPresetName(kind),
+      endpoint: args.endpoint,
+      model: args.model,
+      apiKey: args.apiKey?.trim() ?? "",
+      protocol: args.protocol,
+    })
+    .returning();
+  if (!inserted) throw new Error("保存预设失败");
+  ctx.invalidateQueries();
+  return inserted;
+}
+
+async function updatePreset(
+  ctx: Ctx,
+  kind: PresetKind,
+  args: PresetWriteArgs & { id: number; clearApiKey?: boolean },
+): Promise<PresetRow> {
+  const existing = await getPreset(ctx, args.id, kind);
+  if (!existing) throw new Error("这个预设不存在，可能已被删除");
+  const badEndpoint = endpointError(args.endpoint);
+  if (badEndpoint) throw new Error(badEndpoint);
+  const apiKey = args.clearApiKey
+    ? ""
+    : args.apiKey?.trim()
+      ? args.apiKey.trim()
+      : existing.apiKey;
+  const db = ctx.db<typeof schema>();
+  const [updated] = await db
+    .update(schema.imageModelPresets)
+    .set({
+      name: args.name || defaultPresetName(kind),
+      endpoint: args.endpoint,
+      model: args.model,
+      apiKey,
+      protocol: args.protocol,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.imageModelPresets.id, args.id))
+    .returning();
+  if (!updated) throw new Error("保存预设失败");
+  ctx.invalidateQueries();
+  return updated;
+}
+
+async function duplicatePreset(
+  ctx: Ctx,
+  kind: PresetKind,
+  id: number,
+): Promise<PresetRow> {
+  const existing = await getPreset(ctx, id, kind);
+  if (!existing) throw new Error("这个预设不存在，可能已被删除");
+  const db = ctx.db<typeof schema>();
+  const [inserted] = await db
+    .insert(schema.imageModelPresets)
+    .values({
+      kind,
+      name: `${existing.name || defaultPresetName(kind)} 副本`.slice(0, 80),
+      endpoint: existing.endpoint,
+      model: existing.model,
+      apiKey: existing.apiKey,
+      protocol: existing.protocol,
+    })
+    .returning();
+  if (!inserted) throw new Error("复制预设失败");
+  ctx.invalidateQueries();
+  return inserted;
+}
+
+async function deletePreset(
+  ctx: Ctx,
+  kind: PresetKind,
+  id: number,
+): Promise<z.infer<typeof deletionResultResponse>> {
+  return withQueueLock(async () => {
+    const existing = await getPreset(ctx, id, kind);
+    if (!existing) throw new Error("这个预设不存在，可能已被删除");
+    const db = ctx.db<typeof schema>();
+    const nodeRows = kind === "image" ? await db.select().from(schema.nodes) : [];
+    const affected = nodeRows.filter(
+      (row) => parseMeta(row.meta).imageModelPresetId === id,
+    );
+    const wasVisionSelection =
+      kind === "vision" &&
+      (await getConsistencyVisionPresetId(ctx)) === id;
+    const record = await createDeletionRecord(ctx, {
+      kind: "preset",
+      canvasId: null,
+      entityId: existing.id,
+      title: existing.name || defaultPresetName(kind),
+      detail: `预设${PRESET_KIND_LABEL[kind]}模型 · ${existing.model || "未填模型名"}`,
+      payload: {
+        presetKind: kind,
+        affectedNodeIds: affected.map((n) => n.id),
+        wasVisionSelection,
+      },
+    });
+    for (const row of affected) {
+      const meta = parseMeta(row.meta);
+      await db
+        .update(schema.nodes)
+        .set({
+          meta: JSON.stringify({ ...meta, imageModelPresetId: undefined }),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.nodes.id, row.id));
+    }
+    if (wasVisionSelection) {
+      await setConsistencyVisionPresetId(ctx, null);
+    }
+    await db
+      .update(schema.imageModelPresets)
+      .set({ deletedAt: new Date(), deletionRecordId: record.id })
+      .where(eq(schema.imageModelPresets.id, id));
+    ctx.invalidateQueries();
+    return {
+      ok: true as const,
+      trashId: record.id,
+      title: record.title,
+      message:
+        kind === "vision"
+          ? `已删除视觉预设「${record.title}」，已进回收站，可撤销恢复${wasVisionSelection ? "；一致性检查已回到自带视觉模型" : ""}`
+          : `已删除预设「${record.title}」，已进回收站，可撤销恢复；用它的图片节点已回到自带模型`,
+    };
+  });
+}
 
 export const Actions = {
   listCanvases: defineAction({
@@ -9460,13 +10098,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ presets: z.array(presetOut) }),
     async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const rows = (
-        await db
-          .select()
-          .from(schema.imageModelPresets)
-          .orderBy(asc(schema.imageModelPresets.id))
-      ).filter((r) => !r.deletedAt);
+      const rows = await listPresets(ctx, "image");
       return { presets: rows.map(toPresetOut) };
     },
   }),
@@ -9478,27 +10110,13 @@ export const Actions = {
       name: z.string().trim().max(80).default(""),
       endpoint: z.string().trim().max(500).default(""),
       model: z.string().trim().max(200).default(""),
-      apiKey: z.string().max(1000).optional().default(""),
+      apiKey: z.string().max(500).optional(),
       protocol: presetProtocolSchema.default("openai-chat-completions"),
     }),
     response: z.object({ preset: presetOut }),
     async handler(ctx, args) {
-      const badEndpoint = endpointError(args.endpoint);
-      if (badEndpoint) throw new Error(badEndpoint);
-      const db = ctx.db<typeof schema>();
-      const [inserted] = await db
-        .insert(schema.imageModelPresets)
-        .values({
-          name: args.name || "我的生图模型",
-          endpoint: args.endpoint,
-          model: args.model,
-          apiKey: args.apiKey.trim(),
-          protocol: args.protocol,
-        })
-        .returning();
-      if (!inserted) throw new Error("保存预设失败");
-      ctx.invalidateQueries();
-      return { preset: toPresetOut(inserted) };
+      const preset = await createPreset(ctx, "image", args);
+      return { preset: toPresetOut(preset) };
     },
   }),
 
@@ -9510,37 +10128,14 @@ export const Actions = {
       name: z.string().trim().max(80),
       endpoint: z.string().trim().max(500),
       model: z.string().trim().max(200),
-      apiKey: z.string().max(1000).optional(),
+      apiKey: z.string().max(500).optional(),
       clearApiKey: z.boolean().optional(),
       protocol: presetProtocolSchema.default("openai-chat-completions"),
     }),
     response: z.object({ preset: presetOut }),
     async handler(ctx, args) {
-      const existing = await getPreset(ctx, args.id);
-      if (!existing) throw new Error("这个预设不存在，可能已被删除");
-      const badEndpoint = endpointError(args.endpoint);
-      if (badEndpoint) throw new Error(badEndpoint);
-      const apiKey = args.clearApiKey
-        ? ""
-        : args.apiKey?.trim()
-          ? args.apiKey.trim()
-          : existing.apiKey;
-      const db = ctx.db<typeof schema>();
-      const [updated] = await db
-        .update(schema.imageModelPresets)
-        .set({
-          name: args.name || "我的生图模型",
-          endpoint: args.endpoint,
-          model: args.model,
-          apiKey,
-          protocol: args.protocol,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.imageModelPresets.id, args.id))
-        .returning();
-      if (!updated) throw new Error("保存预设失败");
-      ctx.invalidateQueries();
-      return { preset: toPresetOut(updated) };
+      const preset = await updatePreset(ctx, "image", args);
+      return { preset: toPresetOut(preset) };
     },
   }),
 
@@ -9550,22 +10145,8 @@ export const Actions = {
     request: z.object({ id: z.number().int() }),
     response: z.object({ preset: presetOut }),
     async handler(ctx, args) {
-      const existing = await getPreset(ctx, args.id);
-      if (!existing) throw new Error("这个预设不存在，可能已被删除");
-      const db = ctx.db<typeof schema>();
-      const [inserted] = await db
-        .insert(schema.imageModelPresets)
-        .values({
-          name: `${existing.name || "我的生图模型"} 副本`.slice(0, 80),
-          endpoint: existing.endpoint,
-          model: existing.model,
-          apiKey: existing.apiKey,
-          protocol: existing.protocol,
-        })
-        .returning();
-      if (!inserted) throw new Error("复制预设失败");
-      ctx.invalidateQueries();
-      return { preset: toPresetOut(inserted) };
+      const preset = await duplicatePreset(ctx, "image", args.id);
+      return { preset: toPresetOut(preset) };
     },
   }),
 
@@ -9575,44 +10156,99 @@ export const Actions = {
     request: z.object({ id: z.number().int() }),
     response: deletionResultResponse,
     async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
-      return withQueueLock(async () => {
-        const existing = await getPreset(ctx, args.id);
-        if (!existing) throw new Error("这个预设不存在，可能已被删除");
-        const db = ctx.db<typeof schema>();
-        const nodeRows = await db.select().from(schema.nodes);
-        const affected = nodeRows.filter(
-          (row) => parseMeta(row.meta).imageModelPresetId === args.id,
-        );
-        const record = await createDeletionRecord(ctx, {
-          kind: "preset",
-          canvasId: null,
-          entityId: existing.id,
-          title: existing.name || "我的生图模型",
-          detail: `预设模型 · ${existing.model || "未填模型名"}`,
-          payload: { affectedNodeIds: affected.map((n) => n.id) },
-        });
-        for (const row of affected) {
-          const meta = parseMeta(row.meta);
-          await db
-            .update(schema.nodes)
-            .set({
-              meta: JSON.stringify({ ...meta, imageModelPresetId: undefined }),
-              updatedAt: new Date(),
-            })
-            .where(eq(schema.nodes.id, row.id));
+      return deletePreset(ctx, "image", args.id);
+    },
+  }),
+
+  listVisionModelPresets: defineAction({
+    description:
+      "Lists the user's saved preset vision models for the manual consistency check (global across canvases), plus which one is currently selected for checking (selectedPresetId null = built-in vision model; the choice is remembered server-side). API keys are never returned, only whether one is set and whether the preset is complete enough to check with.",
+    request: z.object({}),
+    response: z.object({
+      presets: z.array(presetOut),
+      selectedPresetId: z.number().nullable(),
+    }),
+    async handler(ctx) {
+      const rows = await listPresets(ctx, "vision");
+      return {
+        presets: rows.map(toPresetOut),
+        selectedPresetId: await getConsistencyVisionPresetId(ctx),
+      };
+    },
+  }),
+
+  createVisionModelPreset: defineAction({
+    description:
+      "Saves a new preset vision model for consistency checking (name, full endpoint URL, model name, API key; OpenAI-compatible POST /v1/chat/completions, non-streaming, multimodal image_url input with a text verdict back). Incomplete presets can be saved as drafts but cannot check until endpoint, model, and key are all filled in.",
+    request: z.object({
+      name: z.string().trim().max(80).default(""),
+      endpoint: z.string().trim().max(500).default(""),
+      model: z.string().trim().max(200).default(""),
+      apiKey: z.string().max(500).optional(),
+      protocol: presetProtocolSchema.default("openai-chat-completions"),
+    }),
+    response: z.object({ preset: presetOut }),
+    async handler(ctx, args) {
+      const preset = await createPreset(ctx, "vision", args);
+      return { preset: toPresetOut(preset) };
+    },
+  }),
+
+  updateVisionModelPreset: defineAction({
+    description:
+      "Updates a preset vision model. Leaving apiKey empty keeps the saved key; pass clearApiKey to remove it. The full key is never returned.",
+    request: z.object({
+      id: z.number().int(),
+      name: z.string().trim().max(80),
+      endpoint: z.string().trim().max(500),
+      model: z.string().trim().max(200),
+      apiKey: z.string().max(500).optional(),
+      clearApiKey: z.boolean().optional(),
+      protocol: presetProtocolSchema.default("openai-chat-completions"),
+    }),
+    response: z.object({ preset: presetOut }),
+    async handler(ctx, args) {
+      const preset = await updatePreset(ctx, "vision", args);
+      return { preset: toPresetOut(preset) };
+    },
+  }),
+
+  duplicateVisionModelPreset: defineAction({
+    description:
+      "Copies a preset vision model, including its saved API key (copied server-side only, never returned to the client).",
+    request: z.object({ id: z.number().int() }),
+    response: z.object({ preset: presetOut }),
+    async handler(ctx, args) {
+      const preset = await duplicatePreset(ctx, "vision", args.id);
+      return { preset: toPresetOut(preset) };
+    },
+  }),
+
+  deleteVisionModelPreset: defineAction({
+    description:
+      "删除视觉预设（可撤销）： soft-deletes a preset vision model into the trash; if it was the selected consistency-check model, checking returns to the built-in vision model, and undo/回收站 restore brings the preset back and re-selects it when no other check model was chosen meanwhile. The API key stays server-side and is only dropped on purge.",
+    request: z.object({ id: z.number().int() }),
+    response: deletionResultResponse,
+    async handler(ctx, args): Promise<z.infer<typeof deletionResultResponse>> {
+      return deletePreset(ctx, "vision", args.id);
+    },
+  }),
+
+  setConsistencyVisionModel: defineAction({
+    description:
+      "Chooses which model the manual consistency check uses, remembered globally across canvases and reopenings: presetId null = built-in vision model (default), otherwise a saved preset vision model (an incomplete preset may be selected, but checking stays disabled with the missing fields named until it is completed — never a silent fallback).",
+    request: z.object({ presetId: z.number().int().nullable() }),
+    response: z.object({ selectedPresetId: z.number().nullable() }),
+    async handler(ctx, args) {
+      if (args.presetId != null) {
+        const preset = await getPreset(ctx, args.presetId, "vision");
+        if (!preset) {
+          throw new Error("这个视觉预设不存在，可能已被删除，请重新选择检查模型");
         }
-        await db
-          .update(schema.imageModelPresets)
-          .set({ deletedAt: new Date(), deletionRecordId: record.id })
-          .where(eq(schema.imageModelPresets.id, args.id));
-        ctx.invalidateQueries();
-        return {
-          ok: true as const,
-          trashId: record.id,
-          title: record.title,
-          message: `已删除预设「${record.title}」，已进回收站，可撤销恢复；用它的图片节点已回到自带模型`,
-        };
-      });
+      }
+      await setConsistencyVisionPresetId(ctx, args.presetId);
+      ctx.invalidateQueries();
+      return { selectedPresetId: args.presetId };
     },
   }),
 
@@ -10377,7 +11013,7 @@ export const Actions = {
 
   checkConsistency: defineAction({
     description:
-      "手动一致性检查 (manual only — runs solely when the user clicks 「检查一致性」; generation, panel open and refresh never trigger it, so no model quota is spent unasked): judges an image/video node's CURRENT result version against its linked 人物档案 and 锁脸/锁服装/锁背景 references (effective order, at most two pictures per item) with the built-in vision model. The client supplies the picture bytes (result picture, or a video's first/middle/last frames, plus the reference pictures in the server's selection order — validated before any model call). Returns per-item verdicts （脸/服装/背景/禁止项： 一致/轻微漂移/明显不一致， or 无参考，未检查 when that item has no reference) and stores them on the judged version for version history and the card chip; a regenerated version starts unchecked. Only reports — never regenerates or edits the picture. A failed check writes no verdict and can be retried.",
+      "手动一致性检查 (manual only — runs solely when the user clicks 「检查一致性」; generation, panel open and refresh never trigger it, so no model quota is spent unasked): judges an image/video node's CURRENT result version against its linked 人物档案 and 锁脸/锁服装/锁背景 references (effective order, at most two pictures per item) with the selected check model — the built-in vision model by default, or the user's preset vision model (visionPresetId; omitted follows the remembered global selection, null forces built-in; an incomplete or deleted preset fails readably with no verdict written and no silent fallback to built-in). The client supplies the picture bytes (result picture, or a video's first/middle/last frames, plus the reference pictures in the server's selection order — validated before any model call). Returns per-item verdicts （脸/服装/背景/禁止项： 一致/轻微漂移/明显不一致， or 无参考，未检查 when that item has no reference) and stores them on the judged version (with the check model name recorded) for version history and the card chip; a regenerated version starts unchecked. Only reports — never regenerates or edits the picture. A failed check writes no verdict and can be retried.",
     request: z.object({
       nodeId: z.number().int(),
       resultImages: z
@@ -10399,6 +11035,11 @@ export const Actions = {
           }),
         )
         .max(6),
+      /**
+       * Check model: a preset vision model id, null for the built-in
+       * vision model, omitted to follow the remembered global selection.
+       */
+      visionPresetId: z.number().int().nullable().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -10446,6 +11087,49 @@ export const Actions = {
         );
       }
 
+      // Which checker: explicit choice from the panel selector, else the
+      // remembered global selection. A deleted/incomplete preset is a
+      // readable failure before any model call — never a quiet switch
+      // back to the built-in model.
+      const visionPresetId =
+        args.visionPresetId !== undefined
+          ? args.visionPresetId
+          : await getConsistencyVisionPresetId(ctx);
+      let visionPreset: PresetRow | null = null;
+      if (visionPresetId != null) {
+        visionPreset = await getPreset(ctx, visionPresetId, "vision");
+        if (!visionPreset) {
+          return {
+            ok: false,
+            error:
+              "选中的视觉预设已被删除，没有调用模型、没有写入结论。请在一致性检查里重新选择检查模型（不会自动改用自带视觉模型）。",
+            versionNumber: current.versionNumber,
+            check: null,
+          };
+        }
+        const missing = missingPresetFields(visionPreset);
+        if (missing.length > 0) {
+          return {
+            ok: false,
+            error: `预设视觉模型「${visionPreset.name || "未命名预设"}」还没填完整（缺${missing.join("、")}），补齐前不能用它检查，也不会改用自带视觉模型。去「模型配置 · 视觉模型」补齐，或改选自带视觉模型。没有写入结论。`,
+            versionNumber: current.versionNumber,
+            check: null,
+          };
+        }
+        const badEndpoint = endpointError(visionPreset.endpoint);
+        if (badEndpoint) {
+          return {
+            ok: false,
+            error: `预设视觉模型「${visionPreset.name}」的${badEndpoint}。没有写入结论，改好配置后再试，或换自带视觉模型重试。`,
+            versionNumber: current.versionNumber,
+            check: null,
+          };
+        }
+      }
+      const checkModelName = visionPreset
+        ? `预设「${visionPreset.name || "未命名预设"}」${visionPreset.model.trim() ? ` · ${visionPreset.model.trim()}` : ""}`
+        : "自带视觉模型";
+
       const resultLabels = args.resultImages.map((r) => r.label || "结果图");
       const refLabels = plan.refs.map(
         ({ ref }) =>
@@ -10487,6 +11171,9 @@ export const Actions = {
         itemLines.join("\n"),
         "status 取值：consistent=一致；minor=轻微漂移（能看出是同一人/同一服装/同一场景，但细节有变化）；major=明显不一致（换了人、换了服装、场景串了或违反禁止项）；unchecked=看不清无法判断（note 说明原因）。",
         "只根据随附图片和上面的文字规则判断，不要猜测人物身份或姓名；看不清就填 unchecked，不要编造。summary 用一句话概括整体结论。",
+        visionPreset
+          ? '只回复一个 JSON 对象，不要 Markdown 代码块、不要额外解释，格式：{"summary":"一句话整体结论","items":[{"key":"face","status":"consistent","note":"一句说明"},{"key":"outfit","status":"consistent","note":"一句说明"},{"key":"background","status":"consistent","note":"一句说明"},{"key":"prohibitions","status":"consistent","note":"一句说明"}]}。四项都要给，status 只能是 consistent / minor / major / unchecked。'
+          : "",
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -10503,8 +11190,26 @@ export const Actions = {
         })),
       ];
 
-      let judged: z.infer<typeof inferenceConsistencySchema>;
-      try {
+      let judged: JudgedConsistency;
+      if (visionPreset) {
+        const result = await callPresetVisionCheck(
+          visionPreset,
+          prompt,
+          images.map((image) => ({
+            dataBase64: image.dataBase64,
+            mimeType: image.mimeType,
+          })),
+        );
+        if (!result.ok) {
+          return {
+            ok: false,
+            error: result.error,
+            versionNumber: current.versionNumber,
+            check: null,
+          };
+        }
+        judged = result.judged;
+      } else try {
         judged = await ctx.inference.complete(prompt, {
           schema: inferenceConsistencySchema,
           system:
@@ -10537,7 +11242,7 @@ export const Actions = {
         if (!item) {
           return {
             ok: false,
-            error: `一致性检查没成功：模型没有给出「${label}」这一项的结论。没有写入任何结论，可以再点一次重试。`,
+            error: `一致性检查没成功：${visionPreset ? `预设视觉模型「${visionPreset.name || "未命名预设"}」` : "模型"}没有给出「${label}」这一项的结论。没有写入任何结论，可以再点一次${visionPreset ? "，或换自带视觉模型" : ""}重试。`,
             versionNumber: current.versionNumber,
             check: null,
           };
@@ -10565,11 +11270,20 @@ export const Actions = {
       const checkedAt = new Date();
       const check: ConsistencyCheck = {
         overall,
-        summary: judged.summary.trim().slice(0, 400),
+        summary:
+          judged.summary.trim().slice(0, 400) ||
+          (overall === "major"
+            ? "存在明显不一致，逐项见下。"
+            : overall === "minor"
+              ? "有轻微漂移，逐项见下。"
+              : overall === "consistent"
+                ? "逐项一致。"
+                : "未能确认，逐项见下。"),
         items,
         checkedAgainst: plan.checkedAgainst,
         skipped: plan.skipped,
         frameCount: args.resultImages.length,
+        modelName: checkModelName,
         checkedAt: checkedAt.toISOString(),
       };
       const { checkedAt: _at, ...stored } = check;

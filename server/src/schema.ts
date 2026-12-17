@@ -69,12 +69,19 @@ export const nodes = sqliteTable("nodes", {
 });
 
 /**
- * User-entered preset image-generation models (global, shared across
- * canvases). The API key lives only here on the server: list/detail
- * actions never return it to the client, only whether one is set.
+ * User-entered preset models (global, shared across canvases): kind
+ * "image" generates pictures, kind "vision" judges consistency checks
+ * (multimodal in, text verdict out). One table so trash/undo/purge and
+ * key handling are shared; lists and generation/check paths always
+ * filter by kind, so the two never mix. The API key lives only here on
+ * the server: list/detail actions never return it to the client, only
+ * whether one is set.
  */
 export const imageModelPresets = sqliteTable("image_model_presets", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["image", "vision"] })
+    .notNull()
+    .default("image"),
   name: text("name").notNull().default(""),
   endpoint: text("endpoint").notNull().default(""),
   model: text("model").notNull().default(""),
@@ -324,4 +331,18 @@ export const deletionRecords = sqliteTable("deletion_records", {
     .$defaultFn(() => new Date()),
   restoredAt: integer("restored_at", { mode: "timestamp_ms" }),
   purgedAt: integer("purged_at", { mode: "timestamp_ms" }),
+});
+
+/**
+ * Global key/value settings shared across canvases. Currently the one
+ * key is "consistencyVisionPresetId": which preset vision model the
+ * manual consistency check uses (absent/empty = built-in vision model).
+ * Remembered server-side so the choice survives reopening on any device.
+ */
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
 });
