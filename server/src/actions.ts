@@ -25,6 +25,22 @@
 //   stays the default and is untouched when no preset is selected; a
 //   selected preset is called from the server with the user's own
 //   endpoint/model/key — nothing about it is hardcoded here.
+// - 人物档案 (character profile nodes): a profile packages one person's
+//   consistency rules — 人物特征 (body), 固定服装 (meta.outfit), 禁止项
+//   (meta.prohibitions) — plus reference pictures hung on it
+//   (reference → character, ordered, each with its lock role). Linking
+//   a profile into an image/video node (character → target) injects
+//   all of it into generation through the one effectiveRefs resolver:
+//   the target's own first/tail-frame references stay in front, then
+//   each linked profile's pictures in profile order (profiles in link
+//   order), then the target's other direct references; a picture that
+//   is both hung on a profile and linked directly is sent once, with
+//   its sources named in the preview. Compose, background payload,
+//   preset payload, preview, queue precheck and storyboard planning
+//   all read that resolver, so no path can silently drop the profile.
+//   Editing the profile changes every linked node's next generation;
+//   a hung picture that is deleted or has no image yet is skipped with
+//   an explicit preview/precheck warning, never silently.
 // - 批量生成队列： a whole 接上一段 chain can be queued for generation
 //   in chain order (generation_queues + generation_queue_items,
 //   persisted server-side). A precheck excludes segments that cannot
@@ -78,6 +94,40 @@
 //   current version into one H.264/AAC MP4. The result lands on a
 //   拼接成片 video node beside the chain — never linked into the chain —
 //   and re-exporting the same chain appends a new version there.
+// - 手动一致性检查： the panel's 「检查一致性」 button — and only that
+//   click — sends the current result (the picture itself, or a video's
+//   first/middle/last frames captured by the client) plus the linked
+//   锁脸/锁服装/锁背景 references (through 人物档案 or direct) to the
+//   built-in vision model via ctx.inference, which judges face /
+//   outfit / background / profile prohibitions item by item. Nothing
+//   runs on generation, panel open, or refresh, so no model quota is
+//   spent until the user asks. The verdict is stored on the result
+//   version it judged (node_result_versions.consistency_check), shown
+//   in version history and as a card chip for the current version; a
+//   regenerated version starts unchecked. Items without a reference
+//   are reported 无参考，未检查， never guessed. The check only
+//   reports — it never regenerates or edits the picture.
+// - 每版生成参数记录： every successful generation appends its result
+//   version together with a parameter snapshot captured when generation
+//   started — the exact final prompt from the same assembly generation
+//   sends, method （文生图/图生图/视频）, model （自带 or preset name/model,
+//   never the key), orientation/duration, seam mode, prompt sources,
+//   linked 人物档案， and the reference list in effective order with
+//   图N send numbering, lock roles, sources （直连/档案/首帧尾帧） and
+//   sent/not-sent marking. Background generation （自带图生图/视频/队列/
+//   一镜到底） holds the snapshot on the node until completeGeneration
+//   saves the version, so edits made while generating cannot rewrite
+//   what was sent; preset multi-image replies give each sibling node
+//   its own snapshot. Uploads and stitch exports carry no generation
+//   parameters, and pre-recording versions read 无参数记录 — never
+//   reconstructed. Version history expands the snapshot (prompt
+//   copyable, references whose picture was later deleted named as
+//   原图已删除 with title/role kept) and 「按此参数新建节点」 recreates
+//   a same-kind node beside the source with body/meta/model restored
+//   and still-existing prompt/profile/reference/previous-segment links
+//   reconnected in the recorded order and roles; deleted pieces are
+//   skipped and reported, changed pieces are named, and the new node
+//   never auto-generates.
 
 import {
   defineAction,
@@ -90,7 +140,15 @@ import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 
-const kindSchema = z.enum(["prompt", "reference", "image", "video", "note", "frame"]);
+const kindSchema = z.enum([
+  "prompt",
+  "reference",
+  "image",
+  "video",
+  "note",
+  "frame",
+  "character",
+]);
 const statusSchema = z.enum(["draft", "generating", "done", "failed"]);
 
 // Free-form per-kind fields kept as JSON in nodes.meta.
@@ -154,6 +212,13 @@ const metaSchema = z
     stitchHeight: z.number().int().min(2).max(8192).optional(),
     stitchFps: z.number().min(1).max(120).optional(),
     stitchFileName: z.string().max(300).optional(),
+    // 人物档案 (character profile): body holds 人物特征 （脸型/发型/年龄感）,
+    // these two hold the fixed outfit and the prohibitions. Linked into
+    // an image/video node, all three texts plus the profile's hung
+    // reference pictures are injected into generation (see
+    // effectiveRefs / composePrompt).
+    outfit: z.string().max(2000).optional(), // 固定服装说明
+    prohibitions: z.string().max(2000).optional(), // 禁止项：不瘦脸、不放大眼睛…
     error: z.string().max(2000).optional(),
   })
   .strip();
@@ -190,6 +255,306 @@ function stripStitchIdentity(meta: Meta): Meta {
   };
 }
 
+/**
+ * 手动一致性检查 verdict stored on a result version. overall is the
+ * worst checked item （明显不一致 > 轻微漂移 > 一致）; "unchecked" means
+ * the model could not judge any item (e.g. the face is not visible).
+ * Per-item "unchecked" is 无参考，未检查 — no reference picture/text
+ * for that item, so it was never sent for judgement.
+ */
+const consistencyStatusSchema = z.enum([
+  "consistent",
+  "minor",
+  "major",
+  "unchecked",
+]);
+const consistencyItemOut = z.object({
+  key: z.enum(["face", "outfit", "background", "prohibitions"]),
+  label: z.string(),
+  status: consistencyStatusSchema,
+  note: z.string(),
+});
+const consistencyCheckOut = z.object({
+  overall: consistencyStatusSchema,
+  summary: z.string(),
+  items: z.array(consistencyItemOut),
+  /** Reference pictures / profile texts this verdict was judged against. */
+  checkedAgainst: z.array(z.string()),
+  /** Linked references left out (no picture yet, or past the per-item cap). */
+  skipped: z.array(z.string()),
+  /** 1 for a picture result, 3 for a video （首/中/尾帧）. */
+  frameCount: z.number(),
+  checkedAt: z.string(),
+});
+type ConsistencyCheck = z.infer<typeof consistencyCheckOut>;
+
+/** Parse a version row's stored verdict; anything malformed reads as unchecked. */
+function parseConsistencyCheck(row: {
+  consistencyCheck: string | null;
+  consistencyCheckedAt: Date | null;
+}): ConsistencyCheck | null {
+  if (!row.consistencyCheck || !row.consistencyCheckedAt) return null;
+  try {
+    const parsed = consistencyCheckOut.safeParse({
+      ...JSON.parse(row.consistencyCheck),
+      checkedAt: row.consistencyCheckedAt.toISOString(),
+    });
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 每版生成参数记录 snapshot, captured when generation starts and stored
+ * as JSON on the result version it produced. It records exactly what
+ * was sent — final prompt text from the same assembly generation uses,
+ * method, model (preset name/model only, never endpoint or key),
+ * orientation/duration, seam, prompt sources with their text, linked
+ * 人物档案 with their text and hung pictures, and every effective
+ * reference in order with 图N send numbering, lock role, source
+ * （直连 / 人物档案「x」/ 首帧尾帧） and whether its picture was actually
+ * sent. Reference blobKeys are kept server-side only so the panel can
+ * later say 原图已删除 / 原图已更换； they are stripped from the output.
+ * Uploads, stitch exports and pre-recording versions have no snapshot.
+ */
+const generationParamsModelStored = z.object({
+  kind: z.enum(["builtin", "preset"]),
+  label: z.string(),
+  presetId: z.number().nullable(),
+  presetName: z.string().nullable(),
+  presetModel: z.string().nullable(),
+});
+const generationParamsPromptSourceStored = z.object({
+  nodeId: z.number(),
+  title: z.string(),
+  body: z.string(),
+  dialogue: z.string().optional(),
+  sound: z.string().optional(),
+  negative: z.string().optional(),
+  included: z.boolean(),
+  note: z.string(),
+});
+const generationParamsCharacterStored = z.object({
+  nodeId: z.number(),
+  title: z.string(),
+  body: z.string(),
+  outfit: z.string().optional(),
+  prohibitions: z.string().optional(),
+  hungRefs: z.array(
+    z.object({
+      nodeId: z.number(),
+      title: z.string(),
+      role: z.string(),
+      edgeLabel: z.string(),
+      hasImage: z.boolean(),
+      blobKey: z.string().nullable(),
+      missing: z.boolean(),
+    }),
+  ),
+});
+const generationParamsReferenceStored = z.object({
+  nodeId: z.number(),
+  /** 1-based place in effective order; null for a profile picture already deleted at generation time. */
+  linkedIndex: z.number().nullable(),
+  /** 图N among pictures actually sent; null when not sent. */
+  sendIndex: z.number().nullable(),
+  /** 图N in the prompt's lock lines; null when the prompt names no such picture. */
+  promptIndex: z.number().nullable(),
+  title: z.string(),
+  role: z.string(),
+  edgeLabel: z.string(),
+  source: z.enum(["direct", "character", "frame"]),
+  sourceLabel: z.string(),
+  characterId: z.number().nullable(),
+  characterTitle: z.string().nullable(),
+  alsoSources: z.array(z.string()),
+  sent: z.boolean(),
+  hasImage: z.boolean(),
+  hasFile: z.boolean(),
+  notSentReason: z.string().nullable(),
+  frameOf: z.number().nullable(),
+  frameVersionNumber: z.number().nullable(),
+  /** Also linked straight into the target (besides any profile). */
+  directLinked: z.boolean(),
+  directEdgeLabel: z.string(),
+  characterLinks: z.array(
+    z.object({
+      characterId: z.number(),
+      characterTitle: z.string(),
+      edgeLabel: z.string(),
+    }),
+  ),
+  blobKey: z.string().nullable(),
+  contentType: z.string().nullable(),
+});
+const generationParamsStored = z.object({
+  version: z.literal(1),
+  capturedAt: z.string(),
+  sourceNodeId: z.number(),
+  sourceCanvasId: z.number(),
+  sourceKind: z.enum(["image", "video"]),
+  sourceTitle: z.string(),
+  sourceBody: z.string(),
+  sourceMeta: metaSchema,
+  method: z.enum(["text", "image", "video"]),
+  prompt: z.string(),
+  model: generationParamsModelStored,
+  orientation: z.enum(["square", "landscape", "portrait"]).nullable(),
+  durationSec: z.number().nullable(),
+  seam: z
+    .object({
+      mode: z.enum(["one-take", "first-frame", "shot-cut"]),
+      label: z.string(),
+      prevNodeId: z.number(),
+      prevTitle: z.string(),
+      edgeLabel: z.string(),
+    })
+    .nullable(),
+  ownBodyIncluded: z.boolean(),
+  promptSources: z.array(generationParamsPromptSourceStored),
+  characters: z.array(generationParamsCharacterStored),
+  references: z.array(generationParamsReferenceStored),
+  /** Preset multi-image replies: which returned picture this version is. */
+  resultIndex: z.number(),
+  imageCount: z.number(),
+});
+type GenerationParamsStored = z.infer<typeof generationParamsStored>;
+
+/** Parse a stored snapshot; anything malformed reads as no record. */
+function parseGenerationParams(
+  raw: string | null | undefined,
+): GenerationParamsStored | null {
+  if (!raw) return null;
+  try {
+    const parsed = generationParamsStored.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The snapshot as version history shows it: stored facts plus live
+ * status — a reference/profile/prompt/previous segment deleted since
+ * generation is named as such (title/role kept from the snapshot), a
+ * reference picture replaced since is 原图已更换， and prompt/profile/
+ * preset edits since generation are flagged instead of silently
+ * presenting the current state as what was sent.
+ */
+const generationParamsOut = z.object({
+  capturedAt: z.string(),
+  sourceKind: z.enum(["image", "video"]),
+  sourceTitle: z.string(),
+  method: z.enum(["text", "image", "video"]),
+  prompt: z.string(),
+  model: generationParamsModelStored.extend({
+    presetExists: z.boolean(),
+    presetDeleted: z.boolean(),
+    presetChanged: z.boolean(),
+  }),
+  orientation: z.enum(["square", "landscape", "portrait"]).nullable(),
+  durationSec: z.number().nullable(),
+  seam: z
+    .object({
+      mode: z.enum(["one-take", "first-frame", "shot-cut"]),
+      label: z.string(),
+      prevNodeId: z.number(),
+      prevTitle: z.string(),
+      prevExists: z.boolean(),
+      prevDeleted: z.boolean(),
+    })
+    .nullable(),
+  ownBodyIncluded: z.boolean(),
+  promptSources: z.array(
+    z.object({
+      nodeId: z.number(),
+      title: z.string(),
+      included: z.boolean(),
+      note: z.string(),
+      exists: z.boolean(),
+      deleted: z.boolean(),
+      changed: z.boolean(),
+    }),
+  ),
+  characters: z.array(
+    z.object({
+      nodeId: z.number(),
+      title: z.string(),
+      refCount: z.number(),
+      missingCount: z.number(),
+      exists: z.boolean(),
+      deleted: z.boolean(),
+      changed: z.boolean(),
+    }),
+  ),
+  references: z.array(
+    z.object({
+      nodeId: z.number(),
+      linkedIndex: z.number().nullable(),
+      sendIndex: z.number().nullable(),
+      promptIndex: z.number().nullable(),
+      title: z.string(),
+      role: z.string(),
+      source: z.enum(["direct", "character", "frame"]),
+      sourceLabel: z.string(),
+      alsoSources: z.array(z.string()),
+      sent: z.boolean(),
+      hasImage: z.boolean(),
+      hasFile: z.boolean(),
+      notSentReason: z.string().nullable(),
+      frameVersionNumber: z.number().nullable(),
+      exists: z.boolean(),
+      deleted: z.boolean(),
+      imageChanged: z.boolean(),
+      roleChanged: z.boolean(),
+      currentTitle: z.string().nullable(),
+    }),
+  ),
+  resultIndex: z.number(),
+  imageCount: z.number(),
+});
+type GenerationParamsOut = z.infer<typeof generationParamsOut>;
+
+/** Remap a snapshot's node ids onto a duplicated canvas's copies. */
+function remapGenerationParams(
+  raw: string | null,
+  idMap: Map<number, number>,
+  canvasId: number,
+): string | null {
+  const params = parseGenerationParams(raw);
+  if (!params) return raw;
+  const mapId = (id: number) => idMap.get(id) ?? id;
+  const remapped: GenerationParamsStored = {
+    ...params,
+    sourceNodeId: mapId(params.sourceNodeId),
+    sourceCanvasId: canvasId,
+    promptSources: params.promptSources.map((p) => ({
+      ...p,
+      nodeId: mapId(p.nodeId),
+    })),
+    characters: params.characters.map((c) => ({
+      ...c,
+      nodeId: mapId(c.nodeId),
+      hungRefs: c.hungRefs.map((r) => ({ ...r, nodeId: mapId(r.nodeId) })),
+    })),
+    references: params.references.map((r) => ({
+      ...r,
+      nodeId: mapId(r.nodeId),
+      characterId: r.characterId != null ? mapId(r.characterId) : null,
+      frameOf: r.frameOf != null ? mapId(r.frameOf) : null,
+      characterLinks: r.characterLinks.map((l) => ({
+        ...l,
+        characterId: mapId(l.characterId),
+      })),
+    })),
+    seam: params.seam
+      ? { ...params.seam, prevNodeId: mapId(params.seam.prevNodeId) }
+      : null,
+  };
+  return JSON.stringify(remapped);
+}
+
 const nodeOut = z.object({
   id: z.number(),
   canvasId: z.number(),
@@ -208,6 +573,18 @@ const nodeOut = z.object({
   versionCount: z.number(),
   /** Version number mediaUrl currently points at, null when no result. */
   currentVersionNumber: z.number().nullable(),
+  /**
+   * Manual consistency verdict of the CURRENT version only (card chip);
+   * null when that version was never checked. Older versions keep
+   * their own verdicts in version history.
+   */
+  currentConsistency: z
+    .object({
+      overall: consistencyStatusSchema,
+      versionNumber: z.number(),
+      checkedAt: z.string(),
+    })
+    .nullable(),
   meta: metaSchema,
   updatedAt: z.string(),
 });
@@ -231,6 +608,13 @@ const versionOut = z.object({
   modelName: z.string(),
   createdAt: z.string(),
   isCurrent: z.boolean(),
+  /** 手动一致性检查结论 for this version, null when never checked. */
+  consistency: consistencyCheckOut.nullable(),
+  /**
+   * 每版生成参数记录 for this version, null for uploads, stitch
+   * exports and versions generated before recording existed.
+   */
+  generationParams: generationParamsOut.nullable(),
 });
 
 const edgeOut = z.object({
@@ -267,7 +651,11 @@ type NodeRow = typeof schema.nodes.$inferSelect;
 async function toNodeOut(
   ctx: Ctx,
   row: NodeRow,
-  versionInfo: { count: number; currentNumber: number | null } = {
+  versionInfo: {
+    count: number;
+    currentNumber: number | null;
+    currentConsistency?: z.infer<typeof nodeOut>["currentConsistency"];
+  } = {
     count: 0,
     currentNumber: null,
   },
@@ -288,6 +676,7 @@ async function toNodeOut(
     contentType: row.contentType,
     versionCount: versionInfo.count,
     currentVersionNumber: versionInfo.currentNumber,
+    currentConsistency: versionInfo.currentConsistency ?? null,
     meta: parseMeta(row.meta),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -420,6 +809,8 @@ async function appendResultVersion(
     method: VersionMethod;
     modelName: string;
     metaPatch?: Partial<Meta>;
+    /** 生成参数快照 captured at generation start; null for upload/stitch. */
+    generationParams?: GenerationParamsStored | null;
   },
 ): Promise<{ versionId: number; versionNumber: number; versionCount: number }> {
   const db = ctx.db<typeof schema>();
@@ -463,6 +854,9 @@ async function appendResultVersion(
       contentType: input.contentType,
       method: input.method,
       modelName: input.modelName,
+      generationParams: input.generationParams
+        ? JSON.stringify(input.generationParams)
+        : null,
     })
     .returning({ id: schema.nodeResultVersions.id });
   if (!inserted) throw new Error("保存生成结果版本失败");
@@ -526,6 +920,331 @@ function isFirstFrameRef(r: IncomingRef): boolean {
   if (r.node.kind !== "reference" && r.node.kind !== "image") return false;
   const role = refRole(r);
   return role === "首帧" || role === "尾帧" || r.edge.label === "首帧" || r.edge.label === "尾帧";
+}
+
+// ── 人物档案 (character profiles) ────────────────────────────────────────
+//
+// A profile node (kind "character") hangs reference pictures
+// (reference/image → character, in persisted link order, each keeping
+// its lock role) and carries the person's text rules: 人物特征 in body,
+// 固定服装 in meta.outfit, 禁止项 in meta.prohibitions. Linking the
+// profile into an image/video node (character → target) injects both
+// halves into generation. effectiveRefs below is the ONE resolver
+// every generation path reads — composePrompt lock lines and profile
+// text, the background payload's picture list, preset 图生图
+// attachments, the generation preview, the queue precheck and
+// storyboard planning — so the profile can never be honored by one
+// path and silently dropped by another.
+//
+// Order rule: the target's own first/tail-frame references stay in
+// front （图1首帧）, then each linked profile's hung pictures in
+// profile-internal order (several profiles in their link order into
+// the target), then the target's other direct references. The same
+// picture reached twice (hung on a profile and also linked directly,
+// or hung on two profiles) is sent once, at its earliest place, with
+// every source recorded for the preview. A hung picture whose node
+// was deleted is reported as missing (skipped with a warning, never
+// silently); one without an image file yet stays listed so surfaces
+// can warn, but compose/send paths skip it and numbering follows the
+// pictures actually sent.
+
+interface CharacterProfileInfo {
+  /** The character → target edge. */
+  edge: IncomingRef["edge"];
+  node: NodeRow;
+  /** Live hung reference/image pictures, in profile-internal order. */
+  refs: IncomingRef[];
+  /** Hung pictures whose node is in the trash: skipped, but named. */
+  missing: {
+    nodeId: number;
+    title: string;
+    role: string;
+    edgeLabel: string;
+    blobKey: string | null;
+    contentType: string | null;
+  }[];
+}
+
+interface EffectiveRef extends IncomingRef {
+  source: "direct" | "character";
+  /** The profile this picture came through (source === "character"). */
+  character?: NodeRow;
+  /** Other places the same picture is also linked from （直连 / 档案「x」）. */
+  alsoSources: string[];
+}
+
+interface EffectiveRefs {
+  refs: EffectiveRef[];
+  profiles: CharacterProfileInfo[];
+  /** Deleted hung pictures across all linked profiles. */
+  missing: {
+    character: NodeRow;
+    nodeId: number;
+    title: string;
+    role: string;
+    edgeLabel: string;
+    blobKey: string | null;
+    contentType: string | null;
+  }[];
+}
+
+function characterName(node: NodeRow): string {
+  return node.title || "人物档案";
+}
+
+/** The profile's text rules, or null when it carries no text at all. */
+function characterTextLines(node: NodeRow): string[] {
+  const meta = parseMeta(node.meta);
+  const lines: string[] = [];
+  if (node.body.trim()) lines.push(`人物特征：${node.body.trim()}`);
+  if (meta.outfit?.trim()) lines.push(`固定服装：${meta.outfit.trim()}`);
+  if (meta.prohibitions?.trim()) lines.push(`禁止项：${meta.prohibitions.trim()}`);
+  return lines;
+}
+
+function hasCharacterText(node: NodeRow): boolean {
+  return characterTextLines(node).length > 0;
+}
+
+async function characterProfilesOf(
+  ctx: Ctx,
+  refs: IncomingRef[],
+): Promise<CharacterProfileInfo[]> {
+  const db = ctx.db<typeof schema>();
+  const profiles: CharacterProfileInfo[] = [];
+  for (const r of refs) {
+    if (r.node.kind !== "character") continue;
+    // Include soft-deleted hung edges: deleting a hung picture
+    // soft-deletes its edges under the same deletion record, and that
+    // picture must surface as missing (warned + skipped), while an
+    // edge the user disconnected on purpose (its own record, picture
+    // still live or deleted later) stays quietly gone.
+    const hungEdges = await db
+      .select()
+      .from(schema.edges)
+      .where(eq(schema.edges.toId, r.node.id))
+      .orderBy(asc(schema.edges.sortOrder), asc(schema.edges.id));
+    const hung: IncomingRef[] = [];
+    const missing: CharacterProfileInfo["missing"] = [];
+    for (const edge of hungEdges) {
+      const node = await getNodeIncludingDeleted(ctx, edge.fromId);
+      if (!node) continue;
+      if (node.kind !== "reference" && node.kind !== "image") continue;
+      if (node.deletedAt) {
+        const deletedWithNode =
+          !edge.deletedAt ||
+          (edge.deletionRecordId != null &&
+            edge.deletionRecordId === node.deletionRecordId);
+        if (
+          deletedWithNode &&
+          !missing.some((m) => m.nodeId === node.id) &&
+          !hung.some((h) => h.node.id === node.id)
+        ) {
+          missing.push({
+            nodeId: node.id,
+            title: node.title || "参考图",
+            role: parseMeta(node.meta).role || edge.label || "自由参考",
+            edgeLabel: edge.label,
+            blobKey: node.blobKey,
+            contentType: node.contentType,
+          });
+        }
+      } else if (!edge.deletedAt) {
+        hung.push({ edge, node });
+      }
+    }
+    profiles.push({ edge: r.edge, node: r.node, refs: hung, missing });
+  }
+  return profiles;
+}
+
+async function effectiveRefs(
+  ctx: Ctx,
+  nodeId: number,
+  refs?: IncomingRef[],
+): Promise<EffectiveRefs> {
+  const incoming = refs ?? (await incomingRefs(ctx, nodeId));
+  const profiles = await characterProfilesOf(ctx, incoming);
+  const direct = incoming.filter(
+    (r) => r.node.kind === "reference" || r.node.kind === "image",
+  );
+  const candidates: EffectiveRef[] = [
+    ...direct
+      .filter(isFirstFrameRef)
+      .map((r) => ({ ...r, source: "direct" as const, alsoSources: [] })),
+    ...profiles.flatMap((p) =>
+      p.refs.map((r) => ({
+        ...r,
+        source: "character" as const,
+        character: p.node,
+        alsoSources: [] as string[],
+      })),
+    ),
+    ...direct
+      .filter((r) => !isFirstFrameRef(r))
+      .map((r) => ({ ...r, source: "direct" as const, alsoSources: [] })),
+  ];
+  const seen = new Map<number, EffectiveRef>();
+  const ordered: EffectiveRef[] = [];
+  for (const candidate of candidates) {
+    const kept = seen.get(candidate.node.id);
+    if (kept) {
+      const label =
+        candidate.source === "direct"
+          ? "直连"
+          : `档案「${characterName(candidate.character as NodeRow)}」`;
+      if (!kept.alsoSources.includes(label)) kept.alsoSources.push(label);
+      continue;
+    }
+    seen.set(candidate.node.id, candidate);
+    ordered.push(candidate);
+  }
+  return {
+    refs: ordered,
+    profiles,
+    missing: profiles.flatMap((p) =>
+      p.missing.map((m) => ({ character: p.node, ...m })),
+    ),
+  };
+}
+
+/** Provenance suffix for prompt/preview lines naming where a picture came from. */
+function effectiveRefSourceText(r: EffectiveRef): string {
+  const parts: string[] = [];
+  if (r.source === "character" && r.character) {
+    parts.push(`来自人物档案「${characterName(r.character)}」`);
+  }
+  if (r.alsoSources.length > 0) {
+    parts.push(
+      r.source === "direct"
+        ? `也在${r.alsoSources.join("、")}里，只发送一次`
+        : `也${r.alsoSources.join("、")}，只发送一次`,
+    );
+  }
+  return parts.length ? `，${parts.join("，")}` : "";
+}
+
+function hasImageFile(node: NodeRow): boolean {
+  return !!node.blobKey && !!node.contentType?.startsWith("image/");
+}
+
+// ── 手动一致性检查 (manual consistency check) ─────────────────────────────
+//
+// One selection rule, mirrored by the client panel (which supplies the
+// picture bytes, like preset 图生图 — the blob store has no server-side
+// byte read): from the effective references （人物档案 + 直连， first/
+// tail frames excluded by their role), the 锁脸/锁服装/锁背景 pictures
+// that actually have an image, at most two per item, in effective
+// order. 固定服装/禁止项 text from linked profiles can stand in for
+// the outfit/prohibitions items; face and background need a picture.
+// An item with no reference is 无参考，未检查 and is never judged.
+
+type ConsistencyItemKey = "face" | "outfit" | "background" | "prohibitions";
+
+const CONSISTENCY_ITEMS: { key: ConsistencyItemKey; label: string }[] = [
+  { key: "face", label: "脸" },
+  { key: "outfit", label: "服装" },
+  { key: "background", label: "背景" },
+  { key: "prohibitions", label: "禁止项" },
+];
+
+function consistencyCategoryOf(
+  role: string,
+): "face" | "outfit" | "background" | null {
+  if (role.includes("锁脸")) return "face";
+  if (role.includes("锁服装")) return "outfit";
+  if (role.includes("锁背景")) return "background";
+  return null;
+}
+
+interface ConsistencyPlan {
+  /** Reference pictures to send, in effective order (≤2 per item). */
+  refs: { ref: EffectiveRef; category: "face" | "outfit" | "background" }[];
+  /** Which items have something to judge against. */
+  checkable: Record<ConsistencyItemKey, boolean>;
+  checkedAgainst: string[];
+  skipped: string[];
+  /** Linked profiles' text rules, for the judging prompt. */
+  profileTexts: { name: string; lines: string[] }[];
+  /** Why the check cannot run at all; null when it can. */
+  blockedReason: string | null;
+}
+
+function consistencyPlan(eff: EffectiveRefs): ConsistencyPlan {
+  const perCategory = { face: 0, outfit: 0, background: 0 };
+  const refs: ConsistencyPlan["refs"] = [];
+  const skipped: string[] = [];
+  let lockRefCount = 0;
+  let lockRefWithoutImage = 0;
+  for (const ref of eff.refs) {
+    const category = consistencyCategoryOf(refRole(ref));
+    if (!category) continue;
+    lockRefCount += 1;
+    const role = refRole(ref);
+    const title = ref.node.title || "参考图";
+    if (!hasImageFile(ref.node)) {
+      lockRefWithoutImage += 1;
+      skipped.push(`${role}参考「${title}」还没有图，未参与比对`);
+      continue;
+    }
+    if (perCategory[category] >= 2) {
+      skipped.push(
+        `${role}参考「${title}」未参与比对（每项最多比对2张，已用排在前面的）`,
+      );
+      continue;
+    }
+    perCategory[category] += 1;
+    refs.push({ ref, category });
+  }
+  const profileTexts = eff.profiles
+    .map((p) => ({ name: characterName(p.node), lines: characterTextLines(p.node) }))
+    .filter((p) => p.lines.length > 0);
+  const hasOutfitText = eff.profiles.some((p) =>
+    parseMeta(p.node.meta).outfit?.trim(),
+  );
+  const hasProhibitions = eff.profiles.some((p) =>
+    parseMeta(p.node.meta).prohibitions?.trim(),
+  );
+  const checkable: Record<ConsistencyItemKey, boolean> = {
+    face: perCategory.face > 0,
+    outfit: perCategory.outfit > 0 || hasOutfitText,
+    background: perCategory.background > 0,
+    prohibitions: hasProhibitions,
+  };
+  const checkedAgainst = [
+    ...refs.map(
+      ({ ref }) =>
+        `${refRole(ref)}「${ref.node.title || "参考图"}」${
+          ref.source === "character" && ref.character
+            ? `（人物档案「${characterName(ref.character)}」）`
+            : "（直连）"
+        }`,
+    ),
+    ...eff.profiles
+      .filter((p) => parseMeta(p.node.meta).outfit?.trim())
+      .map((p) => `人物档案「${characterName(p.node)}」固定服装文字`),
+    ...eff.profiles
+      .filter((p) => parseMeta(p.node.meta).prohibitions?.trim())
+      .map((p) => `人物档案「${characterName(p.node)}」禁止项`),
+  ];
+  let blockedReason: string | null = null;
+  if (!Object.values(checkable).some(Boolean)) {
+    if (eff.profiles.length === 0 && lockRefCount === 0) {
+      blockedReason =
+        "还没连人物档案，也没有锁脸/锁服装/锁背景参考图——连上档案或锁定参考图后才能比对";
+    } else if (
+      lockRefCount > 0 &&
+      lockRefWithoutImage === lockRefCount &&
+      !hasOutfitText &&
+      !hasProhibitions
+    ) {
+      blockedReason = "锁脸/锁服装/锁背景参考图还没有图，先给参考图上传图片再检查";
+    } else {
+      blockedReason =
+        "连入的人物档案里还没有可比对的锁脸/锁服装/锁背景图，也没写固定服装/禁止项——在档案里补上再检查";
+    }
+  }
+  return { refs, checkable, checkedAgainst, skipped, profileTexts, blockedReason };
 }
 
 /** Next free position among edges linked into a node (new links go last). */
@@ -1481,7 +2200,36 @@ async function generationBriefError(ctx: Ctx, node: NodeRow): Promise<string | n
   if (node.body.trim()) return null;
   const refs = await incomingRefs(ctx, node.id);
   if (linkedPromptRefs(refs).length > 0) return null;
+  // A linked 人物档案 with text rules is a brief source too: its
+  // 特征/服装/禁止项 enter the composed prompt, so the node's own box
+  // may stay empty (the scene can come from the profile alone).
+  const profiles = refs.filter((r) => r.node.kind === "character");
+  if (profiles.some((r) => hasCharacterText(r.node))) return null;
   const selfLabel = node.kind === "video" ? "视频段" : "图片节点";
+  // Reversed profile link （图片 → 档案）: the profile injects nothing
+  // that way; name the direction instead of a generic fill-in prompt.
+  const db = ctx.db<typeof schema>();
+  const outgoing = await db
+    .select()
+    .from(schema.edges)
+    .where(and(eq(schema.edges.fromId, node.id), isNull(schema.edges.deletedAt)));
+  const reversedProfiles: NodeRow[] = [];
+  for (const edge of outgoing) {
+    const target = await getNodeIncludingDeleted(ctx, edge.toId);
+    if (target && !target.deletedAt && target.kind === "character") {
+      reversedProfiles.push(target);
+    }
+  }
+  if (reversedProfiles.length > 0) {
+    const names = reversedProfiles
+      .map((n) => `「${characterName(n)}」`)
+      .join("、");
+    return `连线方向反了：现在是${selfLabel}连到人物档案${names}，档案的特征、服装、禁止项和参考图不会被带入生成。请删掉这条线，改成从人物档案连到这个${selfLabel}（人物档案 → ${selfLabel}），或直接在本节点框里写提示词。`;
+  }
+  if (profiles.length > 0) {
+    const names = profiles.map((r) => `「${characterName(r.node)}」`).join("、");
+    return `连入的人物档案${names}里还没有文字（特征、固定服装、禁止项都是空的），这个节点自己的框也是空的。在档案里写好，或直接在本节点框里写，再生成。`;
+  }
   const reversed = (await outgoingPromptNodes(ctx, node.id)).filter((n) => n.body.trim());
   if (reversed.length > 0) {
     const names = reversed.map((n) => `「${n.title || "提示词"}」`).join("、");
@@ -1521,23 +2269,29 @@ async function composePrompt(
 ): Promise<string> {
   const meta = parseMeta(node.meta);
   const refs = await incomingRefs(ctx, node.id);
+  const effective = await effectiveRefs(ctx, node.id, refs);
   const lines: string[] = [];
 
   const mediaRefMode = opts?.mediaRefs ?? "all";
+  // Effective order （首帧 → 人物档案参考图 → 直连参考图， duplicates sent
+  // once). In "all" mode a direct reference without a picture keeps its
+  // lock line (existing behavior, preview warns); a profile picture
+  // without an image file is skipped entirely so 图N numbering follows
+  // the pictures actually sent.
   const mediaRefs =
     mediaRefMode === "none"
       ? []
-      : refs.filter(
-          (r) =>
-            (r.node.kind === "reference" || r.node.kind === "image") &&
-            (mediaRefMode === "all" ||
-              (!!r.node.blobKey && !!r.node.contentType?.startsWith("image/"))),
+      : effective.refs.filter((r) =>
+          mediaRefMode === "all"
+            ? r.source === "direct" || hasImageFile(r.node)
+            : hasImageFile(r.node),
         );
   const prevSegment = prevSegmentRef(refs);
-  const seam = node.kind === "video" ? seamModeOf(node, refs) : null;
+  const seam =
+    node.kind === "video" ? seamModeOf(node, [...refs, ...effective.refs]) : null;
   mediaRefs.forEach((r, i) => {
     const role = refRole(r);
-    const name = r.node.title || `参考图${i + 1}`;
+    const name = `${r.node.title || `参考图${i + 1}`}${effectiveRefSourceText(r)}`;
     if (
       seam === "one-take" &&
       prevSegment &&
@@ -1598,6 +2352,17 @@ async function composePrompt(
           : seam === "first-frame"
             ? `开头状态（与首帧/上一段结尾一致，不切镜）：${openingState}`
             : `开头状态：${openingState}`,
+    );
+  }
+  // 人物档案 text rules ride along in every mode — including 文生图,
+  // where the profile's pictures are not sent but its 特征/服装/禁止项
+  // still constrain the result. Editing the profile changes this text
+  // for every linked node on its next generation.
+  for (const profile of effective.profiles) {
+    const textLines = characterTextLines(profile.node);
+    if (textLines.length === 0) continue;
+    lines.push(
+      `人物档案「${characterName(profile.node)}」（人物一致性规则，每次生成都遵守，不要改动人物长相、发型、年龄感和固定服装）：\n${textLines.join("\n")}`,
     );
   }
   if (lines.length) lines.push("");
@@ -2102,14 +2867,33 @@ async function precheckQueueSegment(
   const overlong = queueOverlongReason(segment, linkedPrompts);
   if (overlong) reasons.push(overlong);
 
-  const mediaRefs = refs.filter(
-    (r) => r.node.kind === "reference" || r.node.kind === "image",
-  );
+  const effective = await effectiveRefs(ctx, segment.id, refs);
+  const mediaRefs = effective.refs;
+  // 人物档案 problems never block the segment — the broken picture is
+  // skipped and the rest of the profile still injects — but they are
+  // named here so the queue never silently generates without it.
+  for (const profile of effective.profiles) {
+    if (!hasCharacterText(profile.node) && profile.refs.length === 0) {
+      notes.push(
+        `人物档案「${characterName(profile.node)}」是空的（没写特征/服装/禁止项，也没挂参考图），这一段生成时档案不注入任何内容；去档案里补好，或断开档案连线`,
+      );
+    }
+    for (const m of profile.missing) {
+      notes.push(
+        `人物档案「${characterName(profile.node)}」里的参考图「${m.title}」（${m.role}）已被删除，生成时会跳过这张图、其余档案内容照常注入；恢复这张参考图或去档案里移除它，就不会再跳过`,
+      );
+    }
+  }
   for (const r of mediaRefs) {
-    const hasImage =
-      !!r.node.blobKey && !!r.node.contentType?.startsWith("image/");
+    const hasImage = hasImageFile(r.node);
     if (hasImage) continue;
     const role = refRole(r);
+    if (r.source === "character" && r.character) {
+      notes.push(
+        `人物档案「${characterName(r.character)}」里的参考图「${r.node.title || "参考图"}」（${role}）还没有图，生成时会跳过这张图、其余档案内容照常注入；先给它上传图片，档案才完整`,
+      );
+      continue;
+    }
     reasons.push(
       isFirstFrameRef(r)
         ? opts.oneTake
@@ -2257,15 +3041,21 @@ async function backgroundGenerationPayload(
   mediaRefs: IncomingRef[];
   seam: SeamMode | null;
   message: string;
+  /** The exact link/profile resolution the prompt was assembled from. */
+  refs: IncomingRef[];
+  effective: EffectiveRefs;
 }> {
   const meta = parseMeta(node.meta);
   const prompt = await composePrompt(ctx, node);
   const refs = await incomingRefs(ctx, node.id);
-  const seam = node.kind === "video" ? seamModeOf(node, refs) : null;
+  const effective = await effectiveRefs(ctx, node.id, refs);
+  const seam =
+    node.kind === "video" ? seamModeOf(node, [...refs, ...effective.refs]) : null;
   const prevSegment = prevSegmentRef(refs);
-  const mediaRefs = refs.filter(
-    (r) => (r.node.kind === "reference" || r.node.kind === "image") && r.node.blobKey,
-  );
+  // Effective order, duplicates once: first/tail frames, then 人物档案
+  // pictures, then other direct references — the same order the
+  // composed prompt numbers 图1、图2、图3 in.
+  const mediaRefs = effective.refs.filter((r) => r.node.blobKey);
   const refLines = mediaRefs.map((r, i) => {
     const role = refRole(r);
     const job =
@@ -2281,7 +3071,7 @@ async function backgroundGenerationPayload(
           : role === "自由参考"
             ? "是自由参考，只参考整体感觉"
             : `只锁${role.replace(/^锁/, "")}`;
-    return `- 图${i + 1}「${r.node.title || "参考图"}」${job}，文件在画布空间的 blobs 存储中，blobKey=${r.node.blobKey}（空间目录 ${ctx.spaceDir} 下的 blobs/objects 里按 key 查找，或先用 getCanvas 动作确认）。`;
+    return `- 图${i + 1}「${r.node.title || "参考图"}」${job}${effectiveRefSourceText(r)}，文件在画布空间的 blobs 存储中，blobKey=${r.node.blobKey}（空间目录 ${ctx.spaceDir} 下的 blobs/objects 里按 key 查找，或先用 getCanvas 动作确认）。`;
   });
   const isVideo = node.kind === "video";
   const message = [
@@ -2321,7 +3111,7 @@ async function backgroundGenerationPayload(
     "如果生成失败，也调用 completeGeneration，nodeId 同上，error 字段写明失败原因，不要传 media。",
     "只做这一段生成，不要修改画布上的其他节点，不要在聊天里另发消息。",
   ].join("\n");
-  return { prompt, mediaRefs, seam, message };
+  return { prompt, mediaRefs, seam, message, refs, effective };
 }
 
 /**
@@ -2340,14 +3130,41 @@ async function startBackgroundGeneration(
   const meta = parseMeta(node.meta);
   const briefError = await generationBriefError(ctx, node);
   if (briefError) return { ok: false, error: briefError };
-  const { message } = await backgroundGenerationPayload(ctx, node, opts);
+  const payload = await backgroundGenerationPayload(ctx, node, opts);
+  // 生成参数快照 captured from the exact payload being sent and parked
+  // on the node until completeGeneration saves the result version:
+  // edits during generation cannot rewrite what was sent. Queue and
+  // 一镜到底 segments arrive here per segment at launch (tail frame
+  // already linked), so each segment's snapshot is its own launch state.
+  const generationParams = await buildGenerationParams(ctx, {
+    node,
+    method: node.kind === "video" ? "video" : "image",
+    prompt: payload.prompt,
+    model: {
+      kind: "builtin",
+      label: "自带模型",
+      presetId: null,
+      presetName: null,
+      presetModel: null,
+    },
+    sentNodeIds: payload.mediaRefs.map((r) => r.node.id),
+    promptRefMode: "all",
+    refs: payload.refs,
+    effective: payload.effective,
+    seam: payload.seam,
+  });
 
   const db = ctx.db<typeof schema>();
   await db
     .update(schema.nodes)
-    .set({ status: "generating", meta: JSON.stringify({ ...meta, error: undefined }), updatedAt: new Date() })
+    .set({
+      status: "generating",
+      meta: JSON.stringify({ ...meta, error: undefined }),
+      pendingGenerationParams: JSON.stringify(generationParams),
+      updatedAt: new Date(),
+    })
     .where(eq(schema.nodes.id, node.id));
-  const result = await ctx.agent.spawnTask(message, {
+  const result = await ctx.agent.spawnTask(payload.message, {
     expectsAction: "completeGeneration",
     dedupeKey: `canvas-gen-${node.id}-${Date.now()}`,
   });
@@ -2357,6 +3174,7 @@ async function startBackgroundGeneration(
       .set({
         status: "failed",
         meta: JSON.stringify({ ...meta, error: result.error }),
+        pendingGenerationParams: null,
         updatedAt: new Date(),
       })
       .where(eq(schema.nodes.id, node.id));
@@ -3213,8 +4031,11 @@ function extraImagePlacements(
   node: NodeRow,
   canvasNodes: NodeRow[],
   count: number,
+  size?: { w: number; h: number },
 ): { x: number; y: number }[] {
   const gap = 40;
+  const w = size?.w ?? node.w;
+  const h = size?.h ?? node.h;
   const blockers = canvasNodes
     .filter((n) => n.kind !== "frame")
     .map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h }));
@@ -3222,18 +4043,18 @@ function extraImagePlacements(
     blockers.some(
       (n) =>
         x < n.x + n.w + 24 &&
-        x + node.w + 24 > n.x &&
+        x + w + 24 > n.x &&
         y < n.y + n.h + 24 &&
-        y + node.h + 24 > n.y,
+        y + h + 24 > n.y,
     );
   const placed: { x: number; y: number }[] = [];
   for (let col = 0; placed.length < count && col < 16; col++) {
     for (let row = 0; placed.length < count && row < 16; row++) {
-      const x = node.x + node.w + gap + col * (node.w + gap);
-      const y = node.y + row * (node.h + gap);
+      const x = node.x + node.w + gap + col * (w + gap);
+      const y = node.y + row * (h + gap);
       if (!overlaps(x, y)) {
         placed.push({ x, y });
-        blockers.push({ x, y, w: node.w, h: node.h });
+        blockers.push({ x, y, w, h });
       }
     }
   }
@@ -3241,25 +4062,22 @@ function extraImagePlacements(
   const farX =
     Math.max(node.x + node.w, ...blockers.map((n) => n.x + n.w)) + gap;
   while (placed.length < count) {
-    placed.push({ x: farX, y: node.y + placed.length * (node.h + gap) });
+    placed.push({ x: farX, y: node.y + placed.length * (h + gap) });
   }
   return placed;
 }
 
 /**
- * The linked references a preset 图生图 actually attaches, in link
- * order: reference/image nodes that have an image file. References
- * without a picture (or with a non-image file) are left out entirely,
- * and the prompt's 图1/图2 numbering follows this filtered order.
- * Shared by generateWithPreset and the generation preview.
+ * The references a preset 图生图 actually attaches, in effective order
+ * （首帧 → 人物档案参考图 → 直连参考图， duplicates once): only nodes
+ * that have an image file. References without a picture (or with a
+ * non-image file) are left out entirely, and the prompt's 图1/图2
+ * numbering follows this filtered order. Shared by generateWithPreset
+ * and the generation preview; the client supplies the picture bytes in
+ * exactly this order.
  */
-function presetMediaRefs(refs: IncomingRef[]): IncomingRef[] {
-  return refs.filter(
-    (r) =>
-      (r.node.kind === "reference" || r.node.kind === "image") &&
-      !!r.node.blobKey &&
-      !!r.node.contentType?.startsWith("image/"),
-  );
+function presetMediaRefs(effective: EffectiveRefs): EffectiveRef[] {
+  return effective.refs.filter((r) => hasImageFile(r.node));
 }
 
 /**
@@ -3291,6 +4109,788 @@ async function presetGenerationPrompt(
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+// ── 每版生成参数记录 (per-version generation parameter snapshot) ──────────
+//
+// Captured at generation START from the same assembly generation sends
+// (the prompt text is passed in by the caller, never re-assembled here
+// differently), so the snapshot is what the model actually received
+// even if the user edits the node, references or profile while a
+// background generation is still running. Synchronous paths
+// （自带文生图 / 预设文生图·图生图） hold it in memory until the result
+// appends its version; background paths park it on the node
+// (pending_generation_params) until completeGeneration writes it onto
+// the version. Failed generations append no version and keep no
+// snapshot. Uploads and stitch exports never get one.
+
+const SEAM_LABEL: Record<SeamMode, string> = {
+  "one-take": "一镜到底（尾帧承接）",
+  "first-frame": "首帧锁定",
+  "shot-cut": "镜头切换承接",
+};
+
+async function buildGenerationParams(
+  ctx: Ctx,
+  input: {
+    node: NodeRow;
+    method: "text" | "image" | "video";
+    /** The exact final prompt text generation sends. */
+    prompt: string;
+    model: GenerationParamsStored["model"];
+    /** Node ids whose pictures are actually sent, in send order （图1、图2…). */
+    sentNodeIds: number[];
+    /** Which references the prompt's lock lines number (composePrompt mode). */
+    promptRefMode: "all" | "with-media" | "none";
+    refs?: IncomingRef[];
+    effective?: EffectiveRefs;
+    seam?: SeamMode | null;
+  },
+): Promise<GenerationParamsStored> {
+  const { node } = input;
+  if (node.kind !== "image" && node.kind !== "video") {
+    throw new Error("只有图片或视频段节点有生成参数记录");
+  }
+  const meta = parseMeta(node.meta);
+  const refs = input.refs ?? (await incomingRefs(ctx, node.id));
+  const effective = input.effective ?? (await effectiveRefs(ctx, node.id, refs));
+  const sentIndexById = new Map(input.sentNodeIds.map((id, i) => [id, i + 1]));
+
+  // Prompt sources with the same inclusion rule composePrompt uses:
+  // linked prompt nodes with text, identical briefs only once.
+  const seenBriefs = new Set<string>();
+  const promptSources = refs
+    .filter((r) => r.node.kind === "prompt")
+    .map((r) => {
+      const brief = r.node.body.trim();
+      const included = brief.length > 0 && !seenBriefs.has(brief);
+      if (included) seenBriefs.add(brief);
+      const promptMeta = parseMeta(r.node.meta);
+      return {
+        nodeId: r.node.id,
+        title: r.node.title || "提示词",
+        body: r.node.body,
+        dialogue: promptMeta.dialogue,
+        sound: promptMeta.sound,
+        negative: promptMeta.negative,
+        included,
+        note:
+          brief.length === 0
+            ? "里面没有文字，未包含"
+            : included
+              ? "全文已包含在拼词里"
+              : "与前面提示词内容相同，未重复包含",
+      };
+    });
+  const ownBodyIncluded =
+    node.body.trim().length > 0 && !seenBriefs.has(node.body.trim());
+
+  const characters = effective.profiles.map((profile) => {
+    const profileMeta = parseMeta(profile.node.meta);
+    return {
+      nodeId: profile.node.id,
+      title: characterName(profile.node),
+      body: profile.node.body,
+      outfit: profileMeta.outfit,
+      prohibitions: profileMeta.prohibitions,
+      hungRefs: [
+        ...profile.refs.map((r) => ({
+          nodeId: r.node.id,
+          title: r.node.title || "参考图",
+          role: refRole(r),
+          edgeLabel: r.edge.label,
+          hasImage: hasImageFile(r.node),
+          blobKey: r.node.blobKey,
+          missing: false,
+        })),
+        ...profile.missing.map((m) => ({
+          nodeId: m.nodeId,
+          title: m.title,
+          role: m.role,
+          edgeLabel: m.edgeLabel,
+          hasImage: !!m.blobKey && !!m.contentType?.startsWith("image/"),
+          blobKey: m.blobKey,
+          missing: true,
+        })),
+      ],
+    };
+  });
+
+  let promptCounter = 0;
+  const references: GenerationParamsStored["references"] = effective.refs.map(
+    (r, i) => {
+      const role = refRole(r);
+      const directRef = refs.find(
+        (d) =>
+          d.node.id === r.node.id &&
+          (d.node.kind === "reference" || d.node.kind === "image"),
+      );
+      const characterLinks = effective.profiles.flatMap((profile) =>
+        profile.refs
+          .filter((h) => h.node.id === r.node.id)
+          .map((h) => ({
+            characterId: profile.node.id,
+            characterTitle: characterName(profile.node),
+            edgeLabel: h.edge.label,
+          })),
+      );
+      const sendIndex = sentIndexById.get(r.node.id) ?? null;
+      const promptIndex =
+        input.promptRefMode === "none"
+          ? null
+          : input.promptRefMode === "all"
+            ? r.source === "direct" || hasImageFile(r.node)
+              ? ++promptCounter
+              : null
+            : hasImageFile(r.node)
+              ? ++promptCounter
+              : null;
+      const isFrame = r.source === "direct" && isFirstFrameRef(r);
+      const refMeta = parseMeta(r.node.meta);
+      return {
+        nodeId: r.node.id,
+        linkedIndex: i + 1,
+        sendIndex,
+        promptIndex,
+        title: r.node.title || "参考图",
+        role,
+        edgeLabel: r.edge.label,
+        source:
+          r.source === "character"
+            ? ("character" as const)
+            : isFrame
+              ? ("frame" as const)
+              : ("direct" as const),
+        sourceLabel:
+          r.source === "character" && r.character
+            ? `人物档案「${characterName(r.character)}」`
+            : isFrame
+              ? role === "尾帧"
+                ? "尾帧（首帧承接）"
+                : "首帧"
+              : "直连",
+        characterId:
+          r.source === "character" && r.character ? r.character.id : null,
+        characterTitle:
+          r.source === "character" && r.character
+            ? characterName(r.character)
+            : null,
+        alsoSources: r.alsoSources,
+        sent: sendIndex != null,
+        hasImage: hasImageFile(r.node),
+        hasFile: !!r.node.blobKey,
+        notSentReason:
+          sendIndex != null
+            ? null
+            : input.method === "text"
+              ? "文生图不发送"
+              : !r.node.blobKey
+                ? "还没图，未发送"
+                : !hasImageFile(r.node)
+                  ? "不是图片文件，未发送"
+                  : "未发送",
+        frameOf: refMeta.frameOf ?? null,
+        frameVersionNumber: refMeta.frameVersionNumber ?? null,
+        directLinked: !!directRef,
+        directEdgeLabel: directRef?.edge.label ?? "",
+        characterLinks,
+        blobKey: r.node.blobKey,
+        contentType: r.node.contentType,
+      };
+    },
+  );
+  // Profile pictures already deleted at generation time were skipped by
+  // the send; they still belong in the record, named with title/role.
+  const missingById = new Map<number, GenerationParamsStored["references"][number]>();
+  for (const m of effective.missing) {
+    const kept = missingById.get(m.nodeId);
+    if (kept) {
+      kept.characterLinks.push({
+        characterId: m.character.id,
+        characterTitle: characterName(m.character),
+        edgeLabel: m.edgeLabel,
+      });
+      const label = `档案「${characterName(m.character)}」`;
+      if (!kept.alsoSources.includes(label)) kept.alsoSources.push(label);
+      continue;
+    }
+    missingById.set(m.nodeId, {
+      nodeId: m.nodeId,
+      linkedIndex: null,
+      sendIndex: null,
+      promptIndex: null,
+      title: m.title,
+      role: m.role,
+      edgeLabel: m.edgeLabel,
+      source: "character",
+      sourceLabel: `人物档案「${characterName(m.character)}」`,
+      characterId: m.character.id,
+      characterTitle: characterName(m.character),
+      alsoSources: [],
+      sent: false,
+      hasImage: !!m.blobKey && !!m.contentType?.startsWith("image/"),
+      hasFile: !!m.blobKey,
+      notSentReason: "原图已删除，生成时已跳过",
+      frameOf: null,
+      frameVersionNumber: null,
+      directLinked: false,
+      directEdgeLabel: "",
+      characterLinks: [
+        {
+          characterId: m.character.id,
+          characterTitle: characterName(m.character),
+          edgeLabel: m.edgeLabel,
+        },
+      ],
+      blobKey: m.blobKey,
+      contentType: m.contentType,
+    });
+  }
+  references.push(...missingById.values());
+
+  const prevSegment = node.kind === "video" ? prevSegmentRef(refs) : undefined;
+  const seamMode =
+    node.kind === "video" && prevSegment
+      ? (input.seam ??
+        seamModeOf(node, [...refs, ...effective.refs]) ??
+        "shot-cut")
+      : null;
+
+  return {
+    version: 1,
+    capturedAt: new Date().toISOString(),
+    sourceNodeId: node.id,
+    sourceCanvasId: node.canvasId,
+    sourceKind: node.kind,
+    sourceTitle: node.title,
+    sourceBody: node.body,
+    sourceMeta: {
+      orientation: meta.orientation,
+      durationSec: meta.durationSec,
+      dialogue: meta.dialogue,
+      sound: meta.sound,
+      negative: meta.negative,
+      openingState: meta.openingState,
+      endingState: meta.endingState,
+      splitScope: meta.splitScope,
+      imageModelPresetId: meta.imageModelPresetId,
+      oneTake: meta.oneTake,
+    },
+    method: input.method,
+    prompt: input.prompt,
+    model: input.model,
+    orientation:
+      node.kind === "image"
+        ? (meta.orientation ?? "landscape")
+        : (meta.orientation ?? null),
+    durationSec: node.kind === "video" ? (meta.durationSec ?? 10) : null,
+    seam:
+      prevSegment && seamMode
+        ? {
+            mode: seamMode,
+            label: SEAM_LABEL[seamMode],
+            prevNodeId: prevSegment.node.id,
+            prevTitle: prevSegment.node.title || "上一段",
+            edgeLabel: prevSegment.edge.label || "接上一段",
+          }
+        : null,
+    ownBodyIncluded,
+    promptSources,
+    characters,
+    references,
+    resultIndex: 1,
+    imageCount: 1,
+  };
+}
+
+/**
+ * Add live status to stored snapshots for version history: what has
+ * been deleted or changed since generation, so the record never
+ * presents today's canvas as what was sent then.
+ */
+async function enrichGenerationParams(
+  ctx: Ctx,
+  list: (GenerationParamsStored | null)[],
+): Promise<(GenerationParamsOut | null)[]> {
+  const db = ctx.db<typeof schema>();
+  const nodeIds = new Set<number>();
+  const presetIds = new Set<number>();
+  for (const params of list) {
+    if (!params) continue;
+    for (const p of params.promptSources) nodeIds.add(p.nodeId);
+    for (const c of params.characters) nodeIds.add(c.nodeId);
+    for (const r of params.references) nodeIds.add(r.nodeId);
+    if (params.seam) nodeIds.add(params.seam.prevNodeId);
+    if (params.model.presetId != null) presetIds.add(params.model.presetId);
+  }
+  const nodeRows =
+    nodeIds.size > 0
+      ? await db
+          .select()
+          .from(schema.nodes)
+          .where(inArray(schema.nodes.id, [...nodeIds]))
+      : [];
+  const nodeById = new Map(nodeRows.map((n) => [n.id, n]));
+  const presetRows =
+    presetIds.size > 0
+      ? await db
+          .select()
+          .from(schema.imageModelPresets)
+          .where(inArray(schema.imageModelPresets.id, [...presetIds]))
+      : [];
+  const presetById = new Map(presetRows.map((p) => [p.id, p]));
+
+  return list.map((params) => {
+    if (!params) return null;
+    const liveNode = (id: number): NodeRow | null => {
+      const row = nodeById.get(id);
+      return row && !row.deletedAt && row.canvasId === params.sourceCanvasId
+        ? row
+        : null;
+    };
+    const preset =
+      params.model.presetId != null
+        ? presetById.get(params.model.presetId)
+        : undefined;
+    const livePreset = preset && !preset.deletedAt ? preset : null;
+    const prevLive = params.seam ? liveNode(params.seam.prevNodeId) : null;
+    return {
+      capturedAt: params.capturedAt,
+      sourceKind: params.sourceKind,
+      sourceTitle: params.sourceTitle,
+      method: params.method,
+      prompt: params.prompt,
+      model: {
+        ...params.model,
+        presetExists: params.model.kind === "builtin" ? true : !!livePreset,
+        presetDeleted: params.model.kind === "preset" && !livePreset,
+        presetChanged:
+          !!livePreset &&
+          (livePreset.name !== (params.model.presetName ?? "") ||
+            livePreset.model.trim() !== (params.model.presetModel ?? "")),
+      },
+      orientation: params.orientation,
+      durationSec: params.durationSec,
+      seam: params.seam
+        ? {
+            mode: params.seam.mode,
+            label: params.seam.label,
+            prevNodeId: params.seam.prevNodeId,
+            prevTitle: params.seam.prevTitle,
+            prevExists: !!prevLive,
+            prevDeleted: !prevLive,
+          }
+        : null,
+      ownBodyIncluded: params.ownBodyIncluded,
+      promptSources: params.promptSources.map((p) => {
+        const live = liveNode(p.nodeId);
+        const liveMeta = live ? parseMeta(live.meta) : null;
+        return {
+          nodeId: p.nodeId,
+          title: p.title,
+          included: p.included,
+          note: p.note,
+          exists: !!live,
+          deleted: !live,
+          changed:
+            !!live &&
+            (live.body !== p.body ||
+              (liveMeta?.dialogue ?? undefined) !== p.dialogue ||
+              (liveMeta?.sound ?? undefined) !== p.sound ||
+              (liveMeta?.negative ?? undefined) !== p.negative),
+        };
+      }),
+      characters: params.characters.map((c) => {
+        const live = liveNode(c.nodeId);
+        const liveMeta = live ? parseMeta(live.meta) : null;
+        return {
+          nodeId: c.nodeId,
+          title: c.title,
+          refCount: c.hungRefs.filter((r) => !r.missing).length,
+          missingCount: c.hungRefs.filter((r) => r.missing).length,
+          exists: !!live,
+          deleted: !live,
+          changed:
+            !!live &&
+            (live.body !== c.body ||
+              (liveMeta?.outfit ?? undefined) !== c.outfit ||
+              (liveMeta?.prohibitions ?? undefined) !== c.prohibitions),
+        };
+      }),
+      references: params.references.map((r) => {
+        const live = liveNode(r.nodeId);
+        const liveRole = live ? parseMeta(live.meta).role : undefined;
+        return {
+          nodeId: r.nodeId,
+          linkedIndex: r.linkedIndex,
+          sendIndex: r.sendIndex,
+          promptIndex: r.promptIndex,
+          title: r.title,
+          role: r.role,
+          source: r.source,
+          sourceLabel: r.sourceLabel,
+          alsoSources: r.alsoSources,
+          sent: r.sent,
+          hasImage: r.hasImage,
+          hasFile: r.hasFile,
+          notSentReason: r.notSentReason,
+          frameVersionNumber: r.frameVersionNumber,
+          exists: !!live,
+          deleted: !live,
+          imageChanged: !!live && live.blobKey !== r.blobKey,
+          roleChanged: !!live && liveRole != null && liveRole !== r.role,
+          currentTitle: live ? live.title || "参考图" : null,
+        };
+      }),
+      resultIndex: params.resultIndex,
+      imageCount: params.imageCount,
+    };
+  });
+}
+
+/**
+ * 按此参数新建节点： recreate a same-kind node beside the source from
+ * one version's parameter snapshot — body/meta/model/orientation/
+ * duration restored, still-existing prompt sources, 人物档案， direct
+ * references and the previous segment reconnected in the recorded
+ * order and roles, so the next generation assembles the same way.
+ * Deleted pieces are skipped and reported (a deleted prompt source is
+ * the one exception: its snapshot text is restored as a copy, since
+ * the words are the parameter); pieces changed since generation are
+ * reconnected as they are now and named as changed. The new node is a
+ * draft with no result and never auto-generates — the user tweaks
+ * first, then clicks generate.
+ */
+async function createNodeFromGenerationParams(
+  ctx: Ctx,
+  source: NodeRow,
+  version: VersionRow,
+): Promise<{
+  id: number;
+  title: string;
+  message: string;
+  skipped: string[];
+  warnings: string[];
+  restored: {
+    promptSources: number;
+    characters: number;
+    directReferences: number;
+    prevSegment: boolean;
+  };
+}> {
+  const params = parseGenerationParams(version.generationParams);
+  if (!params) {
+    throw new Error(
+      version.method === "upload"
+        ? "这一版是上传的，没有生成参数，不能按参数新建节点"
+        : version.method === "stitch"
+          ? "这一版是拼接导出的，没有生成参数，不能按参数新建节点；要改内容请打开原分段"
+          : "这一版没有参数记录（功能上线前生成），不能按参数新建节点",
+    );
+  }
+  const db = ctx.db<typeof schema>();
+  const skipped: string[] = [];
+  const warnings: string[] = [];
+  const liveUsable = async (
+    id: number,
+    kinds: NodeRow["kind"][],
+  ): Promise<NodeRow | null> => {
+    const row = await getNodeIncludingDeleted(ctx, id);
+    return row &&
+      !row.deletedAt &&
+      row.canvasId === source.canvasId &&
+      kinds.includes(row.kind)
+      ? row
+      : null;
+  };
+
+  // Model selection: a deleted preset is skipped back to built-in and
+  // reported, never silently substituted.
+  let presetId: number | undefined =
+    params.sourceMeta.imageModelPresetId ?? undefined;
+  if (params.model.kind === "preset" && params.model.presetId != null) {
+    const preset = await getPreset(ctx, params.model.presetId);
+    if (!preset) {
+      presetId = undefined;
+      skipped.push(
+        `预设模型「${params.model.presetName ?? "未命名预设"}」已删除，新节点先用自带模型，生成前重新选择预设`,
+      );
+    } else {
+      presetId = preset.id;
+      if (
+        preset.name !== (params.model.presetName ?? "") ||
+        preset.model.trim() !== (params.model.presetModel ?? "")
+      ) {
+        warnings.push(
+          `预设模型「${params.model.presetName ?? "未命名预设"}」的配置已改动（现在是「${preset.name}」· ${preset.model.trim() || "未填模型名"}），新节点按现在的配置生成`,
+        );
+      }
+    }
+  }
+
+  // Resolve prompt sources first: copies for deleted ones need spots.
+  const promptPlan: {
+    source: GenerationParamsStored["promptSources"][number];
+    live: NodeRow | null;
+    copy: boolean;
+  }[] = [];
+  for (const p of params.promptSources) {
+    const live = await liveUsable(p.nodeId, ["prompt"]);
+    if (live) {
+      const liveMeta = parseMeta(live.meta);
+      if (
+        live.body !== p.body ||
+        (liveMeta.dialogue ?? undefined) !== p.dialogue ||
+        (liveMeta.sound ?? undefined) !== p.sound ||
+        (liveMeta.negative ?? undefined) !== p.negative
+      ) {
+        warnings.push(
+          `提示词来源「${p.title}」已改动，已连回现在的版本，生成拼词会与第${version.versionNumber}版快照不同`,
+        );
+      }
+      promptPlan.push({ source: p, live, copy: false });
+    } else if (p.included) {
+      warnings.push(
+        `提示词来源「${p.title}」已删除，已用快照文字新建副本连入`,
+      );
+      promptPlan.push({ source: p, live: null, copy: true });
+    } else {
+      skipped.push(
+        `提示词来源「${p.title}」已删除（生成时未包含文字），已跳过`,
+      );
+      promptPlan.push({ source: p, live: null, copy: false });
+    }
+  }
+
+  const canvasNodes = (
+    await db
+      .select()
+      .from(schema.nodes)
+      .where(eq(schema.nodes.canvasId, source.canvasId))
+  ).filter((n) => !n.deletedAt);
+  const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+  const copyCount = promptPlan.filter((p) => p.copy).length;
+  const placements = extraImagePlacements(source, canvasNodes, 1 + copyCount);
+  const spot = placements[0] ?? { x: source.x + source.w + 40, y: source.y };
+  const title = `${params.sourceTitle.trim() || (params.sourceKind === "video" ? "视频段" : "图片")} · 按第${version.versionNumber}版参数`.slice(
+    0,
+    200,
+  );
+  const meta: Meta = {
+    orientation: params.sourceMeta.orientation,
+    durationSec: params.sourceMeta.durationSec,
+    dialogue: params.sourceMeta.dialogue,
+    sound: params.sourceMeta.sound,
+    negative: params.sourceMeta.negative,
+    openingState: params.sourceMeta.openingState,
+    endingState: params.sourceMeta.endingState,
+    splitScope: params.sourceMeta.splitScope,
+    imageModelPresetId: presetId,
+    oneTake: params.sourceMeta.oneTake,
+  };
+
+  const createdIds: number[] = [];
+  let restoredPrompts = 0;
+  let restoredCharacters = 0;
+  let restoredDirectRefs = 0;
+  let restoredPrev = false;
+  try {
+    const [inserted] = await db
+      .insert(schema.nodes)
+      .values({
+        canvasId: source.canvasId,
+        kind: params.sourceKind,
+        title,
+        body: params.sourceBody,
+        x: spot.x,
+        y: spot.y,
+        w: source.w,
+        h: source.h,
+        z: maxZ + 1,
+        status: "draft",
+        meta: JSON.stringify(meta),
+      })
+      .returning({ id: schema.nodes.id });
+    if (!inserted) throw new Error("按参数新建节点失败");
+    createdIds.push(inserted.id);
+    const newId = inserted.id;
+
+    // Prompt sources in recorded order.
+    let copyIndex = 0;
+    for (const plan of promptPlan) {
+      if (plan.live) {
+        await insertEdge(ctx, plan.live.id, newId, "提示词");
+        restoredPrompts += 1;
+      } else if (plan.copy) {
+        copyIndex += 1;
+        const copySpot =
+          placements[copyIndex] ??
+          { x: spot.x, y: spot.y + source.h + 60 + copyIndex * 320 };
+        const [copy] = await db
+          .insert(schema.nodes)
+          .values({
+            canvasId: source.canvasId,
+            kind: "prompt",
+            title: `${plan.source.title} · 第${version.versionNumber}版参数副本`.slice(
+              0,
+              200,
+            ),
+            body: plan.source.body,
+            x: copySpot.x,
+            y: copySpot.y,
+            w: 340,
+            h: 260,
+            z: maxZ + 1 + copyIndex,
+            meta: JSON.stringify({
+              dialogue: plan.source.dialogue,
+              sound: plan.source.sound,
+              negative: plan.source.negative,
+            } satisfies Meta),
+          })
+          .returning({ id: schema.nodes.id });
+        if (!copy) throw new Error("恢复提示词来源副本失败");
+        createdIds.push(copy.id);
+        await insertEdge(ctx, copy.id, newId, "提示词");
+        restoredPrompts += 1;
+      }
+    }
+
+    // 人物档案 in recorded order; their hung pictures arrive through
+    // the profile, exactly as at generation time.
+    const restoredCharacterIds = new Set<number>();
+    for (const character of params.characters) {
+      const live = await liveUsable(character.nodeId, ["character"]);
+      if (!live) {
+        const hungCount = character.hungRefs.filter((r) => !r.missing).length;
+        skipped.push(
+          `人物档案「${character.title}」已删除，已跳过${hungCount > 0 ? `（它带入的 ${hungCount} 张参考图未连入）` : ""}`,
+        );
+        continue;
+      }
+      await insertEdge(ctx, live.id, newId, "人物档案");
+      restoredCharacters += 1;
+      restoredCharacterIds.add(live.id);
+      const liveMeta = parseMeta(live.meta);
+      const liveHung = (await incomingRefs(ctx, live.id)).filter(
+        (r) => r.node.kind === "reference" || r.node.kind === "image",
+      );
+      const snapshotHung = character.hungRefs.filter((r) => !r.missing);
+      const hungChanged =
+        liveHung.length !== snapshotHung.length ||
+        liveHung.some((r, i) => {
+          const snap = snapshotHung[i];
+          return (
+            !snap ||
+            r.node.id !== snap.nodeId ||
+            refRole(r) !== snap.role ||
+            r.node.blobKey !== snap.blobKey
+          );
+        });
+      if (
+        live.body !== character.body ||
+        (liveMeta.outfit ?? undefined) !== character.outfit ||
+        (liveMeta.prohibitions ?? undefined) !== character.prohibitions ||
+        hungChanged
+      ) {
+        warnings.push(
+          `人物档案「${character.title}」已改动（特征/服装/禁止项或挂着的参考图），已连回现在的档案，生成会用新版档案`,
+        );
+      }
+    }
+
+    // Direct references in recorded effective order, original labels.
+    for (const ref of params.references) {
+      if (ref.directLinked) {
+        const live = await liveUsable(ref.nodeId, ["reference", "image"]);
+        if (!live) {
+          skipped.push(
+            `参考图「${ref.title}」（${ref.role}）已删除，已跳过，未连入`,
+          );
+          continue;
+        }
+        await insertEdge(ctx, live.id, newId, ref.directEdgeLabel || ref.role);
+        restoredDirectRefs += 1;
+        if (live.blobKey !== ref.blobKey) {
+          warnings.push(
+            `参考图「${ref.title}」的原图已更换，已连回现在的图`,
+          );
+        }
+        const liveRole = parseMeta(live.meta).role;
+        if (liveRole != null && liveRole !== ref.role) {
+          warnings.push(
+            `参考图「${ref.title}」的职责已从「${ref.role}」改成「${liveRole}」，已按现在的职责连回`,
+          );
+        }
+      } else if (
+        ref.characterId != null &&
+        restoredCharacterIds.has(ref.characterId)
+      ) {
+        // Profile-only picture whose profile came back but the picture
+        // itself is gone: generation will skip it, named here.
+        const live = await liveUsable(ref.nodeId, ["reference", "image"]);
+        if (!live && ref.linkedIndex != null) {
+          skipped.push(
+            `人物档案「${ref.characterTitle ?? "人物档案"}」里的参考图「${ref.title}」（${ref.role}）已删除，生成时会跳过这张图`,
+          );
+        }
+      }
+    }
+
+    // Previous segment: reconnecting makes the new node a branch
+    // beside the original segment, so the seam assembles as recorded.
+    if (params.seam) {
+      const prev = await liveUsable(params.seam.prevNodeId, ["video"]);
+      if (prev && !isStitchedOutputNode(prev)) {
+        await insertEdge(ctx, prev.id, newId, params.seam.edgeLabel || "接上一段");
+        restoredPrev = true;
+        warnings.push(
+          `已连回上一段「${params.seam.prevTitle}」作${params.seam.label}承接；新节点与原节点并列成分叉，拼接/整链排队时需要选路径`,
+        );
+      } else {
+        skipped.push(
+          `上一段「${params.seam.prevTitle}」已删除，${params.seam.label}的承接连线未还原`,
+        );
+      }
+    }
+
+    await touchCanvas(ctx, source.canvasId);
+    ctx.invalidateQueries();
+    const restoredParts = [
+      ...(restoredDirectRefs > 0 ? [`${restoredDirectRefs} 张直连参考图`] : []),
+      ...(restoredCharacters > 0 ? [`${restoredCharacters} 个人物档案`] : []),
+      ...(restoredPrompts > 0 ? [`${restoredPrompts} 个提示词来源`] : []),
+      ...(restoredPrev ? ["上一段承接"] : []),
+    ];
+    const message =
+      `已按第${version.versionNumber}版参数新建「${title}」，未自动生成` +
+      (restoredParts.length > 0 ? `；已连回${restoredParts.join("、")}` : "") +
+      "。改完再点生成。" +
+      (skipped.length > 0 ? `跳过：${skipped.join("；")}。` : "") +
+      (warnings.length > 0 ? `注意：${warnings.join("；")}。` : "");
+    return {
+      id: newId,
+      title,
+      message,
+      skipped,
+      warnings,
+      restored: {
+        promptSources: restoredPrompts,
+        characters: restoredCharacters,
+        directReferences: restoredDirectRefs,
+        prevSegment: restoredPrev,
+      },
+    };
+  } catch (error) {
+    // No half-recreated node: remove anything this call created.
+    for (const id of createdIds) {
+      await db
+        .delete(schema.edges)
+        .where(or(eq(schema.edges.fromId, id), eq(schema.edges.toId, id)))
+        .catch(() => undefined);
+      await db.delete(schema.nodes).where(eq(schema.nodes.id, id)).catch(() => undefined);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -3345,7 +4945,8 @@ async function generateWithPreset(
   if (briefError) return { ok: false, error: briefError };
 
   const refs = await incomingRefs(ctx, node.id);
-  const mediaRefs = presetMediaRefs(refs);
+  const effective = await effectiveRefs(ctx, node.id, refs);
+  const mediaRefs = presetMediaRefs(effective);
   const imageParts: { type: "image_url"; image_url: { url: string } }[] = [];
   if (mode === "image") {
     if (mediaRefs.length === 0) {
@@ -3379,6 +4980,25 @@ async function generateWithPreset(
   }
 
   const prompt = await presetGenerationPrompt(ctx, node, mode);
+  // 生成参数快照 from the exact request text and attachment list, held
+  // until the reply's images append their versions (extras each get
+  // their own copy naming their place in the reply).
+  const generationParams = await buildGenerationParams(ctx, {
+    node,
+    method: mode,
+    prompt,
+    model: {
+      kind: "preset",
+      label: `预设「${preset.name || "未命名预设"}」`,
+      presetId: preset.id,
+      presetName: preset.name || "未命名预设",
+      presetModel: preset.model.trim() || null,
+    },
+    sentNodeIds: mode === "image" ? mediaRefs.map((r) => r.node.id) : [],
+    promptRefMode: mode === "image" ? "with-media" : "none",
+    refs,
+    effective,
+  });
 
   const endpoint = normalizeEndpoint(preset.endpoint);
   const db = ctx.db<typeof schema>();
@@ -3472,7 +5092,6 @@ async function generateWithPreset(
     const first = stored[0];
     if (!first) throw new Error("接口返回的图片数据是空的");
     const fresh = await getNode(ctx, node.id);
-    const freshMeta = parseMeta(fresh.meta);
     // The new picture becomes a new current version; the previous
     // result stays in version history instead of being overwritten.
     const saved = await appendResultVersion(ctx, node.id, {
@@ -3481,6 +5100,11 @@ async function generateWithPreset(
       method: mode,
       modelName: `预设「${preset.name || "未命名预设"}」`,
       metaPatch: { modelResponseText: responseText || undefined },
+      generationParams: {
+        ...generationParams,
+        resultIndex: 1,
+        imageCount: stored.length,
+      },
     });
     // Extras from the same reply: new image nodes beside this one, in
     // return order, inheriting the prompt text and preset selection.
@@ -3494,26 +5118,29 @@ async function generateWithPreset(
       ).filter((n) => !n.deletedAt);
       const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
       const placements = extraImagePlacements(fresh, canvasNodes, stored.length - 1);
-      const baseTitle = fresh.title.trim() || "新图片";
+      const baseTitle = generationParams.sourceTitle.trim() || "新图片";
       for (const [offset, extra] of stored.slice(1).entries()) {
         const spot = placements[offset] ?? {
           x: fresh.x + fresh.w + 40,
           y: fresh.y + offset * (fresh.h + 40),
         };
+        const extraTitle = `${baseTitle} · 同次生成第${offset + 2}张`.slice(0, 200);
         const [extraNode] = await db
           .insert(schema.nodes)
           .values({
             canvasId: node.canvasId,
             kind: "image",
-            title: `${baseTitle} · 同次生成第${offset + 2}张`.slice(0, 200),
-            body: fresh.body,
+            title: extraTitle,
+            // The body/meta that actually generated this picture (the
+            // snapshot), not edits made while the request was running.
+            body: generationParams.sourceBody,
             x: spot.x,
             y: spot.y,
             w: fresh.w,
             h: fresh.h,
             z: maxZ + 1 + offset,
             meta: JSON.stringify({
-              ...freshMeta,
+              ...generationParams.sourceMeta,
               error: undefined,
               modelResponseText: responseText || undefined,
             }),
@@ -3526,6 +5153,13 @@ async function generateWithPreset(
           method: mode,
           modelName: `预设「${preset.name || "未命名预设"}」`,
           metaPatch: { modelResponseText: responseText || undefined },
+          generationParams: {
+            ...generationParams,
+            sourceNodeId: extraNode.id,
+            sourceTitle: extraTitle,
+            resultIndex: offset + 2,
+            imageCount: stored.length,
+          },
         });
       }
     }
@@ -3598,6 +5232,10 @@ const previewReferenceOut = z.object({
   hasFile: z.boolean(),
   sent: z.boolean(),
   notSentReason: z.string().nullable(),
+  /** Where the picture comes from: 直连 or 档案「name」. */
+  sourceLabel: z.string(),
+  /** Other places the same picture is also linked from (sent once). */
+  alsoSources: z.array(z.string()),
 });
 
 const previewModeOut = z.object({
@@ -3639,6 +5277,16 @@ const generationPreviewOut = z.object({
     }),
   ),
   ownBody: z.object({ hasText: z.boolean(), included: z.boolean() }),
+  /** 人物档案 linked into this node, in link order. */
+  characters: z.array(
+    z.object({
+      nodeId: z.number(),
+      title: z.string(),
+      hasText: z.boolean(),
+      refCount: z.number(),
+      missingCount: z.number(),
+    }),
+  ),
   reversedPrompts: z.array(
     z.object({ nodeId: z.number(), title: z.string(), hasText: z.boolean() }),
   ),
@@ -3667,12 +5315,14 @@ async function buildGenerationPreview(
     : node;
   const meta = parseMeta(effective.meta);
   const refs = await incomingRefs(ctx, effective.id);
-  const mediaLinked = refs.filter(
-    (r) => r.node.kind === "reference" || r.node.kind === "image",
-  );
+  const effRefs = await effectiveRefs(ctx, effective.id, refs);
+  const mediaLinked = effRefs.refs;
   const linkedPromptNodes = refs.filter((r) => r.node.kind === "prompt");
   const reversed = await outgoingPromptNodes(ctx, effective.id);
-  const seam = effective.kind === "video" ? seamModeOf(effective, refs) : null;
+  const seam =
+    effective.kind === "video"
+      ? seamModeOf(effective, [...refs, ...effRefs.refs])
+      : null;
   const prevSegment = prevSegmentRef(refs)?.node ?? null;
 
   // Which briefs composePrompt actually includes: linked prompt nodes
@@ -3745,7 +5395,36 @@ async function buildGenerationPreview(
       message: `连线方向反了：现在是${effective.kind === "video" ? "视频段" : "图片节点"}连到提示词节点${names}，提示词全文不会被带入拼词。删掉这条线，改成从提示词节点连到这个${effective.kind === "video" ? "视频段" : "图片节点"}（提示词 → ${effective.kind === "video" ? "视频段" : "图片节点"}）。`,
     });
   }
-  const hasBrief = ownBody.hasText || linkedPrompts.some((p) => p.hasText);
+  const hasBrief =
+    ownBody.hasText ||
+    linkedPrompts.some((p) => p.hasText) ||
+    effRefs.profiles.some((p) => hasCharacterText(p.node));
+  // 人物档案 problems: named in every mode, never silent. A deleted or
+  // picture-less hung reference is skipped at generation; the rest of
+  // the profile still injects.
+  for (const profile of effRefs.profiles) {
+    if (!hasCharacterText(profile.node) && profile.refs.length === 0) {
+      commonWarnings.push({
+        code: "character-empty",
+        message: `人物档案「${characterName(profile.node)}」是空的：没写特征/固定服装/禁止项，也没挂参考图，生成时不注入任何内容。去档案里补好，或断开档案连线。`,
+      });
+    }
+    for (const m of profile.missing) {
+      commonWarnings.push({
+        code: "character-ref-deleted",
+        message: `人物档案「${characterName(profile.node)}」里的参考图「${m.title}」（${m.role}）已被删除，生成时会跳过这张图、其余档案内容照常注入。恢复这张参考图，或去档案里移除它。`,
+      });
+    }
+    for (const r of profile.refs) {
+      if (hasImageFile(r.node)) continue;
+      commonWarnings.push({
+        code: "character-ref-no-image",
+        message: r.node.blobKey
+          ? `人物档案「${characterName(profile.node)}」里的参考图「${r.node.title || "参考图"}」（${refRole(r)}）带的是非图片文件，生成时会跳过这张图、其余档案内容照常注入。换成图片文件再生成。`
+          : `人物档案「${characterName(profile.node)}」里的参考图「${r.node.title || "参考图"}」（${refRole(r)}）还没图，生成时会跳过这张图、其余档案内容照常注入。先给它上传图片，档案才完整。`,
+      });
+    }
+  }
   if (!hasBrief) {
     const emptyLinked = linkedPrompts.filter((p) => !p.hasText);
     commonWarnings.push({
@@ -3855,20 +5534,36 @@ async function buildGenerationPreview(
     }
   }
 
-  // Base reference rows (link order); each mode marks sent/not-sent.
+  // Base reference rows in effective order （首帧 → 人物档案 → 直连）;
+  // each mode marks sent/not-sent. composeIndex is the 图N the built-in
+  // composed prompt gives this picture (direct references keep a lock
+  // line even without a picture; profile pictures without an image
+  // file are skipped there), so numbering drift is judged against the
+  // prompt the model actually reads.
+  let composeCounter = 0;
   const baseRefs = await Promise.all(
     mediaLinked.map(async (r, i) => ({
       nodeId: r.node.id,
       linkedIndex: i + 1,
+      composeIndex:
+        r.source === "direct" || hasImageFile(r.node)
+          ? ++composeCounter
+          : null,
       title: r.node.title || "参考图",
       role: refRole(r),
       mediaUrl:
         r.node.blobKey && r.node.contentType?.startsWith("image/")
           ? await ctx.blobs.getUrl(r.node.blobKey)
           : null,
-      hasImage: !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
+      hasImage: hasImageFile(r.node),
       hasFile: !!r.node.blobKey,
       isFrameRef: isFirstFrameRef(r),
+      source: r.source,
+      sourceLabel:
+        r.source === "character" && r.character
+          ? `档案「${characterName(r.character)}」`
+          : "直连",
+      alsoSources: r.alsoSources,
     })),
   );
   const referencesFor = (
@@ -3889,6 +5584,8 @@ async function buildGenerationPreview(
         hasFile: ref.hasFile,
         sent: sendIndex != null,
         notSentReason: sendIndex != null ? null : notSentReason(ref),
+        sourceLabel: ref.sourceLabel,
+        alsoSources: ref.alsoSources,
       };
     });
   };
@@ -3902,6 +5599,8 @@ async function buildGenerationPreview(
     const warnings: PreviewWarning[] = [];
     for (const ref of baseRefs) {
       if (sentIds.has(ref.nodeId)) continue;
+      // Profile pictures are already named by the character warnings.
+      if (ref.source === "character") continue;
       if (mode === "video" && ref.isFrameRef) continue;
       if (!ref.hasFile) {
         warnings.push({
@@ -3920,21 +5619,27 @@ async function buildGenerationPreview(
     }
     return warnings;
   };
-  // Built-in sending modes number the prompt's lock lines by link order
-  // but hand pictures over in send order; a missing picture in between
-  // makes the two 图N numberings disagree.
+  // Built-in sending modes keep a lock line for a direct reference
+  // without a picture but hand over only pictures that exist; a missing
+  // picture in between makes the prompt's 图N and the send order
+  // disagree. (Profile pictures without an image are skipped in both,
+  // so they never cause this.)
   const numberingWarning = (
     references: GenerationPreview["modes"][number]["references"],
-  ): PreviewWarning[] =>
-    references.some((r) => r.sent && r.sendIndex !== r.linkedIndex)
+  ): PreviewWarning[] => {
+    const composeIndexById = new Map(baseRefs.map((r) => [r.nodeId, r.composeIndex]));
+    return references.some(
+      (r) => r.sent && r.sendIndex !== composeIndexById.get(r.nodeId),
+    )
       ? [
           {
             code: "reference-numbering-mismatch",
             message:
-              "有参考图没图：提示词锁定行里的图号（按连入顺序）和实际发送顺序对不上，模型可能把职责认错。先补齐没图的参考图，或删掉它的连线再生成。",
+              "有直连参考图没图：提示词锁定行里的图号和实际发送顺序对不上，模型可能把职责认错。先补齐没图的参考图，或删掉它的连线再生成。",
           },
         ]
       : [];
+  };
 
   const copyPromptText = await composePrompt(ctx, effective);
   const modes: GenerationPreview["modes"] = [];
@@ -3947,11 +5652,15 @@ async function buildGenerationPreview(
       : await builtInTextPrompt(ctx, effective);
     const textWarnings = [...commonWarnings];
     if (baseRefs.length > 0) {
+      const profileNote =
+        effRefs.profiles.length > 0
+          ? `其中含人物档案${effRefs.profiles.map((p) => `「${characterName(p.node)}」`).join("、")}的参考图；档案的特征/服装/禁止项文字仍会带入拼词，但定妆照等图片不发送，锁脸效果会打折。`
+          : "";
       textWarnings.push({
         code: "text-ignores-references",
         message: isPreset
-          ? `文生图不发送已连的 ${baseRefs.length} 张参考图（${baseRefs.map((r) => `图${r.linkedIndex}「${r.title}」${r.role}`).join("、")}），锁定职责不会生效，脸/服装/背景可能变。要带参考图改用图生图。`
-          : `文生图不发送已连的 ${baseRefs.length} 张参考图（${baseRefs.map((r) => `图${r.linkedIndex}「${r.title}」${r.role}`).join("、")}），锁定职责不会生效，脸/服装/背景可能变；提示词全文里仍保留图号锁定行，但模型看不到这些图。要带参考图改用图生图。`,
+          ? `文生图不发送已连的 ${baseRefs.length} 张参考图（${baseRefs.map((r) => `图${r.linkedIndex}「${r.title}」${r.role}·${r.sourceLabel}`).join("、")}），锁定职责不会生效，脸/服装/背景可能变。${profileNote}要带参考图改用图生图。`
+          : `文生图不发送已连的 ${baseRefs.length} 张参考图（${baseRefs.map((r) => `图${r.linkedIndex}「${r.title}」${r.role}·${r.sourceLabel}`).join("、")}），锁定职责不会生效，脸/服装/背景可能变；提示词全文里仍保留图号锁定行，但模型看不到这些图。${profileNote}要带参考图改用图生图。`,
       });
     }
     modes.push({
@@ -3969,7 +5678,7 @@ async function buildGenerationPreview(
     let sentIds: number[];
     if (isPreset) {
       imagePrompt = await presetGenerationPrompt(ctx, effective, "image");
-      sentIds = presetMediaRefs(refs).map((r) => r.node.id);
+      sentIds = presetMediaRefs(effRefs).map((r) => r.node.id);
     } else {
       const payload = await backgroundGenerationPayload(ctx, effective);
       imagePrompt = payload.prompt;
@@ -4035,6 +5744,13 @@ async function buildGenerationPreview(
       effective.kind === "image" ? (meta.orientation ?? "landscape") : null,
     linkedPrompts,
     ownBody,
+    characters: effRefs.profiles.map((p) => ({
+      nodeId: p.node.id,
+      title: characterName(p.node),
+      hasText: hasCharacterText(p.node),
+      refCount: p.refs.length,
+      missingCount: p.missing.length,
+    })),
     reversedPrompts: reversed.map((n) => ({
       nodeId: n.id,
       title: n.title || "提示词",
@@ -4239,9 +5955,13 @@ function scanStoryboardSeconds(texts: string[]): number {
 
 interface StoryboardSource {
   refs: IncomingRef[];
-  mediaRefs: IncomingRef[];
-  firstFrameRefs: IncomingRef[];
-  carryRefs: IncomingRef[];
+  /** Effective references in generation order （首帧 → 档案 → 直连）. */
+  mediaRefs: EffectiveRef[];
+  /** Direct first/tail-frame references: first segment only. */
+  firstFrameRefs: EffectiveRef[];
+  carryRefs: EffectiveRef[];
+  /** 人物档案 linked into the source; carried to every created segment. */
+  profiles: CharacterProfileInfo[];
   promptRefs: IncomingRef[];
   prevSegment: IncomingRef | undefined;
   briefTexts: string[];
@@ -4257,8 +5977,16 @@ async function gatherStoryboardSource(
 ): Promise<StoryboardSource> {
   const meta = parseMeta(node.meta);
   const refs = await incomingRefs(ctx, node.id);
-  const mediaRefs = refs.filter((r) => r.node.kind === "reference" || r.node.kind === "image");
-  const firstFrameRefs = mediaRefs.filter(isFirstFrameRef);
+  const effRefs = await effectiveRefs(ctx, node.id, refs);
+  // The numbering the planning prompt states must match what compose
+  // numbers at generation: direct references always, profile pictures
+  // only when they have an image file (the rest are skipped there).
+  const mediaRefs = effRefs.refs.filter(
+    (r) => r.source === "direct" || hasImageFile(r.node),
+  );
+  const firstFrameRefs = mediaRefs.filter(
+    (r) => r.source === "direct" && isFirstFrameRef(r),
+  );
   const promptRefs = linkedPromptRefs(refs);
   const briefTexts = [
     ...promptRefs.map((r) => r.node.body.trim()),
@@ -4277,7 +6005,12 @@ async function gatherStoryboardSource(
     refs,
     mediaRefs,
     firstFrameRefs,
-    carryRefs: mediaRefs.filter((r) => !isFirstFrameRef(r)),
+    // Everything except the direct first/tail frames carries to later
+    // segments — profile pictures included, via the profile link.
+    carryRefs: mediaRefs.filter(
+      (r) => !(r.source === "direct" && isFirstFrameRef(r)),
+    ),
+    profiles: effRefs.profiles,
     promptRefs,
     prevSegment: refs.find((r) => r.node.kind === "video"),
     briefTexts,
@@ -4353,7 +6086,7 @@ function validateStoryboardSegments(
   return errors;
 }
 
-function storyboardRefLines(refs: IncomingRef[], offset = 0): string[] {
+function storyboardRefLines(refs: EffectiveRef[], offset = 0): string[] {
   return refs.map((r, i) => {
     const role = refRole(r);
     const job =
@@ -4364,7 +6097,7 @@ function storyboardRefLines(refs: IncomingRef[], offset = 0): string[] {
           : role === "自由参考"
             ? "自由参考，只参考整体感觉"
             : `只锁${role.replace(/^锁/, "")}，不要带入它其余内容`;
-    return `图${i + 1 + offset}「${r.node.title || "参考图"}」：${job}`;
+    return `图${i + 1 + offset}「${r.node.title || "参考图"}」：${job}${effectiveRefSourceText(r)}`;
   });
 }
 
@@ -4401,9 +6134,21 @@ pm.sound? `提示词节点「${r.node.title || "提示词"}」声音字段：${p
 pm.negative? `提示词节点「${r.node.title || "提示词"}」禁止项字段：${pm.negative}`: "",
 ].filter(Boolean);
 });
+const profileLines = source.profiles.flatMap((p) => {
+const textLines = characterTextLines(p.node);
+const missingNote = p.missing.length
+? `（档案里已删除的参考图${p.missing.map((m) => `「${m.title}」`).join("、")}生成时会跳过，不要在 prompt 里提它们）`
+: "";
+return [
+`人物档案「${characterName(p.node)}」已连入，拆出的每一段都会连上这个档案，生成时档案的参考图（按上面图号）和下面文字规则自动注入：${missingNote}`,
+...(textLines.length ? textLines : ["（档案还没写文字规则）"]),
+"每段 prompt 不要整段复述档案文字（生成时会自动注入，复述会重复），但动作、服装、长相描写不得与档案冲突，提到档案参考图时用上面给的图号。",
+];
+});
 const sharedTail = [
 `视频节点标题：${node.title || "未命名"}`,
 `时长设置：${meta.durationSec?? 10}秒`,
+...(profileLines.length ? ["", ...profileLines] : []),
 ...(source.prevSegment
 ? [
 `上一段：「${source.prevSegment.node.title || "上一段"}」${parseMeta(source.prevSegment.node.meta).endingState? `，结尾状态：${parseMeta(source.prevSegment.node.meta).endingState}`: ""}`,
@@ -4503,7 +6248,9 @@ function finalizeStoryboardSegments(
     // The seam is stated in the prompt itself, not only in panel chrome;
     // composePrompt skips its own seam line when the body already has one.
     if (seam === "one-take") {
-      const firstFrameIndex = source.mediaRefs.findIndex(isFirstFrameRef);
+      const firstFrameIndex = source.mediaRefs.findIndex(
+        (r) => r.source === "direct" && isFirstFrameRef(r),
+      );
       const seamLine =
         i === 0 && !source.prevSegment
           ? firstFrameIndex >= 0
@@ -4572,6 +6319,7 @@ const NODE_KIND_LABEL: Record<NodeRow["kind"], string> = {
   video: "视频段",
   note: "便签",
   frame: "分组框",
+  character: "人物档案",
 };
 
 const deletionPayloadSchema = z
@@ -5558,6 +7306,21 @@ const uploadResponse = z.object({
   versionCount: z.number().int().optional(),
 });
 
+/** What the built-in vision model returns for one manual consistency check. */
+const inferenceConsistencySchema = z.object({
+  summary: z.string().max(400),
+  items: z
+    .array(
+      z.object({
+        key: z.enum(["face", "outfit", "background", "prohibitions"]),
+        status: consistencyStatusSchema,
+        note: z.string().max(400),
+      }),
+    )
+    .min(1)
+    .max(4),
+});
+
 export const Actions = {
   listCanvases: defineAction({
     description: "Lists every saved canvas with its node count and last-modified time.",
@@ -5694,6 +7457,42 @@ export const Actions = {
           .returning({ id: schema.nodes.id });
         if (copy) idMap.set(row.id, copy.id);
       }
+      // Second pass with the complete id map: a tail frame copied
+      // before its source segment (or a 拼接成片 copied before a
+      // segment) still points at the copied nodes, so one-take tail
+      // state and stitch re-export work on the copy.
+      for (const row of nodeRows) {
+        const copyId = idMap.get(row.id);
+        if (copyId == null) continue;
+        const m = parseMeta(row.meta);
+        const remapped: Meta = { ...m };
+        let changed = false;
+        if (m.frameOf != null && idMap.has(m.frameOf)) {
+          remapped.frameOf = idMap.get(m.frameOf);
+          changed = remapped.frameOf !== m.frameOf;
+        }
+        if (m.stitchedFrom && m.stitchedFrom.length > 0) {
+          remapped.stitchedFrom = m.stitchedFrom.map((s) => ({
+            ...s,
+            nodeId: idMap.get(s.nodeId) ?? s.nodeId,
+          }));
+          remapped.stitchChainKey = remapped.stitchedFrom
+            .map((s) => s.nodeId)
+            .join("-");
+          changed =
+            changed ||
+            remapped.stitchChainKey !== m.stitchChainKey ||
+            remapped.stitchedFrom.some(
+              (s, i) => s.nodeId !== m.stitchedFrom?.[i]?.nodeId,
+            );
+        }
+        if (changed) {
+          await db
+            .update(schema.nodes)
+            .set({ meta: JSON.stringify(remapped) })
+            .where(eq(schema.nodes.id, copyId));
+        }
+      }
       // Result version history travels with the copy: same version
       // numbers, method/model/time, current version remapped to the
       // copied row. Media blobs are shared between the two canvases.
@@ -5711,6 +7510,15 @@ export const Actions = {
               contentType: version.contentType,
               method: version.method,
               modelName: version.modelName,
+              consistencyCheck: version.consistencyCheck,
+              consistencyCheckedAt: version.consistencyCheckedAt,
+              // 生成参数快照 travels with the copy, node ids remapped
+              // to the copied nodes so 按参数新建 works on the copy.
+              generationParams: remapGenerationParams(
+                version.generationParams,
+                idMap,
+                inserted.id,
+              ),
               createdAt: version.createdAt,
             })
             .returning({ id: schema.nodeResultVersions.id });
@@ -5879,7 +7687,11 @@ export const Actions = {
       // badge （第N版 · 共M版）; the full history loads on demand.
       const versionInfo = new Map<
         number,
-        { count: number; currentNumber: number | null }
+        {
+          count: number;
+          currentNumber: number | null;
+          currentConsistency: z.infer<typeof nodeOut>["currentConsistency"];
+        }
       >();
       if (nodeRows.length > 0) {
         const versionRows = (
@@ -5889,6 +7701,9 @@ export const Actions = {
               nodeId: schema.nodeResultVersions.nodeId,
               versionNumber: schema.nodeResultVersions.versionNumber,
               deletedAt: schema.nodeResultVersions.deletedAt,
+              consistencyCheck: schema.nodeResultVersions.consistencyCheck,
+              consistencyCheckedAt:
+                schema.nodeResultVersions.consistencyCheckedAt,
             })
             .from(schema.nodeResultVersions)
             .where(
@@ -5900,9 +7715,23 @@ export const Actions = {
         ).filter((v) => !v.deletedAt);
         const currentByNode = new Map(nodeRows.map((n) => [n.id, n.currentVersionId]));
         for (const v of versionRows) {
-          const info = versionInfo.get(v.nodeId) ?? { count: 0, currentNumber: null };
+          const info = versionInfo.get(v.nodeId) ?? {
+            count: 0,
+            currentNumber: null,
+            currentConsistency: null,
+          };
           info.count += 1;
-          if (currentByNode.get(v.nodeId) === v.id) info.currentNumber = v.versionNumber;
+          if (currentByNode.get(v.nodeId) === v.id) {
+            info.currentNumber = v.versionNumber;
+            const check = parseConsistencyCheck(v);
+            info.currentConsistency = check
+              ? {
+                  overall: check.overall,
+                  versionNumber: v.versionNumber,
+                  checkedAt: check.checkedAt,
+                }
+              : null;
+          }
           versionInfo.set(v.nodeId, info);
         }
       }
@@ -5931,7 +7760,7 @@ export const Actions = {
   }),
 
   createNode: defineAction({
-    description: "Creates a canvas node (prompt, reference, image, video segment, note, or frame) at a world position.",
+    description: "Creates a canvas node (prompt, reference, image, video segment, note, frame, or 人物档案 character profile) at a world position. A character profile's body holds 人物特征 and meta.outfit/meta.prohibitions the fixed outfit and prohibitions; hang reference pictures on it (reference → character) and link it into image/video nodes (character → target) to inject the whole consistency package into generation.",
     request: z.object({
       canvasId: z.number().int().optional(),
       kind: kindSchema,
@@ -6122,6 +7951,22 @@ export const Actions = {
       if (from.canvasId !== to.canvasId) throw new Error("只能连接同一张画布上的节点");
       if (from.kind === "note" || to.kind === "note")
         throw new Error("便签只是注释说明，不能连线");
+      // 人物档案 wiring has exactly two directions: reference pictures
+      // hang ON the profile, and the profile links INTO an image/video
+      // node. Anything else would silently inject nothing, so it is
+      // refused with the correct direction named.
+      if (from.kind === "character" && to.kind !== "image" && to.kind !== "video")
+        throw new Error(
+          `人物档案只能连到图片或视频段节点（人物档案 → 图片/视频段），连到${NODE_KIND_LABEL[to.kind]}不会注入任何内容。想把参考图挂进档案，从参考图连到档案（参考图 → 人物档案）。`,
+        );
+      if (
+        to.kind === "character" &&
+        from.kind !== "reference" &&
+        from.kind !== "image"
+      )
+        throw new Error(
+          `只有参考图（或带图的图片节点）能挂到人物档案上（参考图 → 人物档案），${NODE_KIND_LABEL[from.kind]}连进来不会被档案带入生成。档案的特征、服装、禁止项直接写在档案节点里。`,
+        );
       const db = ctx.db<typeof schema>();
       const existing = await db.select().from(schema.edges).where(eq(schema.edges.fromId, args.fromId));
       const dup = existing.find((e) => e.toId === args.toId && !e.deletedAt);
@@ -6255,8 +8100,12 @@ export const Actions = {
       }[];
     }> {
       const node = await getNode(ctx, args.nodeId);
-      if (node.kind !== "image" && node.kind !== "video")
-        throw new Error("只有图片或视频段节点能调整连入参考图顺序");
+      if (
+        node.kind !== "image" &&
+        node.kind !== "video" &&
+        node.kind !== "character"
+      )
+        throw new Error("只有图片、视频段或人物档案节点能调整连入参考图顺序");
       const refs = (await incomingRefs(ctx, node.id)).filter(
         (r) => r.node.kind === "reference" || r.node.kind === "image",
       );
@@ -6434,9 +8283,9 @@ export const Actions = {
       const node = await getNode(ctx, args.nodeId);
       if (node.kind !== "image" && node.kind !== "video")
         throw new Error("只有图片或视频段节点能把当前参考图存为参考图组");
-      const refs = (await incomingRefs(ctx, node.id)).filter(
-        (r) => r.node.kind === "reference" || r.node.kind === "image",
-      );
+      // Effective order, so pictures arriving through a 人物档案 are
+      // saved in the order generation actually sends them.
+      const refs = (await effectiveRefs(ctx, node.id)).refs;
       if (refs.length === 0)
         throw new Error("这个节点还没有连入参考图，先连好再存为参考图组");
       const group = await createReferenceGroupRow(
@@ -6492,7 +8341,7 @@ export const Actions = {
           title: z.string(),
           role: z.string(),
           figureIndex: z.number(),
-          source: z.enum(["frame", "group", "other"]),
+          source: z.enum(["frame", "group", "other", "character"]),
           hasImage: z.boolean(),
         }),
       ),
@@ -6644,30 +8493,187 @@ export const Actions = {
       }
       await touchCanvas(ctx, node.canvasId);
       ctx.invalidateQueries();
-      const hasImage = (n: NodeRow) =>
-        !!n.blobKey && !!n.contentType?.startsWith("image/");
+      const hasImage = (n: NodeRow) => hasImageFile(n);
+      // Report the effective order generation will use — a linked
+      // 人物档案's pictures sit between the first frame and the direct
+      // references, so direct-only numbering would lie.
+      const effAfter = await effectiveRefs(ctx, node.id);
+      const plannedByNode = new Map(planned.map((p) => [p.node.id, p]));
+      const figureIndexByNode = new Map(
+        effAfter.refs.map((r, i) => [r.node.id, i + 1]),
+      );
       return {
         groupTitle: group.title,
         applied: planned
-          .map((p, i) => ({ p, figureIndex: i + 1 }))
-          .filter(({ p }) => p.source === "group")
-          .map(({ p, figureIndex }) => ({
+          .filter((p) => p.source === "group")
+          .map((p) => ({
             nodeId: p.node.id,
             title: p.node.title || "参考图",
             role: p.role,
-            figureIndex,
+            figureIndex: figureIndexByNode.get(p.node.id) ?? 0,
             created: p.created,
             hasImage: hasImage(p.node),
           })),
         skippedMissing,
-        finalOrder: planned.map((p, i) => ({
-          nodeId: p.node.id,
-          title: p.node.title || "参考图",
-          role: p.role,
+        finalOrder: effAfter.refs.map((r, i) => ({
+          nodeId: r.node.id,
+          title: r.node.title || "参考图",
+          role: refRole(r),
           figureIndex: i + 1,
-          source: p.source,
-          hasImage: hasImage(p.node),
+          source:
+            r.source === "character"
+              ? ("character" as const)
+              : (plannedByNode.get(r.node.id)?.source ?? ("other" as const)),
+          hasImage: hasImage(r.node),
         })),
+      };
+    },
+  }),
+
+  saveCharacterProfileFromNode: defineAction({
+    description:
+      "把当前参考图存为人物档案： creates a 人物档案 (character profile) node beside an image/video node, hangs the node's current effective references on it in generation order with their lock roles （首帧/尾帧 excluded — they belong to a segment, not a person), and links the profile back into the node so it injects immediately (pictures already linked directly are sent once, never duplicated). The profile starts with empty 特征/固定服装/禁止项 for the user to fill in; editing it later reaches every linked node.",
+    request: z.object({
+      nodeId: z.number().int(),
+      title: z.string().trim().min(1, "给这个人物档案起个名字").max(80),
+    }),
+    response: z.object({
+      id: z.number(),
+      title: z.string(),
+      refCount: z.number(),
+      skippedFrameCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "image" && node.kind !== "video")
+        throw new Error("只有图片或视频段节点能把当前参考图存为人物档案");
+      const eff = await effectiveRefs(ctx, node.id);
+      const hung = eff.refs.filter(
+        (r) => !(r.source === "direct" && isFirstFrameRef(r)),
+      );
+      const skippedFrameCount = eff.refs.length - hung.length;
+      if (hung.length === 0)
+        throw new Error(
+          "这个节点还没有可存进档案的参考图（首帧/尾帧不进档案），先连入定妆照、服装图等参考图再存",
+        );
+      const db = ctx.db<typeof schema>();
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, node.canvasId))
+      ).filter((n) => !n.deletedAt);
+      const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          canvasId: node.canvasId,
+          kind: "character",
+          title: args.title.slice(0, 80),
+          body: "",
+          x: node.x,
+          y: node.y + node.h + 70,
+          w: 340,
+          h: 330,
+          z: maxZ + 1,
+          meta: JSON.stringify({} satisfies Meta),
+        })
+        .returning({ id: schema.nodes.id });
+      if (!inserted) throw new Error("新建人物档案失败");
+      for (const r of hung) {
+        await insertEdge(ctx, r.node.id, inserted.id, refRole(r));
+      }
+      await insertEdge(ctx, inserted.id, node.id, "人物档案");
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return {
+        id: inserted.id,
+        title: args.title.slice(0, 80),
+        refCount: hung.length,
+        skippedFrameCount,
+      };
+    },
+  }),
+
+  createCharacterProfileFromGroup: defineAction({
+    description:
+      "参考图组转为人物档案： creates a 人物档案 (character profile) node from a reference group, hanging the group's existing members on it in group order with their lock roles; deleted members are skipped and reported. The group itself is untouched. The profile starts with empty 特征/固定服装/禁止项 and is not linked anywhere yet — link it into image/video nodes to inject it.",
+    request: z.object({ groupId: z.number().int() }),
+    response: z.object({
+      id: z.number(),
+      title: z.string(),
+      refCount: z.number(),
+      skippedMissing: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const group = await getReferenceGroup(ctx, args.groupId);
+      const members = await groupMembers(ctx, group.id);
+      if (members.length === 0)
+        throw new Error(`参考图组「${group.title}」里还没有参考图，先在管理里添加`);
+      const db = ctx.db<typeof schema>();
+      const memberNodes: NodeRow[] = [];
+      const skippedMissing: string[] = [];
+      for (const member of members) {
+        const rows = await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.id, member.nodeId))
+          .limit(1);
+        const memberNode = rows[0];
+        if (
+          !memberNode ||
+          memberNode.deletedAt ||
+          memberNode.canvasId !== group.canvasId ||
+          (memberNode.kind !== "reference" && memberNode.kind !== "image")
+        ) {
+          skippedMissing.push(member.titleSnapshot || "已删除的参考图");
+          continue;
+        }
+        memberNodes.push(memberNode);
+      }
+      if (memberNodes.length === 0)
+        throw new Error(
+          `参考图组「${group.title}」里的参考图都已删除，没有可转的，先在管理里补参考图`,
+        );
+      const canvasNodes = (
+        await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.canvasId, group.canvasId))
+      ).filter((n) => !n.deletedAt);
+      const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.z), 0);
+      const anchor = memberNodes[0] as NodeRow;
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          canvasId: group.canvasId,
+          kind: "character",
+          title: group.title.slice(0, 80),
+          body: "",
+          x: anchor.x,
+          y: anchor.y + anchor.h + 70,
+          w: 340,
+          h: 330,
+          z: maxZ + 1,
+          meta: JSON.stringify({} satisfies Meta),
+        })
+        .returning({ id: schema.nodes.id });
+      if (!inserted) throw new Error("新建人物档案失败");
+      for (const memberNode of memberNodes) {
+        await insertEdge(
+          ctx,
+          memberNode.id,
+          inserted.id,
+          parseMeta(memberNode.meta).role || "自由参考",
+        );
+      }
+      await touchCanvas(ctx, group.canvasId);
+      ctx.invalidateQueries();
+      return {
+        id: inserted.id,
+        title: group.title.slice(0, 80),
+        refCount: memberNodes.length,
+        skippedMissing,
       };
     },
   }),
@@ -7043,7 +9049,7 @@ export const Actions = {
 
   generateImage: defineAction({
     description:
-      "文生图 (text-to-image): generates an image for an image node directly from its prompt text only, without any linked reference images, and stores it on the canvas as a new current result version (the previous result stays in version history, restorable; a failed generation adds no version). Uses the built-in model by default, or the node's selected preset image model (plain-text chat-completions content) when one is chosen. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version.",
+      "文生图 (text-to-image): generates an image for an image node directly from its prompt text only, without any linked reference images, and stores it on the canvas as a new current result version (the previous result stays in version history, restorable; a failed generation adds no version). Uses the built-in model by default, or the node's selected preset image model (plain-text chat-completions content) when one is chosen. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version. Every generated version also records its 生成参数 snapshot (exact final prompt, method, model, orientation, reference list with roles/sources/sent marking) for version-history inspection and 按此参数新建节点.",
     request: z.object({ nodeId: z.number().int() }),
     response: generationResponse,
     async handler(ctx, args) {
@@ -7062,6 +9068,22 @@ export const Actions = {
       ctx.invalidateQueries();
       try {
         const prompt = await builtInTextPrompt(ctx, node);
+        // 生成参数快照：文生图 sends no reference picture, but the
+        // linked references/profiles are recorded as not sent.
+        const generationParams = await buildGenerationParams(ctx, {
+          node,
+          method: "text",
+          prompt,
+          model: {
+            kind: "builtin",
+            label: "自带模型",
+            presetId: null,
+            presetName: null,
+            presetModel: null,
+          },
+          sentNodeIds: [],
+          promptRefMode: "all",
+        });
         const media = await ctx.tool.generate_media(prompt, {
           orientation: meta.orientation ?? "landscape",
         });
@@ -7070,6 +9092,7 @@ export const Actions = {
           contentType: media.contentType,
           method: "text",
           modelName: "自带模型",
+          generationParams,
         });
         ctx.invalidateQueries();
         return {
@@ -7096,7 +9119,7 @@ export const Actions = {
 
   requestGeneration: defineAction({
     description:
-      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A 一镜到底 segment (meta.oneTake with a previous segment) first extracts/links the previous segment's current-version tail frame as 图1 （取上一段尾帧并生成， refreshing a stale frame); when the previous segment has no result yet it is refused with a 等待上一段 message and never starts shot-cut instead. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version.",
+      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A 一镜到底 segment (meta.oneTake with a previous segment) first extracts/links the previous segment's current-version tail frame as 图1 （取上一段尾帧并生成， refreshing a stale frame); when the previous segment has no result yet it is refused with a 等待上一段 message and never starts shot-cut instead. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version. The generation-parameter snapshot captured at start (exact prompt, references in send order with roles/sources, model, seam) is saved on the resulting version.",
     request: z.object({
       nodeId: z.number().int(),
       referenceImages: z
@@ -7218,7 +9241,7 @@ export const Actions = {
 
   completeGeneration: defineAction({
     description:
-      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (in a 一镜到底 queue that first extracts this segment's tail frame and links it to the next segment as 图1; on failure later one-take segments settle as waiting instead of starting), or settles the queue as cancelled when the user cancelled while it was generating.",
+      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (in a 一镜到底 queue that first extracts this segment's tail frame and links it to the next segment as 图1; on failure later one-take segments settle as waiting instead of starting), or settles the queue as cancelled when the user cancelled while it was generating. The parameter snapshot parked at generation start is written onto the saved version; a failed completion discards it and adds no version.",
     request: z.object({
       nodeId: z.number().int(),
       media: z
@@ -7278,6 +9301,9 @@ export const Actions = {
             .set({
               status: "failed",
               meta: JSON.stringify({ ...meta, error }),
+              // A failed generation appends no version and keeps no
+              // parameter snapshot.
+              pendingGenerationParams: null,
               updatedAt: new Date(),
             })
             .where(eq(schema.nodes.id, args.nodeId));
@@ -7300,12 +9326,48 @@ export const Actions = {
         const ext = (mimeType.split("/")[1] ?? "bin").replace(/[^a-z0-9]/gi, "") || "bin";
         const key = `media/node-${args.nodeId}-${Date.now()}.${ext}`;
         await ctx.blobs.put(key, Buffer.from(dataBase64, "base64"), { contentType: mimeType });
+        // 生成参数快照 parked at generation start; a completion with
+        // none parked (generation started before recording existed)
+        // snapshots the current assembly instead of leaving the
+        // version unrecorded.
+        let generationParams = parseGenerationParams(
+          node.pendingGenerationParams,
+        );
+        if (!generationParams && (node.kind === "image" || node.kind === "video")) {
+          try {
+            const payload = await backgroundGenerationPayload(ctx, node);
+            generationParams = await buildGenerationParams(ctx, {
+              node,
+              method: node.kind === "video" ? "video" : "image",
+              prompt: payload.prompt,
+              model: {
+                kind: "builtin",
+                label: "自带模型",
+                presetId: null,
+                presetName: null,
+                presetModel: null,
+              },
+              sentNodeIds: payload.mediaRefs.map((r) => r.node.id),
+              promptRefMode: "all",
+              refs: payload.refs,
+              effective: payload.effective,
+              seam: payload.seam,
+            });
+          } catch {
+            generationParams = null;
+          }
+        }
         const saved = await appendResultVersion(ctx, args.nodeId, {
           blobKey: key,
           contentType: mimeType,
           method: node.kind === "video" ? "video" : "image",
           modelName: "自带模型",
+          generationParams,
         });
+        await db
+          .update(schema.nodes)
+          .set({ pendingGenerationParams: null })
+          .where(eq(schema.nodes.id, args.nodeId));
         if (runningItem) {
           await updateQueueItem(ctx, runningItem.id, {
             status: "done",
@@ -7521,7 +9583,7 @@ export const Actions = {
 
   listNodeVersions: defineAction({
     description:
-      "Lists a node's saved generation-result versions, newest first, with media URL, generation time, method （文生图/图生图/视频生成/上传/已有结果/拼接导出）, model snapshot, and which one is current. Old versions are kept until deleted by hand; there is no auto-cleanup or cap.",
+      "Lists a node's saved generation-result versions, newest first, with media URL, generation time, method （文生图/图生图/视频生成/上传/已有结果/拼接导出）, model snapshot, which one is current, each version's manual consistency-check verdict when the user has run one on it, and each generated version's 生成参数记录 snapshot (exact final prompt, method, model, orientation/duration, seam, prompt sources, linked 人物档案， and the reference list in effective order with 图N send numbering, lock roles, sources and sent/not-sent marking; references deleted since generation keep their snapshot title/role and are marked 原图已删除， replaced pictures and changed prompt/profile/preset are flagged). Uploads, stitch exports and pre-recording versions return generationParams null. Old versions are kept until deleted by hand; there is no auto-cleanup or cap.",
     request: z.object({ nodeId: z.number().int() }),
     response: z.object({
       versions: z.array(versionOut),
@@ -7531,8 +9593,13 @@ export const Actions = {
     async handler(ctx, args) {
       const node = await getNode(ctx, args.nodeId);
       const rows = await versionsOf(ctx, args.nodeId);
+      const reversed = [...rows].reverse();
+      const paramsList = await enrichGenerationParams(
+        ctx,
+        reversed.map((v) => parseGenerationParams(v.generationParams)),
+      );
       const versions = await Promise.all(
-        [...rows].reverse().map(async (v) => ({
+        reversed.map(async (v, i) => ({
           id: v.id,
           versionNumber: v.versionNumber,
           mediaUrl: await ctx.blobs.getUrl(v.blobKey),
@@ -7541,6 +9608,8 @@ export const Actions = {
           modelName: v.modelName,
           createdAt: v.createdAt.toISOString(),
           isCurrent: v.id === node.currentVersionId,
+          consistency: parseConsistencyCheck(v),
+          generationParams: paramsList[i] ?? null,
         })),
       );
       return {
@@ -7705,6 +9774,247 @@ export const Actions = {
             : `已删除第${version.versionNumber}版并进回收站，可撤销；其余${remaining.length}版和当前版都不受影响`,
         };
       });
+    },
+  }),
+
+  createNodeFromVersionParams: defineAction({
+    description:
+      "按此参数新建节点： recreates a same-kind image/video node beside the source from one result version's 生成参数记录 snapshot — body, meta (orientation/duration/dialogue/sound/prohibitions/opening/ending/split scope/one-take), model selection and seam restored, still-existing prompt sources, 人物档案， direct references and the previous segment reconnected in the recorded order and roles so the next generation assembles the same way. Deleted references/profiles/previous segment/preset are skipped and reported in skipped (a deleted prompt source is restored as a copy of its snapshot text); prompt/profile/reference/preset pieces changed since generation are reconnected as they are now and named in warnings. The new node is a draft with no result and never auto-generates. Versions without a snapshot (uploads, stitch exports, pre-recording versions) are refused with the reason.",
+    request: z.object({
+      nodeId: z.number().int(),
+      versionId: z.number().int(),
+    }),
+    response: z.object({
+      id: z.number(),
+      title: z.string(),
+      message: z.string(),
+      skipped: z.array(z.string()),
+      warnings: z.array(z.string()),
+      restored: z.object({
+        promptSources: z.number(),
+        characters: z.number(),
+        directReferences: z.number(),
+        prevSegment: z.boolean(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      const rows = await versionsOf(ctx, args.nodeId);
+      const version = rows.find((v) => v.id === args.versionId);
+      if (!version) throw new Error("这一版不存在，可能已被删除");
+      return createNodeFromGenerationParams(ctx, node, version);
+    },
+  }),
+
+  checkConsistency: defineAction({
+    description:
+      "手动一致性检查 (manual only — runs solely when the user clicks 「检查一致性」; generation, panel open and refresh never trigger it, so no model quota is spent unasked): judges an image/video node's CURRENT result version against its linked 人物档案 and 锁脸/锁服装/锁背景 references (effective order, at most two pictures per item) with the built-in vision model. The client supplies the picture bytes (result picture, or a video's first/middle/last frames, plus the reference pictures in the server's selection order — validated before any model call). Returns per-item verdicts （脸/服装/背景/禁止项： 一致/轻微漂移/明显不一致， or 无参考，未检查 when that item has no reference) and stores them on the judged version for version history and the card chip; a regenerated version starts unchecked. Only reports — never regenerates or edits the picture. A failed check writes no verdict and can be retried.",
+    request: z.object({
+      nodeId: z.number().int(),
+      resultImages: z
+        .array(
+          z.object({
+            dataBase64: z.string().min(1).max(8_000_000),
+            mimeType: z.enum(["image/jpeg", "image/png"]),
+            label: z.string().max(40),
+          }),
+        )
+        .min(1)
+        .max(3),
+      referenceImages: z
+        .array(
+          z.object({
+            nodeId: z.number().int(),
+            dataBase64: z.string().min(1).max(8_000_000),
+            mimeType: z.enum(["image/jpeg", "image/png"]),
+          }),
+        )
+        .max(6),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      versionNumber: z.number().nullable(),
+      check: consistencyCheckOut.nullable(),
+    }),
+    async handler(ctx, args) {
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "image" && node.kind !== "video") {
+        throw new Error("只有图片或视频段节点能检查一致性");
+      }
+      if (node.status === "generating") {
+        throw new Error("正在生成中，等新结果保存后再检查，避免查到旧版");
+      }
+      const versions = await versionsOf(ctx, node.id);
+      const current = versions.find((v) => v.id === node.currentVersionId);
+      if (!current || !node.blobKey) {
+        throw new Error("还没有生成结果，先生成一版再检查一致性");
+      }
+      const isVideo = node.kind === "video";
+      if (isVideo && !current.contentType?.startsWith("video/")) {
+        throw new Error("当前版不是视频文件，抽不了帧检查；换一版视频结果再检查");
+      }
+      if (!isVideo && !current.contentType?.startsWith("image/")) {
+        throw new Error("当前版不是图片文件，检查不了；换一版图片结果再检查");
+      }
+      if (args.resultImages.length !== (isVideo ? 3 : 1)) {
+        throw new Error(
+          isVideo
+            ? "视频检查需要首/中/尾3帧，帧没带全，刷新画布后再点「检查一致性」"
+            : "结果图没带上，刷新画布后再点「检查一致性」",
+        );
+      }
+      const plan = consistencyPlan(await effectiveRefs(ctx, node.id));
+      if (plan.blockedReason) throw new Error(plan.blockedReason);
+      const expectedIds = plan.refs.map(({ ref }) => ref.node.id);
+      const suppliedIds = args.referenceImages.map((r) => r.nodeId);
+      if (
+        expectedIds.length !== suppliedIds.length ||
+        expectedIds.some((id, i) => suppliedIds[i] !== id)
+      ) {
+        throw new Error(
+          "参考图没有带全（或顺序对不上），还没有调用模型。刷新画布后重新点「检查一致性」",
+        );
+      }
+
+      const resultLabels = args.resultImages.map((r) => r.label || "结果图");
+      const refLabels = plan.refs.map(
+        ({ ref }) =>
+          `${refRole(ref)}参考「${ref.node.title || "参考图"}」${
+            ref.source === "character" && ref.character
+              ? `（来自人物档案「${characterName(ref.character)}」）`
+              : "（直连）"
+          }`,
+      );
+      const imageList = [
+        ...resultLabels.map(
+          (label, i) =>
+            `第${i + 1}张：待检查的${isVideo ? `视频${label}` : "结果图"}`,
+        ),
+        ...refLabels.map(
+          (label, i) => `第${resultLabels.length + i + 1}张：${label}`,
+        ),
+      ];
+      const itemLines = CONSISTENCY_ITEMS.map(({ key, label }) => {
+        if (!plan.checkable[key]) {
+          return `- ${key}（${label}）：无参考，未检查（status 填 unchecked，note 填「无参考，未检查」）`;
+        }
+        if (key === "face")
+          return "- face（脸）：结果里的人与锁脸参考是不是同一张脸——脸型、眼距、眉形、鼻梁、嘴唇、下颌线、肤色、发型逐项看；角度/表情/光线不同不算漂移，五官比例或发型明显变了才算";
+        if (key === "outfit")
+          return "- outfit（服装）：结果里的服装与锁服装参考（或档案固定服装文字）的款式、颜色、长短袖、裙长/裤长是否一致";
+        if (key === "background")
+          return "- background（背景）：结果的场景与锁背景参考是否同一场景，标志性元素有没有缺失、或串入参考里没有的场景元素；机位不同不算不一致";
+        return "- prohibitions（禁止项）：结果有没有违反档案禁止项（如瘦脸、放大眼睛、无字幕水印），逐条核对";
+      });
+      const profileText = plan.profileTexts
+        .map((p) => `人物档案「${p.name}」：\n${p.lines.join("\n")}`)
+        .join("\n\n");
+      const prompt = [
+        `检查一张${isVideo ? "视频（首/中/尾3帧）" : "图片"}生成结果与参考图的一致性。随附图片顺序：`,
+        imageList.join("\n"),
+        profileText ? `档案文字规则：\n${profileText}` : "",
+        "逐项判断，每项给 status 和一句具体说明（note 说清哪里一致或哪里变了；视频指出是哪一帧）：",
+        itemLines.join("\n"),
+        "status 取值：consistent=一致；minor=轻微漂移（能看出是同一人/同一服装/同一场景，但细节有变化）；major=明显不一致（换了人、换了服装、场景串了或违反禁止项）；unchecked=看不清无法判断（note 说明原因）。",
+        "只根据随附图片和上面的文字规则判断，不要猜测人物身份或姓名；看不清就填 unchecked，不要编造。summary 用一句话概括整体结论。",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const images = [
+        ...args.resultImages.map((r, i) => ({
+          dataBase64: r.dataBase64,
+          mimeType: r.mimeType,
+          caption: `待检查的${isVideo ? `视频${resultLabels[i]}` : "结果图"}`,
+        })),
+        ...args.referenceImages.map((r, i) => ({
+          dataBase64: r.dataBase64,
+          mimeType: r.mimeType,
+          caption: refLabels[i] ?? "参考图",
+        })),
+      ];
+
+      let judged: z.infer<typeof inferenceConsistencySchema>;
+      try {
+        judged = await ctx.inference.complete(prompt, {
+          schema: inferenceConsistencySchema,
+          system:
+            "你是一位严格的一致性检查员，专门核对生成图片/视频帧与定妆照、服装图、背景图等参考图是否一致。你只按随附图片和文字规则逐项判断：同一张脸看五官比例与发型，服装看款式颜色长短，背景看场景元素，禁止项逐条核对。角度、表情、光线、机位差异不算漂移；看不清就说无法判断，绝不编造。",
+          images,
+          timeout_secs: 240,
+        });
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : "视觉模型没有返回结果";
+        return {
+          ok: false,
+          error: `一致性检查没成功：${detail.slice(0, 400)}。没有写入任何结论，可以再点一次重试。`,
+          versionNumber: current.versionNumber,
+          check: null,
+        };
+      }
+
+      // The server, not the model, decides which items had a reference:
+      // an item without one is forced back to 无参考，未检查 even if
+      // the model offered a verdict, and a missing checkable item is a
+      // failed check (no verdict written) rather than a silent gap.
+      const byKey = new Map(judged.items.map((item) => [item.key, item]));
+      const items: ConsistencyCheck["items"] = [];
+      for (const { key, label } of CONSISTENCY_ITEMS) {
+        if (!plan.checkable[key]) {
+          items.push({ key, label, status: "unchecked", note: "无参考，未检查" });
+          continue;
+        }
+        const item = byKey.get(key);
+        if (!item) {
+          return {
+            ok: false,
+            error: `一致性检查没成功：模型没有给出「${label}」这一项的结论。没有写入任何结论，可以再点一次重试。`,
+            versionNumber: current.versionNumber,
+            check: null,
+          };
+        }
+        items.push({
+          key,
+          label,
+          status: item.status,
+          note: item.note.trim().slice(0, 400) || "（模型没有给出说明）",
+        });
+      }
+      const rank = { consistent: 0, minor: 1, major: 2 } as const;
+      const checked = items.filter((i) => i.status !== "unchecked");
+      const overall: ConsistencyCheck["overall"] =
+        checked.length === 0
+          ? "unchecked"
+          : checked.reduce(
+              (worst, i) =>
+                rank[i.status as keyof typeof rank] >
+                rank[worst as keyof typeof rank]
+                  ? i.status
+                  : worst,
+              "consistent" as ConsistencyCheck["overall"],
+            );
+      const checkedAt = new Date();
+      const check: ConsistencyCheck = {
+        overall,
+        summary: judged.summary.trim().slice(0, 400),
+        items,
+        checkedAgainst: plan.checkedAgainst,
+        skipped: plan.skipped,
+        frameCount: args.resultImages.length,
+        checkedAt: checkedAt.toISOString(),
+      };
+      const { checkedAt: _at, ...stored } = check;
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.nodeResultVersions)
+        .set({
+          consistencyCheck: JSON.stringify(stored),
+          consistencyCheckedAt: checkedAt,
+        })
+        .where(eq(schema.nodeResultVersions.id, current.id));
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      return { ok: true, error: null, versionNumber: current.versionNumber, check };
     },
   }),
 
@@ -8109,6 +10419,12 @@ export const Actions = {
           await insertEdge(ctx, r.node.id, inserted.id, "提示词");
           continue;
         }
+        // 人物档案 carries as a link, so the next segment injects the
+        // same live profile (edits to the profile reach both segments).
+        if (r.node.kind === "character") {
+          await insertEdge(ctx, r.node.id, inserted.id, "人物档案");
+          continue;
+        }
         if (r.node.kind !== "reference" && r.node.kind !== "image") continue;
         const role = refRole(r);
         if (role === "首帧" || role === "尾帧") continue;
@@ -8342,11 +10658,19 @@ export const Actions = {
           createdIds.push(inserted.id);
         }
         // Reference links in original order and roles; first/tail-frame
-        // references belong to the first segment only. The original
-        // prompt node is deliberately not linked: each segment prompt is
-        // already standalone.
+        // references belong to the first segment only. 人物档案 links
+        // carry to every segment (the profile stays live: editing it
+        // reaches all segments), and only direct references are copied
+        // as direct links — profile pictures arrive through the profile,
+        // never duplicated as direct links. The original prompt node is
+        // deliberately not linked: each segment prompt is already
+        // standalone.
         for (const [i, segId] of createdIds.entries()) {
+          for (const profile of source.profiles) {
+            await insertEdge(ctx, profile.node.id, segId, "人物档案");
+          }
           for (const r of source.mediaRefs) {
+            if (r.source !== "direct") continue;
             // First/tail-frame refs belong to the opening segment only.
             // In a one-take chain that itself continues a previous
             // segment, the opening segment's 图1 is that segment's tail

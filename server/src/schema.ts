@@ -15,7 +15,7 @@ export const nodes = sqliteTable("nodes", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   canvasId: integer("canvas_id").notNull().default(1),
   kind: text("kind", {
-    enum: ["prompt", "reference", "image", "video", "note", "frame"],
+    enum: ["prompt", "reference", "image", "video", "note", "frame", "character"],
   }).notNull(),
   title: text("title").notNull().default(""),
   body: text("body").notNull().default(""),
@@ -41,6 +41,14 @@ export const nodes = sqliteTable("nodes", {
    */
   currentVersionId: integer("current_version_id"),
   resultVersionSeq: integer("result_version_seq").notNull().default(0),
+  /**
+   * 生成参数快照 captured when a background generation starts （自带图生图/
+   * 视频/队列/一镜到底）, held here until completeGeneration saves the
+   * result version — so edits made while generating cannot rewrite what
+   * was actually sent. Cleared on completion/failure; never returned to
+   * the client as node state.
+   */
+  pendingGenerationParams: text("pending_generation_params"),
   meta: text("meta").notNull().default("{}"),
   /**
    * Soft deletion （删除撤销/回收站）: a deleted node keeps its row, media,
@@ -259,6 +267,26 @@ export const nodeResultVersions = sqliteTable("node_result_versions", {
     enum: ["text", "image", "video", "upload", "existing", "stitch"],
   }).notNull(),
   modelName: text("model_name").notNull().default(""),
+  /**
+   * 手动一致性检查结论 (JSON: overall + per-item face/outfit/background/
+   * prohibitions verdicts), written only when the user clicks
+   * 「检查一致性」 on the node — never automatically on generation.
+   * Lives on the version it judged, so a regenerated version starts
+   * unchecked and restoring an old version brings its verdict back.
+   */
+  consistencyCheck: text("consistency_check"),
+  consistencyCheckedAt: integer("consistency_checked_at", {
+    mode: "timestamp_ms",
+  }),
+  /**
+   * 每版生成参数记录 (JSON snapshot captured at generation start: exact
+   * final prompt, method, model, orientation/duration, seam, prompt
+   * sources, linked 人物档案， and the reference list in effective order
+   * with roles/sources/sent marking). Null for uploads, stitch exports
+   * and versions generated before this recording existed — those read
+   * as 上传/拼接无生成参数 or 无参数记录， never reconstructed.
+   */
+  generationParams: text("generation_params"),
   /** Soft deletion: the version's media is kept until trash purge. */
   deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
   deletionRecordId: integer("deletion_record_id"),

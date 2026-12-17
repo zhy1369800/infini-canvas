@@ -71,6 +71,20 @@
       "when": 1797423801930,
       "tag": "0010_one_take_queue",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797502499553,
+      "tag": "0011_version_consistency_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797508622167,
+      "tag": "0012_generation_params_per_version",
+      "breakpoints": true
     }
   ]
 }
