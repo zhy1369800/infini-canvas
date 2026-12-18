@@ -1600,9 +1600,30 @@ async function captureFrameAt(
  * segments never fight each other). Playback then runs from memory:
  * no mid-play buffering, instant seeking, smooth fullscreen. If the
  * download fails (or the file is too large to cache whole), playback
- * falls back to direct
- * streaming. Player identity is node+version at the call sites, never
- * the URL, so the 8s canvas poll can never remount a playing video.
+ * falls back to direct streaming. Player identity is node+version at
+ * the call sites, never the URL, so the 8s canvas poll can never
+ * remount a playing video.
+ *
+ * First play of a not-yet-cached file (a just-generated segment sits
+ * at the tail of the background queue) must not stream in parallel
+ * with the background download of the same file — that double download
+ * is what made new videos stutter on first play. Pressing play instead
+ * promotes the file to the front, preempts whatever background
+ * download is in flight (it re-queues right behind), holds playback
+ * with a small 缓存中 progress badge, and auto-starts from the local
+ * copy the moment it lands. The hold is hard-capped and the badge
+ * offers 直接播 / 取消， so a bad network can never trap playback.
+ *
+ * A download must never freeze the queue: if no bytes arrive for
+ * VIDEO_FETCH_STALL_MS (network stall, iOS suspending the page), the
+ * attempt is aborted and retried with a Range resume from the bytes
+ * already held, up to VIDEO_FETCH_MAX_ATTEMPTS; only then does the
+ * file fall back to streaming (and it may retry in the background
+ * after a cooldown). Completed files are also kept in a persistent
+ * on-device cache (Cache Storage, else IndexedDB) keyed by the media
+ * URL's path, so reopening the canvas plays from disk instead of
+ * re-downloading every segment. Persistence is best-effort: any
+ * failure there just means the in-memory behavior above.
  */
 type VideoCacheStatus = "idle" | "queued" | "loading" | "ready" | "failed" | "direct";
 type VideoCacheSnapshot = {
@@ -1610,26 +1631,66 @@ type VideoCacheSnapshot = {
   objectUrl: string | null;
   /** 0..1 while loading, null when the size is unknown. */
   progress: number | null;
+  /** A stalled/failed attempt is being retried (progress is kept). */
+  retrying: boolean;
 };
 type VideoCacheEntry = {
   snapshot: VideoCacheSnapshot;
+  /** The downloaded file itself, kept so a download click can save it
+   * under its real filename without fetching the media URL again. */
+  blob: Blob | null;
   listeners: Set<() => void>;
   lastUsed: number;
+  /** Bytes held from an interrupted attempt, resumed via Range. */
+  partial: {
+    chunks: Uint8Array[];
+    received: number;
+    total: number;
+    contentType: string;
+  } | null;
+  failedAt: number;
+  /** Persistent-cache lookup in flight; enqueue calls merge into it. */
+  hydrating: boolean;
+  pendingPriority: "normal" | "front" | "now" | null;
 };
 
 const videoCache = new Map<string, VideoCacheEntry>();
 const videoFetchQueue: string[] = [];
 let videoFetchActive = false;
+let videoFetchActiveUrl: string | null = null;
+let videoFetchAbort: AbortController | null = null;
+/** Why the in-flight attempt was aborted: a play press preempting it
+ * (re-queue quietly) vs the stall watchdog (retry with resume). */
+let videoFetchAbortReason: "preempt" | "stall" | null = null;
+let videoFetchLastProgressAt = 0;
+/** Monotonic token for "the user most recently asked to play this":
+ * a player held waiting for its cache only auto-starts if its request
+ * is still the latest, so moving on to another video never gets
+ * hijacked when an earlier file finishes downloading. */
+let latestPlayIntent = 0;
 const MAX_CACHED_VIDEOS = 10;
 const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+/** No bytes for this long = the attempt is frozen; abort and resume. */
+const VIDEO_FETCH_STALL_MS = 12_000;
+const VIDEO_FETCH_MAX_ATTEMPTS = 4;
+/** A failed file may be background-retried after this long. */
+const VIDEO_FETCH_FAILED_COOLDOWN_MS = 60_000;
+/** Persistent on-device cache: keep at most this many whole files. */
+const PERSIST_MAX_ENTRIES = 16;
+const PERSIST_HYDRATE_TIMEOUT_MS = 3_000;
 
 function videoCacheEntry(url: string): VideoCacheEntry {
   let entry = videoCache.get(url);
   if (!entry) {
     entry = {
-      snapshot: { status: "idle", objectUrl: null, progress: null },
+      snapshot: { status: "idle", objectUrl: null, progress: null, retrying: false },
+      blob: null,
       listeners: new Set(),
       lastUsed: Date.now(),
+      partial: null,
+      failedAt: 0,
+      hydrating: false,
+      pendingPriority: null,
     };
     videoCache.set(url, entry);
   }
@@ -1648,22 +1709,271 @@ function cachedVideoObjectUrl(url: string): string | null {
   return videoCache.get(url)?.snapshot.objectUrl ?? null;
 }
 
-function enqueueVideoFetch(url: string, priority = false) {
+/**
+ * ── Persistent on-device video cache ──────────────────────────────────
+ * Keyed by origin+path: the media URL's path encodes the stored file,
+ * while any signature/expiry lives in the query and may rotate between
+ * sessions. Cache Storage first, IndexedDB (ArrayBuffer, not Blob, for
+ * older Safari) as fallback; every operation is best-effort.
+ */
+const PERSIST_CACHE_NAME = "infini-canvas-videos-v1";
+
+function persistentVideoKey(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return url;
+  }
+}
+
+type PersistedVideoRecord = {
+  key: string;
+  data: ArrayBuffer;
+  type: string;
+  at: number;
+};
+
+let videoIdbPromise: Promise<IDBDatabase> | null = null;
+function openVideoIdb(): Promise<IDBDatabase> {
+  if (!videoIdbPromise) {
+    videoIdbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open("infini-canvas-videos", 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore("videos", { keyPath: "key" });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error("indexedDB open failed"));
+      request.onblocked = () => reject(new Error("indexedDB blocked"));
+    });
+  }
+  return videoIdbPromise;
+}
+
+function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("indexedDB request failed"));
+  });
+}
+
+async function persistentVideoGet(key: string): Promise<Blob | null> {
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(PERSIST_CACHE_NAME);
+      const hit = await cache.match(key);
+      if (hit) return await hit.blob();
+    } catch {
+      // Fall through to IndexedDB.
+    }
+  }
+  try {
+    const db = await openVideoIdb();
+    const record = await idbRequest<PersistedVideoRecord | undefined>(
+      db.transaction("videos", "readonly").objectStore("videos").get(key),
+    );
+    if (record && record.data.byteLength > 0) {
+      return new Blob([record.data], { type: record.type || "video/mp4" });
+    }
+  } catch {
+    // No persistent cache in this environment; memory-only it is.
+  }
+  return null;
+}
+
+async function persistentVideoPut(key: string, blob: Blob): Promise<void> {
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(PERSIST_CACHE_NAME);
+      // Delete first so re-putting refreshes eviction order.
+      await cache.delete(key).catch(() => false);
+      await cache.put(
+        key,
+        new Response(blob, {
+          headers: { "content-type": blob.type || "video/mp4" },
+        }),
+      );
+      const keys = await cache.keys();
+      for (const stale of keys.slice(0, Math.max(0, keys.length - PERSIST_MAX_ENTRIES))) {
+        await cache.delete(stale).catch(() => false);
+      }
+      return;
+    } catch {
+      // Quota or unavailable: try IndexedDB below.
+    }
+  }
+  try {
+    const db = await openVideoIdb();
+    const record: PersistedVideoRecord = {
+      key,
+      data: await blob.arrayBuffer(),
+      type: blob.type || "video/mp4",
+      at: Date.now(),
+    };
+    await idbRequest(
+      db.transaction("videos", "readwrite").objectStore("videos").put(record),
+    );
+    // Prune oldest beyond the cap (cursor: one record in memory at a time).
+    const metas: { key: string; at: number }[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const cursorRequest = db
+        .transaction("videos", "readonly")
+        .objectStore("videos")
+        .openCursor();
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const value = cursor.value as PersistedVideoRecord;
+        metas.push({ key: value.key, at: value.at });
+        cursor.continue();
+      };
+      cursorRequest.onerror = () =>
+        reject(cursorRequest.error ?? new Error("indexedDB cursor failed"));
+    });
+    metas.sort((a, b) => a.at - b.at);
+    const excess = metas.slice(0, Math.max(0, metas.length - PERSIST_MAX_ENTRIES));
+    if (excess.length > 0) {
+      const store = db.transaction("videos", "readwrite").objectStore("videos");
+      await Promise.all(excess.map((meta) => idbRequest(store.delete(meta.key))));
+    }
+  } catch {
+    // Best-effort only.
+  }
+}
+
+/** Look in the persistent cache before queueing a network download, so
+ * reopening the canvas plays from disk. Bounded by a timeout: a hung
+ * store must never delay (or block) the download path. */
+async function hydrateVideoFromPersistentCache(url: string): Promise<boolean> {
+  const blob = await Promise.race([
+    persistentVideoGet(persistentVideoKey(url)),
+    new Promise<null>((resolve) =>
+      window.setTimeout(() => resolve(null), PERSIST_HYDRATE_TIMEOUT_MS),
+    ),
+  ]).catch(() => null);
+  if (!blob || blob.size === 0 || blob.size > MAX_CACHE_BYTES) return false;
+  const entry = videoCacheEntry(url);
+  if (entry.snapshot.status === "ready") return true;
+  entry.blob = blob;
+  entry.partial = null;
+  setVideoCacheSnapshot(url, {
+    status: "ready",
+    objectUrl: URL.createObjectURL(blob),
+    progress: 1,
+    retrying: false,
+  });
+  evictVideoCache(url);
+  return true;
+}
+
+function preemptActiveVideoFetch() {
+  videoFetchAbortReason = "preempt";
+  videoFetchAbort?.abort();
+}
+
+function abortActiveVideoFetchAsStalled() {
+  if (!videoFetchActive) return;
+  videoFetchAbortReason = "stall";
+  videoFetchAbort?.abort();
+}
+
+// Returning to the foreground after iOS suspended the page: if the
+// in-flight download has made no progress for a while it is frozen —
+// abort it so the retry/resume path takes over immediately instead of
+// waiting for a throttled timer, and make sure the queue is pumping.
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (
+      videoFetchActive &&
+      Date.now() - videoFetchLastProgressAt > VIDEO_FETCH_STALL_MS
+    ) {
+      abortActiveVideoFetchAsStalled();
+    }
+    pumpVideoFetchQueue();
+  });
+}
+
+/**
+ * Queue a background download. "normal" waits its turn (visible cards
+ * on open, in canvas order); "front" jumps the queue but lets the
+ * in-flight download finish (prefetching the next 连播 segment);
+ * "now" is an explicit play press: front of the queue AND the
+ * in-flight background download is aborted to give this file the
+ * whole pipe (the aborted file re-queues right behind it, keeping
+ * its partial bytes for a Range resume).
+ */
+function enqueueVideoFetch(
+  url: string,
+  priority: "normal" | "front" | "now" = "normal",
+) {
+  if (!url) return;
+  const entry = videoCacheEntry(url);
+  const { status } = entry.snapshot;
+  if (status === "ready" || status === "direct" || status === "loading") {
+    return;
+  }
+  if (status === "queued") {
+    queueVideoFetch(url, priority);
+    return;
+  }
+  if (status === "failed") {
+    // Streaming is the fallback meanwhile; background-retry later.
+    if (Date.now() - entry.failedAt < VIDEO_FETCH_FAILED_COOLDOWN_MS) return;
+    queueVideoFetch(url, priority);
+    return;
+  }
+  // idle: check the persistent on-device cache first (disk beats the
+  // network queue); merge concurrent enqueue calls into one lookup,
+  // remembering the strongest priority in case it misses.
+  if (entry.hydrating) {
+    if (
+      priority === "now" ||
+      (priority === "front" && entry.pendingPriority === "normal")
+    ) {
+      entry.pendingPriority = priority;
+    }
+    return;
+  }
+  entry.hydrating = true;
+  entry.pendingPriority = priority;
+  setVideoCacheSnapshot(url, { status: "queued", retrying: false });
+  void hydrateVideoFromPersistentCache(url).then((hit) => {
+    entry.hydrating = false;
+    const pending = entry.pendingPriority ?? "normal";
+    entry.pendingPriority = null;
+    if (!hit && entry.snapshot.status !== "ready") {
+      queueVideoFetch(url, pending);
+    }
+  });
+}
+
+function queueVideoFetch(url: string, priority: "normal" | "front" | "now") {
   const { status } = videoCacheEntry(url).snapshot;
-  if (status === "ready" || status === "failed" || status === "direct" || status === "loading") {
+  if (status === "ready" || status === "direct" || status === "loading") {
     return;
   }
   const queuedAt = videoFetchQueue.indexOf(url);
   if (queuedAt >= 0) {
-    if (priority && queuedAt > 0) {
+    if (priority !== "normal" && queuedAt > 0) {
       videoFetchQueue.splice(queuedAt, 1);
       videoFetchQueue.unshift(url);
     }
-    return;
+  } else {
+    if (priority !== "normal") videoFetchQueue.unshift(url);
+    else videoFetchQueue.push(url);
   }
-  if (priority) videoFetchQueue.unshift(url);
-  else videoFetchQueue.push(url);
-  setVideoCacheSnapshot(url, { status: "queued" });
+  setVideoCacheSnapshot(url, { status: "queued", retrying: false });
+  if (
+    priority === "now" &&
+    videoFetchActiveUrl != null &&
+    videoFetchActiveUrl !== url
+  ) {
+    preemptActiveVideoFetch();
+  }
   pumpVideoFetchQueue();
 }
 
@@ -1672,59 +1982,211 @@ function pumpVideoFetchQueue() {
   const url = videoFetchQueue.shift();
   if (!url) return;
   videoFetchActive = true;
+  videoFetchActiveUrl = url;
   void loadVideoIntoCache(url).finally(() => {
     videoFetchActive = false;
+    videoFetchActiveUrl = null;
+    videoFetchAbort = null;
+    videoFetchAbortReason = null;
     pumpVideoFetchQueue();
   });
 }
 
+/** Backoff sleep that a preempt (or the stall watchdog) can cut short. */
+function sleepBeforeVideoRetry(ms: number): Promise<void> {
+  const controller = new AbortController();
+  videoFetchAbort = controller;
+  videoFetchAbortReason = null;
+  videoFetchLastProgressAt = Date.now();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(resolve, ms);
+    controller.signal.addEventListener(
+      "abort",
+      () => {
+        window.clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+}
+
+function finishVideoCacheLoad(url: string, blob: Blob) {
+  const entry = videoCacheEntry(url);
+  entry.partial = null;
+  entry.blob = blob;
+  setVideoCacheSnapshot(url, {
+    status: "ready",
+    objectUrl: URL.createObjectURL(blob),
+    progress: 1,
+    retrying: false,
+  });
+  void persistentVideoPut(persistentVideoKey(url), blob);
+  evictVideoCache(url);
+}
+
 async function loadVideoIntoCache(url: string) {
-  setVideoCacheSnapshot(url, { status: "loading", progress: null });
-  try {
-    const res = await fetch(url);
-    if (!res.ok || !res.body) throw new Error(`video fetch ${res.status}`);
-    const total = Number(res.headers.get("content-length")) || 0;
-    if (total > MAX_CACHE_BYTES) {
-      // Too large to hold whole (long stitch exports): stream directly.
-      await res.body.cancel().catch(() => {});
-      setVideoCacheSnapshot(url, { status: "direct", progress: null });
-      return;
+  const entry = videoCacheEntry(url);
+  setVideoCacheSnapshot(url, {
+    status: "loading",
+    retrying: false,
+    progress:
+      entry.partial && entry.partial.total > 0
+        ? Math.min(1, entry.partial.received / entry.partial.total)
+        : entry.snapshot.progress,
+  });
+  videoFetchLastProgressAt = Date.now();
+  // Stall watchdog: a frozen attempt (dead network, suspended page)
+  // must not block the whole queue behind it forever.
+  const watchdog = window.setInterval(() => {
+    if (Date.now() - videoFetchLastProgressAt > VIDEO_FETCH_STALL_MS) {
+      abortActiveVideoFetchAsStalled();
     }
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    let lastReported = -1;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        received += value.byteLength;
-        if (total > 0) {
-          const progress = Math.min(1, received / total);
-          if (progress - lastReported >= 0.01) {
-            lastReported = progress;
-            setVideoCacheSnapshot(url, { progress });
+  }, 2_000);
+  try {
+    for (let attempt = 1; attempt <= VIDEO_FETCH_MAX_ATTEMPTS; attempt++) {
+      const controller = new AbortController();
+      videoFetchAbort = controller;
+      videoFetchAbortReason = null;
+      videoFetchLastProgressAt = Date.now();
+      try {
+        const partial = entry.partial;
+        const res = await fetch(url, {
+          signal: controller.signal,
+          headers:
+            partial && partial.received > 0
+              ? { Range: `bytes=${partial.received}-` }
+              : undefined,
+        });
+        if (res.status === 416 && partial) {
+          if (partial.total > 0 && partial.received >= partial.total) {
+            // We already hold the whole file.
+            finishVideoCacheLoad(
+              url,
+              new Blob(partial.chunks as BlobPart[], {
+                type: partial.contentType || "video/mp4",
+              }),
+            );
+            return;
           }
+          // Range not satisfiable and the partial is not the whole
+          // file: drop it and retry from scratch.
+          entry.partial = null;
+          throw new Error("video fetch 416");
+        }
+        if (!res.ok || !res.body) throw new Error(`video fetch ${res.status}`);
+        const resumed =
+          res.status === 206 && partial != null && partial.received > 0;
+        let total = 0;
+        if (resumed && partial) {
+          const rangeTotal = Number(
+            res.headers.get("content-range")?.split("/")[1],
+          );
+          total =
+            rangeTotal ||
+            partial.total ||
+            partial.received + (Number(res.headers.get("content-length")) || 0);
+        } else {
+          // Fresh download (or the server ignored Range and sent the
+          // whole file): start over from byte 0.
+          total = Number(res.headers.get("content-length")) || 0;
+        }
+        if (total > MAX_CACHE_BYTES) {
+          // Too large to hold whole (long stitch exports): stream directly.
+          await res.body.cancel().catch(() => {});
+          entry.partial = null;
+          setVideoCacheSnapshot(url, {
+            status: "direct",
+            progress: null,
+            retrying: false,
+          });
+          return;
+        }
+        const chunks: Uint8Array[] =
+          resumed && partial ? partial.chunks : [];
+        let received = resumed && partial ? partial.received : 0;
+        const contentType =
+          res.headers.get("content-type") ||
+          partial?.contentType ||
+          "video/mp4";
+        entry.partial = { chunks, received, total, contentType };
+        const reader = res.body.getReader();
+        let lastReported = total > 0 ? received / total : -1;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            received += value.byteLength;
+            entry.partial.received = received;
+            videoFetchLastProgressAt = Date.now();
+            if (received > MAX_CACHE_BYTES) {
+              await reader.cancel().catch(() => {});
+              entry.partial = null;
+              setVideoCacheSnapshot(url, {
+                status: "direct",
+                progress: null,
+                retrying: false,
+              });
+              return;
+            }
+            if (total > 0) {
+              const progress = Math.min(1, received / total);
+              if (progress - lastReported >= 0.01) {
+                lastReported = progress;
+                setVideoCacheSnapshot(url, { progress });
+              }
+            }
+          }
+        }
+        if (total > 0 && received < total) {
+          // Truncated body: retry resumes from the bytes held.
+          throw new Error("video fetch truncated");
+        }
+        finishVideoCacheLoad(
+          url,
+          new Blob(chunks as BlobPart[], { type: contentType }),
+        );
+        return;
+      } catch {
+        if (videoFetchAbortReason === "preempt") {
+          // Preempted by a play press on another video: not a failure.
+          // Re-queue right behind the wanted file (queue head), keeping
+          // partial bytes so the restart resumes instead of restarting.
+          if (!videoFetchQueue.includes(url)) {
+            videoFetchQueue.splice(Math.min(1, videoFetchQueue.length), 0, url);
+          }
+          setVideoCacheSnapshot(url, { status: "queued", retrying: false });
+          return;
+        }
+        if (attempt >= VIDEO_FETCH_MAX_ATTEMPTS) break;
+        // Stall or network error: keep the partial bytes and retry
+        // with a short backoff; progress stays where it was.
+        setVideoCacheSnapshot(url, { status: "loading", retrying: true });
+        await sleepBeforeVideoRetry(Math.min(4_000, 1_000 * attempt));
+        if (videoFetchAbortReason === "preempt") {
+          if (!videoFetchQueue.includes(url)) {
+            videoFetchQueue.splice(Math.min(1, videoFetchQueue.length), 0, url);
+          }
+          setVideoCacheSnapshot(url, { status: "queued", retrying: false });
+          return;
         }
       }
     }
-    const blob = new Blob(chunks as BlobPart[], {
-      type: res.headers.get("content-type") || "video/mp4",
-    });
+    entry.failedAt = Date.now();
     setVideoCacheSnapshot(url, {
-      status: "ready",
-      objectUrl: URL.createObjectURL(blob),
-      progress: 1,
+      status: "failed",
+      progress: null,
+      retrying: false,
     });
-    evictVideoCache(url);
-  } catch {
-    setVideoCacheSnapshot(url, { status: "failed", progress: null });
+  } finally {
+    window.clearInterval(watchdog);
   }
 }
 
 /** Keep at most MAX_CACHED_VIDEOS files in memory; never evict one a
- * mounted player is subscribed to. */
+ * mounted player is subscribed to. Evicted files stay in the
+ * persistent cache and rehydrate from disk on next use. */
 function evictVideoCache(keepUrl: string) {
   const ready = [...videoCache.entries()]
     .filter(([, e]) => e.snapshot.status === "ready")
@@ -1734,6 +2196,7 @@ function evictVideoCache(keepUrl: string) {
     if (excess <= 0) break;
     if (url === keepUrl || entry.listeners.size > 0) continue;
     if (entry.snapshot.objectUrl) URL.revokeObjectURL(entry.snapshot.objectUrl);
+    entry.blob = null;
     videoCache.delete(url);
     excess -= 1;
   }
@@ -1753,6 +2216,175 @@ function useCachedVideo(url: string): VideoCacheSnapshot {
     };
   }, [url]);
   return snapshot;
+}
+
+/**
+ * ── Saving a media file under its real filename ─────────────────────
+ * A plain <a href={mediaUrl} download={fileName}> does not survive iOS:
+ * the media URL points at the platform blob gateway, and the phone
+ * ignores the download attribute there, saving the file under the
+ * URL's last path segment — an encoded storage path with no extension,
+ * which iOS then refuses to open as a video. So never link straight to
+ * the media URL for a download. Fetch the bytes (or reuse the playback
+ * cache's copy, which is already local), wrap them in a File carrying
+ * the intended name and MIME type, and save that: on iPhone/iPad via
+ * the share sheet （存储到"文件"/保存视频 keep the name and type), and
+ * everywhere else via a blob-URL anchor, where download= is honored.
+ */
+const DOWNLOAD_EXT_BY_TYPE: Record<string, string> = {
+  "video/mp4": "mp4",
+  "video/quicktime": "mov",
+  "video/webm": "webm",
+  "video/x-m4v": "m4v",
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+const DOWNLOAD_TYPE_BY_EXT: Record<string, string> = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  m4v: "video/x-m4v",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function ensureDownloadName(fileName: string, contentType?: string | null): string {
+  const clean =
+    fileName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim() || "视频";
+  if (/\.(mp4|mov|webm|m4v|png|jpe?g|webp|gif)$/i.test(clean)) return clean;
+  const ext =
+    (contentType ? DOWNLOAD_EXT_BY_TYPE[contentType] : undefined) ?? "mp4";
+  return `${clean}.${ext}`;
+}
+
+function isAppleTouchDevice(): boolean {
+  return (
+    /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+async function saveDownloadBlob(
+  blob: Blob,
+  fileName: string,
+  contentType?: string | null,
+): Promise<void> {
+  const name = ensureDownloadName(fileName, contentType ?? blob.type);
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  const mime =
+    contentType && contentType.includes("/")
+      ? contentType
+      : DOWNLOAD_TYPE_BY_EXT[ext] ??
+        (blob.type.includes("/") ? blob.type : "video/mp4");
+  const file = new File([blob], name, { type: mime });
+  if (
+    isAppleTouchDevice() &&
+    typeof navigator.canShare === "function" &&
+    navigator.canShare({ files: [file] })
+  ) {
+    try {
+      // Called synchronously from the click when the playback cache
+      // already holds the file, so the share sheet keeps the user's
+      // tap activation; a slow fetch can lose it, hence the fallback.
+      await navigator.share({ files: [file] });
+      return;
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      // Share refused (e.g. activation expired during the fetch):
+      // fall through to the blob-URL download below.
+    }
+  }
+  const objectUrl = URL.createObjectURL(file);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+}
+
+async function downloadMediaFile(
+  url: string,
+  fileName: string,
+  contentType?: string | null,
+): Promise<void> {
+  const cached = videoCache.get(url)?.blob ?? null;
+  if (cached) {
+    await saveDownloadBlob(cached, fileName, contentType);
+    return;
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`文件读取失败（${res.status}）`);
+  const blob = await res.blob();
+  await saveDownloadBlob(blob, fileName, contentType);
+}
+
+/** Every media download in the canvas goes through this button, so no
+ * surface can regress to a bare media-URL link that loses its filename
+ * on iOS. */
+function MediaDownloadButton({
+  url,
+  fileName,
+  contentType,
+  ariaLabel,
+  title,
+  className,
+  style,
+  onNotice,
+  onPointerDown,
+  children,
+}: {
+  url: string;
+  fileName: string;
+  contentType?: string | null;
+  ariaLabel: string;
+  title?: string;
+  className: string;
+  style?: React.CSSProperties;
+  onNotice: NoticeFn;
+  onPointerDown?: (e: ReactPointerEvent) => void;
+  children: React.ReactNode;
+}) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      aria-label={ariaLabel}
+      aria-busy={busy}
+      title={title}
+      disabled={busy}
+      onPointerDown={onPointerDown}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (busy) return;
+        setBusy(true);
+        void downloadMediaFile(url, fileName, contentType)
+          .catch((err: unknown) => {
+            onNotice(
+              `下载失败：${err instanceof Error ? err.message : "再试一次"}`,
+            );
+          })
+          .finally(() => setBusy(false));
+      }}
+      style={style}
+      className={`${className} disabled:opacity-70`}
+    >
+      {busy ? (
+        <>
+          <Loader2 size={14} className="shrink-0 animate-spin" />
+          <span className="truncate">下载中…</span>
+        </>
+      ) : (
+        children
+      )}
+    </button>
+  );
 }
 
 /** Every mounted player, so starting one pauses the rest: two segments
@@ -1796,7 +2428,14 @@ function SmoothVideo({
   const playbackRef = useRef({ time: 0, playing: false });
   const prevSrcRef = useRef(src);
   const prevPlayableRef = useRef<string | null>(null);
-
+  /** Play was pressed before the local copy was ready: playback is
+   * held (badge shows 缓存中 progress) and auto-starts on ready. */
+  const [waitingToPlay, setWaitingToPlay] = useState(false);
+  const playIntentRef = useRef(0);
+  const autoplayForRef = useRef<string | null>(null);
+  /** Set when a long wait falls back to streaming, so the play press
+   * that follows is not held again for the same file. */
+  const streamOverrideRef = useRef(false);
   const playableSrc = cache.objectUrl ?? src;
   const canPlayNow =
     cache.status === "ready" || cache.status === "failed" || cache.status === "direct";
@@ -1846,12 +2485,49 @@ function SmoothVideo({
     void video.play().catch(() => {});
   }, []);
 
-  // Chain autoplay: start as soon as playback is possible.
-  useEffect(() => {
-    if (autoPlay && canPlayNow) {
+  /**
+   * The user asked to play (native play press, or chain autoplay).
+   * If the local copy is not ready yet, do NOT stream in parallel
+   * with the background download of the same file — that double
+   * download is the first-play stutter. Promote this file to the
+   * front, preempt the in-flight background download, hold with a
+   * 缓存中 badge, and auto-start from memory when it lands (or stream
+   * if the download fails / the file is too large to cache).
+   */
+  const requestPlay = useCallback(() => {
+    playIntentRef.current = ++latestPlayIntent;
+    if (canPlayNow || streamOverrideRef.current) {
       startPlayback();
+      return;
     }
-  }, [autoPlay, canPlayNow, startPlayback]);
+    playbackRef.current.playing = true;
+    setWaitingToPlay(true);
+    enqueueVideoFetch(src, "now");
+  }, [canPlayNow, src, startPlayback]);
+
+  const cancelWaiting = useCallback(() => {
+    setWaitingToPlay(false);
+    playbackRef.current.playing = false;
+  }, []);
+
+  /** 不等了直接播： stream this play now; the background download keeps
+   * going and the swap effect moves playback onto the local copy (at
+   * the same position) when it lands. */
+  const streamNow = useCallback(() => {
+    setWaitingToPlay(false);
+    streamOverrideRef.current = true;
+    startPlayback();
+  }, [startPlayback]);
+
+  // Chain autoplay: one request per file; if it has to wait for the
+  // cache, the resume effect below starts it (cancelling the wait
+  // must not be overridden when the cache later lands).
+  useEffect(() => {
+    if (!autoPlay || thumb) return;
+    if (autoplayForRef.current === src) return;
+    autoplayForRef.current = src;
+    requestPlay();
+  }, [autoPlay, thumb, src, requestPlay]);
 
   // A different file under the same player (version restored in place):
   // reset intent; the position restore below only applies to the
@@ -1860,11 +2536,14 @@ function SmoothVideo({
     if (prevSrcRef.current !== src) {
       prevSrcRef.current = src;
       playbackRef.current = { time: 0, playing: false };
+      streamOverrideRef.current = false;
+      setWaitingToPlay(false);
     }
   }, [src]);
 
-  // Direct→local swap mid-playback (user pressed the native play button
-  // before the download finished): keep position and playing state.
+  // Direct→local swap (cache landed while held waiting, or while
+  // streaming after a long-wait fallback): keep position and the
+  // playing intent across the src change.
   useEffect(() => {
     const prev = prevPlayableRef.current;
     prevPlayableRef.current = playableSrc;
@@ -1879,6 +2558,39 @@ function SmoothVideo({
     video.addEventListener("loadedmetadata", restore, { once: true });
     return () => video.removeEventListener("loadedmetadata", restore);
   }, [playableSrc, startPlayback]);
+
+  // Held waiting and the file just became playable (local copy ready,
+  // or download failed / too large so streaming is the fallback):
+  // start now, unless the user has since asked to play something else.
+  useEffect(() => {
+    if (!waitingToPlay || !canPlayNow) return;
+    setWaitingToPlay(false);
+    if (playIntentRef.current !== latestPlayIntent) {
+      playbackRef.current.playing = false;
+      return;
+    }
+    startPlayback();
+  }, [waitingToPlay, canPlayNow, startPlayback]);
+
+  // A wait that drags (stalled download, very slow link) must not trap
+  // the user: the hold is hard-capped at 25s whatever the progress —
+  // a download frozen above half used to re-arm this timer forever.
+  // After the cap, stream this play; the background download keeps
+  // going (with stall retry/resume) and the swap above moves playback
+  // onto the local copy when it lands. The badge's 直接播 is the same
+  // exit, available immediately.
+  useEffect(() => {
+    if (!waitingToPlay) return;
+    const timer = window.setTimeout(() => {
+      if (playIntentRef.current !== latestPlayIntent) {
+        setWaitingToPlay(false);
+        playbackRef.current.playing = false;
+        return;
+      }
+      streamNow();
+    }, 25_000);
+    return () => window.clearTimeout(timer);
+  }, [waitingToPlay, streamNow]);
 
   return (
     <div ref={wrapperRef} className={`relative ${wrapperClassName ?? ""}`}>
@@ -1900,12 +2612,23 @@ function SmoothVideo({
         className={`block ${className}`}
         aria-label={thumb ? undefined : (ariaLabel ?? `${title} 视频`)}
         aria-hidden={thumb || undefined}
-        onPlay={() => {
+        onPlay={(e) => {
           pauseOtherVideos(innerRef.current);
+          if (!thumb && !canPlayNow && !streamOverrideRef.current) {
+            // First play before the local copy is ready: hold instead
+            // of streaming against the background download (see
+            // requestPlay). The badge shows progress and cancelling.
+            e.currentTarget.pause();
+            requestPlay();
+            return;
+          }
+          playIntentRef.current = ++latestPlayIntent;
           playbackRef.current.playing = true;
         }}
         onPause={() => {
-          playbackRef.current.playing = false;
+          // The hold above pauses the element; that is not the user
+          // cancelling, so keep the playing intent while waiting.
+          if (!waitingToPlay) playbackRef.current.playing = false;
         }}
         onTimeUpdate={(e) => {
           playbackRef.current.time = e.currentTarget.currentTime;
@@ -1917,6 +2640,63 @@ function SmoothVideo({
         onLoadedMetadata={(e) => onLoadedMetadata?.(e.currentTarget)}
         onError={onError}
       />
+      {!thumb && (cache.status === "queued" || cache.status === "loading") &&
+        (waitingToPlay ? (
+          <span className="absolute left-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full bg-black/70 py-1 pl-2.5 pr-1 text-[11px] font-medium text-white backdrop-blur-sm">
+            <span className="generating-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cyan)]" />
+            <span className="truncate">
+              {cache.status === "queued"
+                ? "排队缓存中"
+                : cache.progress != null
+                  ? `缓存中 ${Math.round(cache.progress * 100)}%`
+                  : "缓存中…"}
+              {cache.retrying ? " · 重试中" : ""}，好了自动播
+            </span>
+            <button
+              type="button"
+              aria-label={`不等「${title}」缓存，直接播放`}
+              title="不等缓存了，直接播；缓存会在后台继续，好了自动切到本地"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                streamNow();
+              }}
+              style={{ minHeight: 24 }}
+              className="shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-[11px] font-medium text-white"
+            >
+              直接播
+            </button>
+            <button
+              type="button"
+              aria-label={`取消等待「${title}」缓存好自动播放`}
+              title="点此取消等待，缓存会在后台继续"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                cancelWaiting();
+              }}
+              style={{ minHeight: 24 }}
+              className="shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium text-white/80"
+            >
+              取消
+            </button>
+          </span>
+        ) : (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute left-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur-sm"
+          >
+            <span className="generating-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cyan)]" />
+            <span className="truncate">
+              {cache.status === "queued"
+                ? "排队缓存中"
+                : cache.progress != null
+                  ? `缓存中 ${Math.round(cache.progress * 100)}%`
+                  : "缓存中…"}
+              {cache.retrying ? " · 重试中" : ""}
+            </span>
+          </span>
+        ))}
     </div>
   );
 }
@@ -8709,18 +9489,19 @@ function CardGenerateBar(
         <div className="shrink-0 px-3.5 pb-3 pt-1">
           <div className="flex gap-1.5">
             {node.mediaUrl ? (
-              <a
-                href={node.mediaUrl}
-                download={node.meta.stitchFileName ?? segmentDownloadName(node)}
-                aria-label={`下载拼接成片 MP4（${node.title || "拼接成片"}）`}
+              <MediaDownloadButton
+                url={node.mediaUrl}
+                fileName={node.meta.stitchFileName ?? segmentDownloadName(node)}
+                contentType={node.contentType}
+                ariaLabel={`下载拼接成片 MP4（${node.title || "拼接成片"}）`}
+                onNotice={props.onNotice}
                 onPointerDown={stop}
-                onClick={stop}
                 style={{ minHeight: 42 }}
                 className="flex min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--cyan)] px-3 py-2 text-[13px] font-semibold text-[#0b2226]"
               >
                 <Download size={15} className="shrink-0" />
                 <span className="truncate">下载成片</span>
-              </a>
+              </MediaDownloadButton>
             ) : (
               <span className="flex min-w-0 flex-1 items-center justify-center rounded-full bg-[var(--surface-2)] px-3 py-2 text-[13px] font-medium text-[var(--dim)]">
                 成片无当前版
@@ -10079,6 +10860,18 @@ function StitchExportSection({
     setPreviewAutoplay(autoplay);
     setPlayNonce((n) => n + 1);
   };
+  // 连播时提前把下一段排到下载队首（不打断正在下的当前段），硬切到
+  // 下一段时它多半已经在本地，不用在接缝处等缓存。
+  const nextPreviewSegment = displaySegments[previewIndex + 1];
+  const nextPreviewUrl =
+    nextPreviewSegment && stitchSegmentState(nextPreviewSegment) === "ready"
+      ? nextPreviewSegment.mediaUrl
+      : null;
+  useEffect(() => {
+    if (previewAutoplay && nextPreviewUrl) {
+      enqueueVideoFetch(nextPreviewUrl, "front");
+    }
+  }, [previewAutoplay, nextPreviewUrl]);
 
   const [result, setResult] = useState<StitchExportResult | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
@@ -10166,14 +10959,16 @@ function StitchExportSection({
             原分段已经不在这张画布上了，不能重新拼接；当前成片还可以直接下载。
           </p>
           {node.mediaUrl && (
-            <a
-              href={node.mediaUrl}
-              download={node.meta.stitchFileName ?? segmentDownloadName(node)}
-              aria-label="下载当前拼接成片 MP4"
+            <MediaDownloadButton
+              url={node.mediaUrl}
+              fileName={node.meta.stitchFileName ?? segmentDownloadName(node)}
+              contentType={node.contentType}
+              ariaLabel="下载当前拼接成片 MP4"
+              onNotice={onNotice}
               className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--cyan)] px-4 py-2.5 text-sm font-semibold text-[#0b2226]"
             >
               <Download size={15} /> 下载当前成片 MP4
-            </a>
+            </MediaDownloadButton>
           )}
         </div>
       ) : view.cyclic ? (
@@ -10393,16 +11188,18 @@ function StitchExportSection({
                       </p>
                     </div>
                     {state === "ready" && segment.mediaUrl && (
-                      <a
-                        href={segment.mediaUrl}
-                        download={segmentDownloadName(segment)}
-                        aria-label={`下载第${i + 1}段「${segment.title || "未命名视频段"}」原文件`}
+                      <MediaDownloadButton
+                        url={segment.mediaUrl}
+                        fileName={segmentDownloadName(segment)}
+                        contentType={segment.contentType}
+                        ariaLabel={`下载第${i + 1}段「${segment.title || "未命名视频段"}」原文件`}
                         title="下载本段当前版原文件"
+                        onNotice={onNotice}
                         className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--dim)]"
                         style={{ minHeight: 32 }}
                       >
                         <Download size={12} /> 本段
-                      </a>
+                      </MediaDownloadButton>
                     )}
                   </div>
                 </li>
@@ -10437,17 +11234,19 @@ function StitchExportSection({
               </p>
               <div className="mt-2 flex gap-2">
                 {outputNode.mediaUrl && (
-                  <a
-                    href={outputNode.mediaUrl}
-                    download={
+                  <MediaDownloadButton
+                    url={outputNode.mediaUrl}
+                    fileName={
                       outputNode.meta.stitchFileName ??
                       segmentDownloadName(outputNode)
                     }
-                    aria-label={`下载已有成片「${outputNode.title || "拼接成片"}」MP4`}
+                    contentType={outputNode.contentType}
+                    ariaLabel={`下载已有成片「${outputNode.title || "拼接成片"}」MP4`}
+                    onNotice={onNotice}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--cyan)] px-3 py-2 text-xs font-semibold text-[var(--cyan)]"
                   >
                     <Download size={13} /> 下载已有成片
-                  </a>
+                  </MediaDownloadButton>
                 )}
                 {outputNode.id !== node.id && (
                   <button
@@ -10528,14 +11327,16 @@ function StitchExportSection({
                   : `成片节点「${result.outputTitle}」已建在链旁（第${result.versionNumber}版），可以在画布里播放和取帧。`}
               </p>
               <div className="mt-2 flex gap-2">
-                <a
-                  href={result.mediaUrl}
-                  download={result.fileName}
-                  aria-label={`下载拼接成片 MP4（${result.fileName}）`}
+                <MediaDownloadButton
+                  url={result.mediaUrl}
+                  fileName={result.fileName}
+                  contentType="video/mp4"
+                  ariaLabel={`下载拼接成片 MP4（${result.fileName}）`}
+                  onNotice={onNotice}
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--cyan)] px-3 py-2.5 text-sm font-semibold text-[#0b2226]"
                 >
                   <Download size={15} /> 下载 MP4
-                </a>
+                </MediaDownloadButton>
                 <button
                   type="button"
                   aria-label={`查看成片节点「${result.outputTitle}」`}
@@ -12997,14 +13798,16 @@ function Inspector({
           )}
 
           {stitchedOutput && node.mediaUrl && (
-            <a
-              href={node.mediaUrl}
-              download={node.meta.stitchFileName ?? segmentDownloadName(node)}
-              aria-label="下载拼接成片 MP4"
+            <MediaDownloadButton
+              url={node.mediaUrl}
+              fileName={node.meta.stitchFileName ?? segmentDownloadName(node)}
+              contentType={node.contentType}
+              ariaLabel="下载拼接成片 MP4"
+              onNotice={onNotice}
               className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226]"
             >
               <Download size={16} /> 下载拼接成片 MP4
-            </a>
+            </MediaDownloadButton>
           )}
 
           {node.kind === "video" && !stitchedOutput && (
