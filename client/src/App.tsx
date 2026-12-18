@@ -7,6 +7,7 @@ useMemo,
 useRef,
 useState,
 type PointerEvent as ReactPointerEvent,
+type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1542,7 +1543,10 @@ async function captureFrameAt(
     "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none;";
   video.setAttribute("aria-hidden", "true");
   document.body.appendChild(video);
-  video.src = src;
+  // Prefer the player's locally cached copy when it has one: seeking a
+  // blob URL never re-downloads, so 取帧 stays instant and does not
+  // compete with playback for bandwidth.
+  video.src = cachedVideoObjectUrl(src) ?? src;
   try {
     await waitVideoEvent(video, "loadedmetadata");
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
@@ -1581,6 +1585,340 @@ async function captureFrameAt(
     video.load();
     video.remove();
   }
+}
+
+/**
+ * ── Smooth video playback ─────────────────────────────────────────────
+ * Generated segments are ~7MB / 10s (≈5.8Mbps). Streaming that straight
+ * from the blob gateway stutters whenever throughput dips, and the same
+ * file used to be mounted by several <video> elements at once (card,
+ * detail panel, version thumbnails, stitch previews), each downloading
+ * its own copy and competing for the same bandwidth.
+ *
+ * Instead, every player of a file shares ONE background download into a
+ * local blob URL (deduplicated by media URL, fetched sequentially so
+ * segments never fight each other). Playback then runs from memory:
+ * no mid-play buffering, instant seeking, smooth fullscreen. If the
+ * download fails (or the file is too large to cache whole), playback
+ * falls back to direct
+ * streaming. Player identity is node+version at the call sites, never
+ * the URL, so the 8s canvas poll can never remount a playing video.
+ */
+type VideoCacheStatus = "idle" | "queued" | "loading" | "ready" | "failed" | "direct";
+type VideoCacheSnapshot = {
+  status: VideoCacheStatus;
+  objectUrl: string | null;
+  /** 0..1 while loading, null when the size is unknown. */
+  progress: number | null;
+};
+type VideoCacheEntry = {
+  snapshot: VideoCacheSnapshot;
+  listeners: Set<() => void>;
+  lastUsed: number;
+};
+
+const videoCache = new Map<string, VideoCacheEntry>();
+const videoFetchQueue: string[] = [];
+let videoFetchActive = false;
+const MAX_CACHED_VIDEOS = 10;
+const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+
+function videoCacheEntry(url: string): VideoCacheEntry {
+  let entry = videoCache.get(url);
+  if (!entry) {
+    entry = {
+      snapshot: { status: "idle", objectUrl: null, progress: null },
+      listeners: new Set(),
+      lastUsed: Date.now(),
+    };
+    videoCache.set(url, entry);
+  }
+  entry.lastUsed = Date.now();
+  return entry;
+}
+
+function setVideoCacheSnapshot(url: string, patch: Partial<VideoCacheSnapshot>) {
+  const entry = videoCacheEntry(url);
+  entry.snapshot = { ...entry.snapshot, ...patch };
+  entry.lastUsed = Date.now();
+  for (const listener of entry.listeners) listener();
+}
+
+function cachedVideoObjectUrl(url: string): string | null {
+  return videoCache.get(url)?.snapshot.objectUrl ?? null;
+}
+
+function enqueueVideoFetch(url: string, priority = false) {
+  const { status } = videoCacheEntry(url).snapshot;
+  if (status === "ready" || status === "failed" || status === "direct" || status === "loading") {
+    return;
+  }
+  const queuedAt = videoFetchQueue.indexOf(url);
+  if (queuedAt >= 0) {
+    if (priority && queuedAt > 0) {
+      videoFetchQueue.splice(queuedAt, 1);
+      videoFetchQueue.unshift(url);
+    }
+    return;
+  }
+  if (priority) videoFetchQueue.unshift(url);
+  else videoFetchQueue.push(url);
+  setVideoCacheSnapshot(url, { status: "queued" });
+  pumpVideoFetchQueue();
+}
+
+function pumpVideoFetchQueue() {
+  if (videoFetchActive) return;
+  const url = videoFetchQueue.shift();
+  if (!url) return;
+  videoFetchActive = true;
+  void loadVideoIntoCache(url).finally(() => {
+    videoFetchActive = false;
+    pumpVideoFetchQueue();
+  });
+}
+
+async function loadVideoIntoCache(url: string) {
+  setVideoCacheSnapshot(url, { status: "loading", progress: null });
+  try {
+    const res = await fetch(url);
+    if (!res.ok || !res.body) throw new Error(`video fetch ${res.status}`);
+    const total = Number(res.headers.get("content-length")) || 0;
+    if (total > MAX_CACHE_BYTES) {
+      // Too large to hold whole (long stitch exports): stream directly.
+      await res.body.cancel().catch(() => {});
+      setVideoCacheSnapshot(url, { status: "direct", progress: null });
+      return;
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    let lastReported = -1;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        if (total > 0) {
+          const progress = Math.min(1, received / total);
+          if (progress - lastReported >= 0.01) {
+            lastReported = progress;
+            setVideoCacheSnapshot(url, { progress });
+          }
+        }
+      }
+    }
+    const blob = new Blob(chunks as BlobPart[], {
+      type: res.headers.get("content-type") || "video/mp4",
+    });
+    setVideoCacheSnapshot(url, {
+      status: "ready",
+      objectUrl: URL.createObjectURL(blob),
+      progress: 1,
+    });
+    evictVideoCache(url);
+  } catch {
+    setVideoCacheSnapshot(url, { status: "failed", progress: null });
+  }
+}
+
+/** Keep at most MAX_CACHED_VIDEOS files in memory; never evict one a
+ * mounted player is subscribed to. */
+function evictVideoCache(keepUrl: string) {
+  const ready = [...videoCache.entries()]
+    .filter(([, e]) => e.snapshot.status === "ready")
+    .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  let excess = ready.length - MAX_CACHED_VIDEOS;
+  for (const [url, entry] of ready) {
+    if (excess <= 0) break;
+    if (url === keepUrl || entry.listeners.size > 0) continue;
+    if (entry.snapshot.objectUrl) URL.revokeObjectURL(entry.snapshot.objectUrl);
+    videoCache.delete(url);
+    excess -= 1;
+  }
+}
+
+function useCachedVideo(url: string): VideoCacheSnapshot {
+  const [snapshot, setSnapshot] = useState<VideoCacheSnapshot>(
+    () => videoCacheEntry(url).snapshot,
+  );
+  useEffect(() => {
+    const entry = videoCacheEntry(url);
+    setSnapshot(entry.snapshot);
+    const listener = () => setSnapshot(entry.snapshot);
+    entry.listeners.add(listener);
+    return () => {
+      entry.listeners.delete(listener);
+    };
+  }, [url]);
+  return snapshot;
+}
+
+/** Every mounted player, so starting one pauses the rest: two segments
+ * (or a card + its panel copy) never decode/stream at the same time. */
+const mountedVideos = new Set<HTMLVideoElement>();
+function pauseOtherVideos(except: HTMLVideoElement | null) {
+  for (const video of mountedVideos) {
+    if (video !== except && !video.paused) video.pause();
+  }
+}
+
+function SmoothVideo({
+  src,
+  title,
+  ariaLabel,
+  className,
+  wrapperClassName,
+  thumb = false,
+  autoPlay = false,
+  videoRef,
+  onError,
+  onEnded,
+  onLoadedMetadata,
+}: {
+  src: string;
+  title: string;
+  ariaLabel?: string;
+  className: string;
+  wrapperClassName?: string;
+  /** Muted thumbnail: no controls, no background download. */
+  thumb?: boolean;
+  autoPlay?: boolean;
+  videoRef?: RefObject<HTMLVideoElement | null>;
+  onError?: () => void;
+  onEnded?: () => void;
+  onLoadedMetadata?: (video: HTMLVideoElement) => void;
+}) {
+  const cache = useCachedVideo(src);
+  const innerRef = useRef<HTMLVideoElement | null>(null);
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const playbackRef = useRef({ time: 0, playing: false });
+  const prevSrcRef = useRef(src);
+  const prevPlayableRef = useRef<string | null>(null);
+
+  const playableSrc = cache.objectUrl ?? src;
+  const canPlayNow =
+    cache.status === "ready" || cache.status === "failed" || cache.status === "direct";
+
+  const setRefs = useCallback(
+    (el: HTMLVideoElement | null) => {
+      if (innerRef.current) mountedVideos.delete(innerRef.current);
+      innerRef.current = el;
+      if (el) mountedVideos.add(el);
+      if (videoRef) videoRef.current = el;
+    },
+    [videoRef],
+  );
+  useEffect(
+    () => () => {
+      if (innerRef.current) mountedVideos.delete(innerRef.current);
+    },
+    [],
+  );
+
+  // Background-download visible main players (sequentially, deduped), so
+  // by the time the user taps play the file is usually already local.
+  useEffect(() => {
+    if (thumb) return;
+    const el = wrapperRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      enqueueVideoFetch(src);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          enqueueVideoFetch(src);
+          observer.disconnect();
+        }
+      },
+      { threshold: 0.05 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [src, thumb]);
+
+  const startPlayback = useCallback(() => {
+    const video = innerRef.current;
+    if (!video) return;
+    pauseOtherVideos(video);
+    void video.play().catch(() => {});
+  }, []);
+
+  // Chain autoplay: start as soon as playback is possible.
+  useEffect(() => {
+    if (autoPlay && canPlayNow) {
+      startPlayback();
+    }
+  }, [autoPlay, canPlayNow, startPlayback]);
+
+  // A different file under the same player (version restored in place):
+  // reset intent; the position restore below only applies to the
+  // direct→local swap of the SAME file.
+  useEffect(() => {
+    if (prevSrcRef.current !== src) {
+      prevSrcRef.current = src;
+      playbackRef.current = { time: 0, playing: false };
+    }
+  }, [src]);
+
+  // Direct→local swap mid-playback (user pressed the native play button
+  // before the download finished): keep position and playing state.
+  useEffect(() => {
+    const prev = prevPlayableRef.current;
+    prevPlayableRef.current = playableSrc;
+    if (!prev || prev === playableSrc) return;
+    const video = innerRef.current;
+    const saved = playbackRef.current;
+    if (!video || saved.time <= 0.05) return;
+    const restore = () => {
+      video.currentTime = saved.time;
+      if (saved.playing) startPlayback();
+    };
+    video.addEventListener("loadedmetadata", restore, { once: true });
+    return () => video.removeEventListener("loadedmetadata", restore);
+  }, [playableSrc, startPlayback]);
+
+  return (
+    <div ref={wrapperRef} className={`relative ${wrapperClassName ?? ""}`}>
+      <video
+        ref={setRefs}
+        src={playableSrc}
+        controls={!thumb}
+        muted={thumb}
+        playsInline
+        preload={
+          thumb
+            ? cache.status === "idle"
+              ? "metadata"
+              : "none"
+            : cache.objectUrl || cache.status === "direct" || cache.status === "failed"
+              ? "auto"
+              : "metadata"
+        }
+        className={`block ${className}`}
+        aria-label={thumb ? undefined : (ariaLabel ?? `${title} 视频`)}
+        aria-hidden={thumb || undefined}
+        onPlay={() => {
+          pauseOtherVideos(innerRef.current);
+          playbackRef.current.playing = true;
+        }}
+        onPause={() => {
+          playbackRef.current.playing = false;
+        }}
+        onTimeUpdate={(e) => {
+          playbackRef.current.time = e.currentTarget.currentTime;
+        }}
+        onEnded={() => {
+          playbackRef.current.playing = false;
+          onEnded?.();
+        }}
+        onLoadedMetadata={(e) => onLoadedMetadata?.(e.currentTarget)}
+        onError={onError}
+      />
+    </div>
+  );
 }
 
 function FrameButtons({
@@ -7062,16 +7400,14 @@ function NodeCard({
                 </button>
               </div>
             ) : (
-              <video
-                key={`${node.mediaUrl ?? "none"}:${mediaRetryNonce}`}
-                ref={videoRef}
-                src={node.mediaUrl ?? undefined}
-                controls
-                playsInline
-                preload="metadata"
-                onError={() => setFailedMediaUrl(node.mediaUrl)}
+              <SmoothVideo
+                key={`${node.id}-v${node.currentVersionNumber ?? 0}:${mediaRetryNonce}`}
+                videoRef={videoRef}
+                src={node.mediaUrl ?? ""}
+                title={node.title || "视频段"}
+                wrapperClassName="h-full w-full"
                 className="h-full w-full object-contain"
-                aria-label={`${node.title} 视频`}
+                onError={() => setFailedMediaUrl(node.mediaUrl)}
               />
             )}
           </div>
@@ -9118,14 +9454,13 @@ function VersionHistorySection({
               </div>
               <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
                 {preview.contentType?.startsWith("video/") ? (
-                  <video
+                  <SmoothVideo
                     key={preview.id}
                     src={preview.mediaUrl}
-                    controls
-                    playsInline
-                    preload="metadata"
+                    title={`${node.title || "视频段"} 第${preview.versionNumber}版`}
+                    ariaLabel={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
+                    wrapperClassName="w-full"
                     className="max-h-64 w-full object-contain"
-                    aria-label={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
                   />
                 ) : (
                   <button
@@ -9209,13 +9544,12 @@ function VersionHistorySection({
                       style={{ minHeight: 56 }}
                     >
                       {version.contentType?.startsWith("video/") ? (
-                        <video
+                        <SmoothVideo
+                          thumb
                           src={version.mediaUrl}
-                          muted
-                          playsInline
-                          preload="metadata"
+                          title={`${node.title || "视频段"} 第${version.versionNumber}版`}
+                          wrapperClassName="block"
                           className="h-14 w-14 object-contain"
-                          aria-hidden
                         />
                       ) : (
                         <img
@@ -9920,17 +10254,16 @@ function StitchExportSection({
               <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
                 {stitchSegmentState(previewSegment) === "ready" &&
                 previewSegment.mediaUrl ? (
-                  <video
+                  <SmoothVideo
                     key={`${previewSegment.id}-${previewSegment.currentVersionNumber ?? 0}-${playNonce}`}
                     src={previewSegment.mediaUrl}
-                    controls
-                    playsInline
+                    title={previewSegment.title || "视频段"}
+                    ariaLabel={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
                     autoPlay={previewAutoplay}
-                    preload="metadata"
+                    wrapperClassName="w-full"
                     className="max-h-56 w-full object-contain"
-                    aria-label={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
-                    onLoadedMetadata={(e) =>
-                      recordProbe(previewSegment, e.currentTarget)
+                    onLoadedMetadata={(video) =>
+                      recordProbe(previewSegment, video)
                     }
                     onEnded={() => {
                       if (previewIndex + 1 < displaySegments.length) {
@@ -10005,15 +10338,14 @@ function StitchExportSection({
                       style={{ minHeight: 52 }}
                     >
                       {state === "ready" && segment.mediaUrl ? (
-                        <video
+                        <SmoothVideo
+                          thumb
                           src={segment.mediaUrl}
-                          muted
-                          playsInline
-                          preload="metadata"
+                          title={segment.title || "视频段"}
+                          wrapperClassName="block"
                           className="h-[52px] w-[52px] object-contain"
-                          aria-hidden
-                          onLoadedMetadata={(e) =>
-                            recordProbe(segment, e.currentTarget)
+                          onLoadedMetadata={(video) =>
+                            recordProbe(segment, video)
                           }
                         />
                       ) : (
@@ -11675,15 +12007,14 @@ function Inspector({
         {node.kind === "video" && node.mediaUrl && node.contentType?.startsWith("video/") && (
           <div className="mt-4">
             <div className="overflow-hidden rounded-xl bg-black/85">
-              <video
-                key={node.mediaUrl}
-                ref={previewRef}
+              <SmoothVideo
+                key={`${node.id}-v${node.currentVersionNumber ?? 0}`}
+                videoRef={previewRef}
                 src={node.mediaUrl}
-                controls
-                playsInline
-                preload="metadata"
+                title={node.title || "视频段"}
+                ariaLabel={`${node.title} 预览`}
+                wrapperClassName="w-full"
                 className="max-h-56 w-full object-contain"
-                aria-label={`${node.title} 预览`}
               />
             </div>
             <div className="mt-2">
