@@ -9198,7 +9198,7 @@ function useNodeGeneration(
               智能分镜按长镜头拆段的承接方式：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复，没指定首帧时后段镜头切换承接。先预览，确认后才建节点，不会直接生成视频。
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              一镜到底拆段按一个连续镜头改写：切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜。原稿里有「数小时后」这类时间跳跃或场景转换时，预览会警告不适合一镜到底、建议改用智能分镜。
+              一镜到底拆段按一个连续镜头改写：切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜，后段提示词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）。原稿里有「数小时后」这类时间跳跃或场景转换时，预览会警告不适合一镜到底、建议改用智能分镜。
             </p>
             {smartError && (
               <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
@@ -12193,7 +12193,7 @@ function GenerationQueueSection({
               </span>
             </label>
             <Hint label="一镜到底队列">
-              每段生成完成自动取当前版尾帧、建参考节点连到下一段图1首帧，再启动下一段，不切镜。某段失败，后面的段停在「等待上一段」不启动，只重试失败段成功后自动继续。开始队列时整条链会按这个开关标记或取消一镜到底；关着就是原来的队列行为。
+              每段生成完成自动取当前版尾帧、建参考节点连到下一段图1首帧，再启动下一段，不切镜；每段拼词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）。某段失败，后面的段停在「等待上一段」不启动，只重试失败段成功后自动继续。开始队列时整条链会按这个开关标记或取消一镜到底；关着就是原来的队列行为。
             </Hint>
           </div>
 
@@ -13198,7 +13198,7 @@ function Inspector({
                   ? oneTakeState.prevHasResult
                     ? `上一段「${oneTakeState.prev.title || "上一段"}」已有结果${oneTakeState.prevVersionNumber != null ? `（当前第${oneTakeState.prevVersionNumber}版）` : ""}，尾帧还没连入。点下面按钮会自动取尾帧连作图1首帧再生成，不切镜。`
                     : `上一段「${oneTakeState.prev.title || "上一段"}」还没有生成结果，没有尾帧可取。先生成上一段，或用整链排队生成（一镜到底开关打开时自动承接）。这一段不会按镜头切换偷偷生成。`
-                  : `图1「${oneTakeState.tail?.title || "尾帧"}」是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}的尾帧，本段第一帧与该图完全一致，不切镜。`}
+                  : `图1「${oneTakeState.tail?.title || "尾帧"}」是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}的尾帧，本段第一帧与该图完全一致，不切镜。生成拼词自动带景别锁定：同景别、人物占画面高度不变，开头3秒禁止拉远和重新构图。`}
             </p>
             <div className="mt-2 flex flex-wrap gap-2">
               {oneTakeState.stale && (

@@ -93,7 +93,12 @@
 //   the waiting segments along. A tail frame taken from an older
 //   version than the previous segment's current one is flagged stale
 //   and can be re-extracted in one click; already-generated later
-//   segments are never rewritten.
+//   segments are never rewritten. Every no-cut continuation segment
+//   (one-take or first-frame lock) also gets the 景别锁定句 in its
+//   composed prompt automatically (SHOT_SCALE_LOCK_LINE): the tail
+//   frame is a soft reference, and without a quantified shot-scale lock
+//   the model pulls back in the opening seconds and the hard-cut seam
+//   suddenly shrinks.
 // - 分段拼接导出： from any segment, the 接上一段 chain is resolved
 //   (forks/merges need an explicit path choice, cycles and missing or
 //   still-generating segments block the export), then the host ffmpeg
@@ -1904,6 +1909,28 @@ async function createReferenceGroupRow(
  */
 type SeamMode = "one-take" | "first-frame" | "shot-cut";
 
+/**
+ * 景别锁定句，自动带进每段首尾帧承接（一镜到底 / 首帧锁定）的拼词。
+ * The tail frame is only a soft reference: without a quantified lock the
+ * video model may pull back and recompose in the opening seconds, so the
+ * hard-cut seam suddenly shrinks even though the first frame matched.
+ * This wording (same shot scale / focal length / camera height / subject
+ * height as the first frame, no pull-back or recomposition in the first
+ * 3 seconds, other references lock only their labelled job and never
+ * lend their composition) is what fixed that seam in practice; it is
+ * injected by composePrompt for every no-cut continuation segment —
+ * single generation, queue runs, copy-prompt and preview all read that
+ * one assembly — and written into 一镜到底拆段 segment prompts, so no
+ * segment relies on the user remembering to hand-write it. Shot-cut
+ * segments never get it (a new composition is the point there), and a
+ * brief that already states a 景别锁定 is not given a second copy. The
+ * one escape hatch is deliberate: a segment prompt that explicitly asks
+ * for a continuous push-in / pull-back still gets it, but only as a slow
+ * continuous move from the first frame's scale, never a jump.
+ */
+const SHOT_SCALE_LOCK_LINE =
+  "景别锁定：全程保持与首帧（上一段尾帧）同一景别、同一焦段、同一机位高度和同一距镜头距离，人物占画面高度与首帧一致；开头3秒禁止拉远、变焦缩小和重新构图，不得突然缩小或跳变到更宽的构图。除非本段提示词明确写了连续推近或拉远，否则景别不变化；即使明确写了，也只能从首帧景别靠连续镜头运动缓慢过渡，不得跳变。其他参考图只锁各自标注的职责（脸、服装、背景等），不采用它们的构图和景别。";
+
 function seamModeOf(node: NodeRow, refs: IncomingRef[]): SeamMode | null {
   if (!refs.some((r) => r.node.kind === "video")) return null;
   if (parseMeta(node.meta).oneTake === true) return "one-take";
@@ -2351,6 +2378,19 @@ async function composePrompt(
     lines.push(
       `承接方式：镜头切换承接（默认，未指定首帧画面）。紧接上一段「${prevSegment.node.title || "上一段"}」的叙事，但本段切到一个新镜头、新构图继续，不要假装与上一段是同一连续画面，也不要复刻上一段最后一帧的构图。靠人物、场景视觉锚点、光线、风格和声音承接过去；参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。切点落在上一段动作的停顿处。`,
     );
+  }
+  // 景别锁定 rides along on every no-cut continuation (one-take or
+  // first-frame), even when the body already states its seam line —
+  // that is exactly the segment whose opening the model would otherwise
+  // pull back from. Only a brief that already carries a 景别锁定 (the
+  // user's own wording, or a one-take split segment's built-in line)
+  // suppresses the injected copy, so it is never stated twice.
+  if (prevSegment && (seam === "one-take" || seam === "first-frame")) {
+    const briefText = [
+      node.body,
+      ...linkedPromptRefs(refs).map((r) => r.node.body),
+    ].join("\n");
+    if (!briefText.includes("景别锁定")) lines.push(SHOT_SCALE_LOCK_LINE);
   }
   // The auto-written shot-cut opening note is stale once a first frame is
   // specified; never let it contradict first-frame lock in the prompt.
@@ -3639,6 +3679,7 @@ async function backgroundGenerationPayload(
     ...(seam === "one-take"
       ? [
           "注意承接方式：一镜到底。图1是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续，不要切到新构图。",
+          SHOT_SCALE_LOCK_LINE,
           "",
         ]
       : seam === "shot-cut"
@@ -3649,6 +3690,7 @@ async function backgroundGenerationPayload(
         : seam === "first-frame"
         ? [
             "注意承接方式：这一段已指定首帧/上一段尾帧，首帧锁定、不切镜，开头与那一帧状态一致。",
+            SHOT_SCALE_LOCK_LINE,
             "",
           ]
         : []),
@@ -7203,10 +7245,10 @@ return [
 "1. 切点选在动作可以连续的时刻：动作进行中能冻结再延续的瞬间、镜头运动中途、呼吸或台词间隙；不选时间跳跃、场景转换、转场处。每段 cutReason 写清为什么切在这里、这一刻画面停在什么状态（第1段写开场安排）。如果原稿里有「数小时后」这类时间跳跃、场景转换或平行时空，把每一处写进 continuityWarnings，说明该处不适合一镜到底、建议改用智能分镜；拆分仍按连续镜头进行，切点理由里注明该处无法真正一镜到底。没有这类地方 continuityWarnings 留空数组。",
 "2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
 "3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。参考图编号按下面给的顺序：第2段起图1固定是上一段尾帧，其余参考图从图2起顺延，prompt 里提到参考图时必须用这个编号，不要把锁脸/锁服装等写成图1。",
-"4. 每段写明 openingState 和 endingState。endingState 写清结尾冻结状态：人物位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度、道具状态、光线与声音停在哪。第2段起 openingState 必须与上一段 endingState 完全一致（逐字相同），prompt 开头从那个状态继续动作，不重置姿势、不跳时间、不换构图。第1段 openingState 写开场状态。",
+"4. 每段写明 openingState 和 endingState。endingState 写清结尾冻结状态：人物位置、朝向、景别与人物占画面高度、距镜头距离、镜头高度、镜头运动方向与速度、道具状态、光线与声音停在哪。第2段起 openingState 必须与上一段 endingState 完全一致（逐字相同），prompt 开头从那个状态继续动作，不重置姿势、不跳时间、不换构图、不拉远景别。第1段 openingState 写开场状态。",
 source.firstFrameRefs.length
-? "5. 已指定首帧/尾帧参考，只属于第1段：第1段从那一帧开始、不切镜；第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」不要在任何一段写镜头切换、新镜头、新构图。"
-: "5. 第1段是连续镜头的开场，prompt 第一行写：「承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。」第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」不要在任何一段写镜头切换、新镜头、新构图。",
+? `5. 已指定首帧/尾帧参考，只属于第1段：第1段从那一帧开始、不切镜；第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。不要在任何一段写镜头切换、新镜头、新构图。`
+: `5. 第1段是连续镜头的开场，prompt 第一行写：「承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。」第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。不要在任何一段写镜头切换、新镜头、新构图。`,
 "6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
 "7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
 "8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
@@ -7260,16 +7302,22 @@ function finalizeStoryboardSegments(
     let prompt = seg.prompt.trim();
     // The seam is stated in the prompt itself, not only in panel chrome;
     // composePrompt skips its own seam line when the body already has one.
+    // A continuation segment's seam line carries the 景别锁定句 with it
+    // (enforced here, not left to the planning model), and composePrompt
+    // sees the marker in the body and does not inject a second copy.
     if (seam === "one-take") {
       const firstFrameIndex = source.mediaRefs.findIndex(
         (r) => r.source === "direct" && isFirstFrameRef(r),
       );
+      const lockLine = prompt.includes("景别锁定")
+        ? ""
+        : `\n${SHOT_SCALE_LOCK_LINE}`;
       const seamLine =
         i === 0 && !source.prevSegment
           ? firstFrameIndex >= 0
             ? `承接方式：一镜到底，图${firstFrameIndex + 1}是首帧，画面从这一帧开始，不切镜，镜头运动连续；后段自动用本段尾帧承接。`
             : "承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。"
-          : "承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。";
+          : `承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。${lockLine}`;
       if (prompt.startsWith("承接方式：")) {
         // Replace whatever seam sentence the model wrote with the exact
         // one, keeping any content that shared its line.
