@@ -434,10 +434,15 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         "[aout]",
         "-c:v",
         "libx264",
+        // Speed over marginal quality: the whole stitch request runs
+        // under the platform's 30s wall-clock budget, and veryfast/crf18
+        // re-encoding left longer chains no headroom (measured on the
+        // host: an 18s 720p clip encodes in ~10.9s at veryfast/crf18
+        // vs ~6.5s at superfast/crf21, with a smaller file).
         "-preset",
-        "veryfast",
+        "superfast",
         "-crf",
-        "18",
+        "21",
         "-profile:v",
         "high",
         "-pix_fmt",
