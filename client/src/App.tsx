@@ -1106,6 +1106,29 @@ function stitchSegmentStateText(node: CanvasNode): string {
   }
 }
 
+/**
+ * 一镜到底接缝判定，mirroring the server's isNoCutSeam: a seam is a
+ * no-cut continuation when the next segment is marked 一镜到底， or
+ * already carries the previous segment's tail frame linked in as its
+ * first frame. Only used to label the seam in the stitch panel —
+ * stitch export concatenates every segment whole either way, so the
+ * film runs about the segment sum.
+ */
+function stitchSeamOneTake(
+  prev: CanvasNode,
+  next: CanvasNode,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+): boolean {
+  if (next.meta.oneTake === true) return true;
+  return incomingFor(next.id, nodes, edges).some(
+    (r) =>
+      (r.from.kind === "reference" || r.from.kind === "image") &&
+      r.from.meta.frameOf === prev.id &&
+      (r.from.meta.role === "尾帧" || r.edge.label === "首帧"),
+  );
+}
+
 function segmentDownloadName(node: CanvasNode): string {
   const ext =
     node.contentType === "video/webm"
@@ -9198,7 +9221,7 @@ function useNodeGeneration(
               智能分镜按长镜头拆段的承接方式：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复，没指定首帧时后段镜头切换承接。先预览，确认后才建节点，不会直接生成视频。
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              一镜到底拆段按一个连续镜头改写：切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜，后段提示词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）。原稿里有「数小时后」这类时间跳跃或场景转换时，预览会警告不适合一镜到底、建议改用智能分镜。
+              一镜到底拆段按一个连续镜头改写：切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜，拼词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）和速度恒定（承接段开头同速不加速起步、非最后一段结尾不减速收束，防接缝顿挫）。原稿里有「数小时后」这类时间跳跃或场景转换时，预览会警告不适合一镜到底、建议改用智能分镜。
             </p>
             {smartError && (
               <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
@@ -10838,11 +10861,17 @@ function StitchExportSection({
   const probedDurations = displaySegments.map(
     (n) => probed[probeKey(n)]?.durationSec,
   );
+  const oneTakeSeamCount = displaySegments.filter(
+    (n, i) =>
+      i > 0 &&
+      stitchSeamOneTake(displaySegments[i - 1] as CanvasNode, n, nodes, edges),
+  ).length;
   const totalProbedSec = probedDurations.every((d) => d != null)
     ? probedDurations.reduce((sum, d) => sum + (d ?? 0), 0)
     : null;
   const totalEstimatedSec = displaySegments.reduce(
-    (sum, n) => sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
+    (sum, n) =>
+      sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
     0,
   );
 
@@ -10887,8 +10916,8 @@ function StitchExportSection({
       setFailure(null);
       onNotice(
         r.reusedExistingOutput
-          ? `拼接好了：${r.segmentCount}段硬切成 ${formatClockSec(r.durationSec)}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
-          : `拼接好了：${r.segmentCount}段硬切成 ${formatClockSec(r.durationSec)}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
+          ? `拼接好了：${r.segmentCount}段整段硬切成 ${formatClockSec(r.durationSec)}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
+          : `拼接好了：${r.segmentCount}段整段硬切成 ${formatClockSec(r.durationSec)}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
       );
     },
     onError: (e) => {
@@ -10914,9 +10943,11 @@ function StitchExportSection({
         <Hint label="拼接导出">
           {isStitchedOutput(node)
             ? "这是拼接成片节点，不属于分段链。下面是它来源链的当前状态；重新拼接会用各段现在的当前版更新这个节点为新版本，旧成片保留在版本历史里。"
-            : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版硬切拼接（不加转场、不改内容）成一条 MP4，统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。拼接用每段现在的当前版（恢复过旧版就用恢复后的那版），分辨率以最大一段为准等比缩放补边、不拉伸，总时长约等于各段之和。"}
-          {displaySegments.some((n) => n.meta.oneTake === true) &&
-            " 这条是一镜到底链：拼接仍是硬切、不加转场；段间已用上一段尾帧作下一段首帧承接，接缝画面连续。某段尾帧与上一段当前版不一致时，先在那段面板按当前版重新取尾帧并重新生成，接缝才对得上。"}
+            : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版硬切拼接（不加转场）成一条 MP4，统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。拼接用每段现在的当前版（恢复过旧版就用恢复后的那版），分辨率以最大一段为准等比缩放补边、不拉伸。"}
+          {" 每段整段拼接、不切掉任何一帧，总时长约等于各段之和，文件名和时长按实际成片算。一镜到底接缝的顿挫靠生成时拼词的速度恒定约束减轻（承接段开头同速不加速、非最后一段结尾不减速）。"}
+          {oneTakeSeamCount > 0
+            ? ` 这条链有 ${oneTakeSeamCount} 处一镜到底/尾帧承接接缝。某段尾帧与上一段当前版不一致时，先在那段面板按当前版重新取尾帧并重新生成，接缝才对得上。`
+            : ""}
         </Hint>
         <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
           {view.sourceMissing
@@ -11114,7 +11145,14 @@ function StitchExportSection({
                   {i > 0 && (
                     <p className="flex items-center gap-2 px-2 py-1 text-[11px] font-medium text-[var(--cyan)]">
                       <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
-                      接缝：硬切 → 第{i + 1}段
+                      {stitchSeamOneTake(
+                        displaySegments[i - 1] as CanvasNode,
+                        segment,
+                        nodes,
+                        edges,
+                      )
+                        ? `接缝：一镜到底 · 整段硬切 → 第${i + 1}段`
+                        : `接缝：整段硬切 → 第${i + 1}段`}
                       <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
                     </p>
                   )}
@@ -11320,7 +11358,7 @@ function StitchExportSection({
                 <Check size={15} /> 拼接完成
               </p>
               <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                {result.segmentCount}段硬切成 {formatClockSec(result.durationSec)} ·{" "}
+                {result.segmentCount}段整段硬切成 {formatClockSec(result.durationSec)} ·{" "}
                 {result.width}×{result.height} · {result.fps}fps · H.264/AAC。
                 {result.reusedExistingOutput
                   ? `已更新已有成片「${result.outputTitle}」为第${result.versionNumber}版（共${result.versionCount}版）。`
@@ -12193,7 +12231,7 @@ function GenerationQueueSection({
               </span>
             </label>
             <Hint label="一镜到底队列">
-              每段生成完成自动取当前版尾帧、建参考节点连到下一段图1首帧，再启动下一段，不切镜；每段拼词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）。某段失败，后面的段停在「等待上一段」不启动，只重试失败段成功后自动继续。开始队列时整条链会按这个开关标记或取消一镜到底；关着就是原来的队列行为。
+              每段生成完成自动取当前版尾帧、建参考节点连到下一段图1首帧，再启动下一段，不切镜；每段拼词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）和速度恒定（承接段开头同速不加速起步、非最后一段结尾不减速收束，防接缝顿挫）。某段失败，后面的段停在「等待上一段」不启动，只重试失败段成功后自动继续。开始队列时整条链会按这个开关标记或取消一镜到底；关着就是原来的队列行为。
             </Hint>
           </div>
 
@@ -13198,7 +13236,7 @@ function Inspector({
                   ? oneTakeState.prevHasResult
                     ? `上一段「${oneTakeState.prev.title || "上一段"}」已有结果${oneTakeState.prevVersionNumber != null ? `（当前第${oneTakeState.prevVersionNumber}版）` : ""}，尾帧还没连入。点下面按钮会自动取尾帧连作图1首帧再生成，不切镜。`
                     : `上一段「${oneTakeState.prev.title || "上一段"}」还没有生成结果，没有尾帧可取。先生成上一段，或用整链排队生成（一镜到底开关打开时自动承接）。这一段不会按镜头切换偷偷生成。`
-                  : `图1「${oneTakeState.tail?.title || "尾帧"}」是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}的尾帧，本段第一帧与该图完全一致，不切镜。生成拼词自动带景别锁定：同景别、人物占画面高度不变，开头3秒禁止拉远和重新构图。`}
+                  : `图1「${oneTakeState.tail?.title || "尾帧"}」是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}的尾帧，本段第一帧与该图完全一致，不切镜。生成拼词自动带景别锁定（同景别、人物占画面高度不变，开头3秒禁止拉远和重新构图）和速度恒定（开头保持与上一段相同速度、不加速起步；后面还有承接段时结尾不减速收束）。`}
             </p>
             <div className="mt-2 flex flex-wrap gap-2">
               {oneTakeState.stale && (

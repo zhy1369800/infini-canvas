@@ -98,14 +98,28 @@
 //   composed prompt automatically (SHOT_SCALE_LOCK_LINE): the tail
 //   frame is a soft reference, and without a quantified shot-scale lock
 //   the model pulls back in the opening seconds and the hard-cut seam
-//   suddenly shrinks.
+//   suddenly shrinks. Beside it rides the 速度恒定句 (SPEED_LOCK_*_LINE):
+//   a continuation segment opens at the previous segment's speed with
+//   no accelerate-from-rest start-up, and every segment that a no-cut
+//   seam continues from ends without decelerating or settling (the
+//   chain's last segment may come to a natural stop) — generated
+//   segments otherwise ease out at the tail and ease in at the head,
+//   and the hard-cut seam visibly stutters. A brief that already states
+//   either half in its own words is not given a second copy.
 // - 分段拼接导出： from any segment, the 接上一段 chain is resolved
 //   (forks/merges need an explicit path choice, cycles and missing or
 //   still-generating segments block the export), then the host ffmpeg
 //   (server/src/privileged.ts) hard-cut concatenates each segment's
-//   current version into one H.264/AAC MP4. The result lands on a
-//   拼接成片 video node beside the chain — never linked into the chain —
-//   and re-exporting the same chain appends a new version there.
+//   current version, whole and untouched, into one H.264/AAC MP4 —
+//   every seam （一镜到底 / 尾帧承接 / 镜头切换 alike) keeps both
+//   segments entire, so the film runs about the segment sum and its
+//   file name/duration say the real length. Seam trimming was tried
+//   and dropped: on fast camera moves the cut-out frames read as a
+//   visible slice jump, worse than the brief speed pause; the stutter
+//   is handled at generation time by the 速度恒定句 above instead. The
+//   result lands on a 拼接成片 video node beside the chain — never
+//   linked into the chain — and re-exporting the same chain appends a
+//   new version there.
 // - 手动一致性检查： the panel's 「检查一致性」 button — and only that
 //   click — sends the current result (the picture itself, or a video's
 //   first/middle/last frames captured by the client) plus the linked
@@ -1931,6 +1945,61 @@ type SeamMode = "one-take" | "first-frame" | "shot-cut";
 const SHOT_SCALE_LOCK_LINE =
   "景别锁定：全程保持与首帧（上一段尾帧）同一景别、同一焦段、同一机位高度和同一距镜头距离，人物占画面高度与首帧一致；开头3秒禁止拉远、变焦缩小和重新构图，不得突然缩小或跳变到更宽的构图。除非本段提示词明确写了连续推近或拉远，否则景别不变化；即使明确写了，也只能从首帧景别靠连续镜头运动缓慢过渡，不得跳变。其他参考图只锁各自标注的职责（脸、服装、背景等），不采用它们的构图和景别。";
 
+/**
+ * 速度恒定句，紧跟景别锁定注入一镜到底 / 首帧锁定承接段的拼词。
+ * Generated segments ease in at the head (the first frame is a still,
+ * then motion accelerates up to speed) and ease out at the tail, so a
+ * hard-cut seam reads as decelerate → pause → accelerate even when the
+ * frames match. Two halves, injected independently by composePrompt:
+ * the opening half on every no-cut continuation segment (open at the
+ * previous segment's speed, never accelerate from rest), and the
+ * ending half on every segment a no-cut seam continues from (end at
+ * full speed, never decelerate or settle — the chain's last segment
+ * gets no ending half and may come to a natural stop; the first
+ * segment gets only the ending half). This line is the only seam
+ * stutter defence: stitch export concatenates segments whole (seam
+ * trimming read as a slice jump and was dropped), so the generated
+ * motion itself must not ease at the edges. A brief that already
+ * states a half in similar words
+ * （手写「保持与上一段相同速度」「结尾不减速」之类） is not given a
+ * second copy of that half.
+ */
+const SPEED_LOCK_OPENING_LINE =
+  "速度恒定（开头）：本段第一帧起就保持与上一段结尾相同的镜头运动速度、主体运动速度和运动方向，直接以那个速度继续运动；禁止从静止或慢速加速起步，禁止开头停顿、迟疑或重新起步，开头几帧的速度不得低于上一段结尾的速度。";
+const SPEED_LOCK_ENDING_LINE =
+  "速度恒定（结尾）：本段结尾保持当前镜头运动速度和主体运动速度匀速延续到最后一帧，禁止减速、停顿和收束停住，不要为了收尾把速度降下来；最后一帧仍在以同样的速度运动，为下一段承接留出连续速度。";
+
+/** Hand-written equivalents of the opening half, in the user's words. */
+function speedOpeningAlreadyStated(text: string): boolean {
+  return (
+    /速度恒定（开头）|速度恒定(?![（(]结尾[）)])[^。；\n]{0,24}(开头|起步|加速)|速度恒定(?![（(](开头|结尾)[）)])|速度保持不变|全程匀速|全程保持[^。；\n]{0,16}速度/.test(
+      text,
+    ) ||
+    /(保持|维持)[^。；\n]{0,12}相同(的)?(运动)?速度/.test(text) ||
+    /(保持|维持|延续)[^。；\n]{0,20}(与上一段|和上一段|上一段结尾|同上一段)[^。；\n]{0,16}速度/.test(
+      text,
+    ) ||
+    /(与上一段|和上一段)[^。；\n]{0,16}(相同|一致|一样)[^。；\n]{0,8}速度/.test(text) ||
+    /(不|不要|禁止|不得|别)[^。；\n]{0,6}加速起步|不从静止[^。；\n]{0,10}(加速|起步)|开头[^。；\n]{0,16}(不加速|不要加速|禁止加速|不重新起步|不停顿)/.test(
+      text,
+    )
+  );
+}
+
+/** Hand-written equivalents of the ending half, in the user's words. */
+function speedEndingAlreadyStated(text: string): boolean {
+  return (
+    /速度恒定（结尾）|速度恒定(?![（(]开头[）)])[^。；\n]{0,24}(结尾|减速|收束)|速度恒定(?![（(](开头|结尾)[）)])|速度保持不变|全程匀速|全程保持[^。；\n]{0,16}速度/.test(
+      text,
+    ) ||
+    /(结尾|最后)[^。；\n]{0,20}(不减速|不要减速|禁止减速|不得减速|不收束|不要收束|不停顿|匀速)/.test(
+      text,
+    ) ||
+    /(不|不要|禁止|不得|别)[^。；\n]{0,6}(减速收束|减速停|收束停住)/.test(text) ||
+    /匀速[^。；\n]{0,16}(到最后一帧|延续到结尾|延续至结尾|保持到结尾)/.test(text)
+  );
+}
+
 function seamModeOf(node: NodeRow, refs: IncomingRef[]): SeamMode | null {
   if (!refs.some((r) => r.node.kind === "video")) return null;
   if (parseMeta(node.meta).oneTake === true) return "one-take";
@@ -1958,6 +2027,56 @@ function linkedTailRefs(refs: IncomingRef[], prevSegmentId: number): IncomingRef
     const m = parseMeta(r.node.meta);
     return m.frameOf === prevSegmentId && (m.role === "尾帧" || r.edge.label === "首帧");
   });
+}
+
+/**
+ * Is the seam prev → next a no-cut continuation （一镜到底 / 尾帧承接）?
+ * True when the next segment is marked 一镜到底 (its first frame must
+ * be the previous segment's tail frame, auto-extracted at generation)
+ * or already carries the previous segment's tail frame linked in as
+ * its first frame. A hand-specified first frame from elsewhere is
+ * 首帧锁定 for prompt purposes, but the seam against this previous
+ * segment is still a cut, so it does not count here. This definition
+ * drives the ending half of the 速度恒定句 (only a segment continued
+ * this way must not decelerate into its tail); stitch export does not
+ * trim any seam, no-cut or shot-cut.
+ */
+async function isNoCutSeam(
+  ctx: Ctx,
+  prevSegment: NodeRow,
+  nextSegment: NodeRow,
+): Promise<boolean> {
+  if (parseMeta(nextSegment.meta).oneTake === true) return true;
+  const refs = await incomingRefs(ctx, nextSegment.id);
+  return linkedTailRefs(refs, prevSegment.id).length > 0;
+}
+
+/**
+ * Does some next segment continue from this one without a cut? Reads
+ * the outgoing 接上一段 edges (a fork counts when any branch continues
+ * no-cut). The chain's last segment returns false, so it gets no
+ * ending speed lock and may come to a natural stop.
+ */
+async function hasNoCutNextSegment(
+  ctx: Ctx,
+  node: NodeRow,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const outgoing = await db
+    .select()
+    .from(schema.edges)
+    .where(
+      and(eq(schema.edges.fromId, node.id), isNull(schema.edges.deletedAt)),
+    )
+    .orderBy(asc(schema.edges.id));
+  for (const edge of outgoing) {
+    if (edge.label !== "接上一段") continue;
+    const next = await getNodeIncludingDeleted(ctx, edge.toId);
+    if (!next || next.deletedAt) continue;
+    if (next.kind !== "video" || isStitchedOutputNode(next)) continue;
+    if (await isNoCutSeam(ctx, node, next)) return true;
+  }
+  return false;
 }
 
 interface TailFrameState {
@@ -2385,12 +2504,34 @@ async function composePrompt(
   // pull back from. Only a brief that already carries a 景别锁定 (the
   // user's own wording, or a one-take split segment's built-in line)
   // suppresses the injected copy, so it is never stated twice.
-  if (prevSegment && (seam === "one-take" || seam === "first-frame")) {
+  // 速度恒定 rides in the same spot, in two independent halves: the
+  // opening half on the same no-cut continuation segments （开头保持与
+  // 上一段相同速度、不加速起步）, and the ending half on every segment
+  // a no-cut seam continues from （结尾不减速收束） — which includes
+  // the chain's first segment (no 景别锁定 there, nothing to lock to
+  // yet) and excludes the last segment, which may stop naturally.
+  // Each half is suppressed only by a brief that already states that
+  // half in similar words, so hand-written wording is never doubled
+  // and a brief covering one half still gets the other.
+  if (node.kind === "video") {
     const briefText = [
       node.body,
       ...linkedPromptRefs(refs).map((r) => r.node.body),
+      meta.openingState ?? "",
+      meta.endingState ?? "",
+      meta.negative ?? "",
     ].join("\n");
-    if (!briefText.includes("景别锁定")) lines.push(SHOT_SCALE_LOCK_LINE);
+    if (prevSegment && (seam === "one-take" || seam === "first-frame")) {
+      if (!briefText.includes("景别锁定")) lines.push(SHOT_SCALE_LOCK_LINE);
+      if (!speedOpeningAlreadyStated(briefText))
+        lines.push(SPEED_LOCK_OPENING_LINE);
+    }
+    if (
+      (await hasNoCutNextSegment(ctx, node)) &&
+      !speedEndingAlreadyStated(briefText)
+    ) {
+      lines.push(SPEED_LOCK_ENDING_LINE);
+    }
   }
   // The auto-written shot-cut opening note is stale once a first frame is
   // specified; never let it contradict first-frame lock in the prompt.
@@ -3680,6 +3821,7 @@ async function backgroundGenerationPayload(
       ? [
           "注意承接方式：一镜到底。图1是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续，不要切到新构图。",
           SHOT_SCALE_LOCK_LINE,
+          SPEED_LOCK_OPENING_LINE,
           "",
         ]
       : seam === "shot-cut"
@@ -3691,9 +3833,18 @@ async function backgroundGenerationPayload(
         ? [
             "注意承接方式：这一段已指定首帧/上一段尾帧，首帧锁定、不切镜，开头与那一帧状态一致。",
             SHOT_SCALE_LOCK_LINE,
+            SPEED_LOCK_OPENING_LINE,
             "",
           ]
         : []),
+    // Ending half of the speed lock, restated for the generation task
+    // like the shot-scale lock above: in a one-take queue every segment
+    // but the last is continued no-cut; outside a queue composePrompt
+    // already injected it into the prompt when a no-cut next segment
+    // exists, and the prompt is sent verbatim either way.
+    ...(opts?.oneTake && opts.queuePosition < opts.queueTotal
+      ? [SPEED_LOCK_ENDING_LINE, ""]
+      : []),
     isVideo
       ? "用视频生成工具生成这一段（每段最长约10秒，不要试图生成更长）。"
       : "用图片生成工具生成，带上上面的参考图并严格按锁定分工使用。",
@@ -7247,8 +7398,8 @@ return [
 "3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。参考图编号按下面给的顺序：第2段起图1固定是上一段尾帧，其余参考图从图2起顺延，prompt 里提到参考图时必须用这个编号，不要把锁脸/锁服装等写成图1。",
 "4. 每段写明 openingState 和 endingState。endingState 写清结尾冻结状态：人物位置、朝向、景别与人物占画面高度、距镜头距离、镜头高度、镜头运动方向与速度、道具状态、光线与声音停在哪。第2段起 openingState 必须与上一段 endingState 完全一致（逐字相同），prompt 开头从那个状态继续动作，不重置姿势、不跳时间、不换构图、不拉远景别。第1段 openingState 写开场状态。",
 source.firstFrameRefs.length
-? `5. 已指定首帧/尾帧参考，只属于第1段：第1段从那一帧开始、不切镜；第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。不要在任何一段写镜头切换、新镜头、新构图。`
-: `5. 第1段是连续镜头的开场，prompt 第一行写：「承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。」第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。不要在任何一段写镜头切换、新镜头、新构图。`,
+? `5. 已指定首帧/尾帧参考，只属于第1段：第1段从那一帧开始、不切镜；第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。速度恒定句（承接段开头保持与上一段相同速度、不加速起步；除最后一段外每段结尾不减速收束）由生成拼词自动注入，不要写进 prompt；但段内节拍也不要写结尾减速收束或后段开头加速起步，最后一段可自然收尾。不要在任何一段写镜头切换、新镜头、新构图。`
+: `5. 第1段是连续镜头的开场，prompt 第一行写：「承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。」第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。速度恒定句（承接段开头保持与上一段相同速度、不加速起步；除最后一段外每段结尾不减速收束）由生成拼词自动注入，不要写进 prompt；但段内节拍也不要写结尾减速收束或后段开头加速起步，最后一段可自然收尾。不要在任何一段写镜头切换、新镜头、新构图。`,
 "6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
 "7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
 "8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
@@ -12043,7 +12194,7 @@ export const Actions = {
 
   exportStitchedVideo: defineAction({
     description:
-      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), hard-cut stitches each segment's current version into one H.264/AAC MP4 via host ffmpeg, and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Returns the download URL and file name; failure creates no half-finished node.",
+      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), hard-cut stitches each segment's current version whole and untouched into one H.264/AAC MP4 via host ffmpeg (no seam trimming at 一镜到底 / 尾帧承接 / 镜头切换 seams — the film runs about the segment sum, and duration/file name report the real length), and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Returns the download URL and file name; failure creates no half-finished node.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
@@ -12157,7 +12308,7 @@ export const Actions = {
           durationSec: stitched.segments[i]?.durationSec ?? 0,
         }));
         const composition =
-          `由 ${chain.segments.length} 段当前版按链顺序硬切拼接（无转场、不改内容）：\n` +
+          `由 ${chain.segments.length} 段当前版按链顺序整段硬切拼接（无转场、不改内容）：\n` +
           segmentSnapshots
             .map(
               (s, i) =>

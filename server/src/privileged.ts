@@ -4,12 +4,17 @@
 // The portable action layer resolves the segment chain and validates that
 // every segment has a current result; this privileged handler does the
 // one thing actions cannot: run the host's ffmpeg/ffprobe over the blob
-// files. Segments are hard-cut concatenated (no transitions, no content
-// changes) into one MP4 — H.264 + AAC, one resolution (the largest
-// segment's, aspect preserved with black padding, never stretched), one
-// frame rate, silent AAC padded in for segments without an audio track,
-// and every segment trimmed/padded to its probed duration so audio and
-// video stay aligned across each seam.
+// files. Segments are hard-cut concatenated (no transitions) into one
+// MP4 — H.264 + AAC, one resolution (the largest segment's, aspect
+// preserved with black padding, never stretched), one frame rate,
+// silent AAC padded in for segments without an audio track, and every
+// segment trimmed/padded to its probed duration so audio and video stay
+// aligned across each seam. Every segment goes in whole — no seam
+// trimming at 一镜到底 / 尾帧承接 seams: cutting the stutter frames out
+// was tried and read as a visible slice jump on fast camera moves
+// (the picture position leaps), worse than the brief speed pause, so
+// the stutter is handled at generation time instead by the 速度恒定
+// prompt constraint (see actions.ts SPEED_LOCK_*_LINE).
 //
 // If ffmpeg is unavailable or a segment cannot be probed/decoded, the
 // handler throws a plain-language error and writes nothing; the action
@@ -21,9 +26,9 @@ import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  definePrivilegedContracts,
-  definePrivilegedHandlers,
-  z,
+definePrivilegedContracts,
+definePrivilegedHandlers,
+z,
 } from "@hatch/space-sdk";
 
 // The contract must be self-contained: the build extracts this literal
@@ -311,25 +316,30 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       const filters: string[] = [];
       const concatInputs: string[] = [];
       for (const [i, probe] of probes.entries()) {
-        const dur = probe.durationSec.toFixed(3);
+        // Whole segment, head to tail: no seam trimming (see header).
+        const start = "0.0000";
+        const end = probe.durationSec.toFixed(4);
+        const kept = end;
         // Normalize picture: fit inside the target frame without
         // stretching, pad the rest black, one frame rate, then pad/trim
-        // to the segment's probed duration so the seam lands exactly
-        // where the segment ends.
+        // to the whole probed duration so the seam lands exactly where
+        // the segment ends.
         filters.push(
           `[${i}:v:0]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,` +
             `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p,` +
-            `tpad=stop_mode=clone:stop_duration=2,trim=0:${dur},setpts=PTS-STARTPTS[v${i}]`,
+            `tpad=stop_mode=clone:stop_duration=2,trim=${start}:${end},setpts=PTS-STARTPTS[v${i}]`,
         );
         if (probe.hasAudio) {
+          // Same window as the picture, so sound does not slide across
+          // the seam; apad first so a short audio track still fills it.
           filters.push(
-            `[${i}:a:0]aresample=48000:out_chlayout=stereo,apad=whole_dur=${dur},atrim=0:${dur},asetpts=PTS-STARTPTS[a${i}]`,
+            `[${i}:a:0]aresample=48000:out_chlayout=stereo,apad=whole_dur=${end},atrim=${start}:${end},asetpts=PTS-STARTPTS[a${i}]`,
           );
         } else {
-          // No audio track: pad silence of exactly this segment's length
-          // so later segments' sound does not slide earlier.
+          // No audio track: pad silence of exactly the kept length so
+          // later segments' sound does not slide earlier.
           filters.push(
-            `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:${dur},asetpts=PTS-STARTPTS[a${i}]`,
+            `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:${kept},asetpts=PTS-STARTPTS[a${i}]`,
           );
         }
         concatInputs.push(`[v${i}][a${i}]`);
