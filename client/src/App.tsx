@@ -1110,9 +1110,11 @@ function stitchSegmentStateText(node: CanvasNode): string {
  * 一镜到底接缝判定，mirroring the server's isNoCutSeam: a seam is a
  * no-cut continuation when the next segment is marked 一镜到底， or
  * already carries the previous segment's tail frame linked in as its
- * first frame. Only used to label the seam in the stitch panel —
- * stitch export concatenates every segment whole either way, so the
- * film runs about the segment sum.
+ * first frame. Stitch export joins such a seam with a 4-frame
+ * cross-dissolve (~0.17s at 24fps, the film runs that much shorter
+ * per dissolved seam; a too-short neighbour falls back to a hard
+ * cut) and hard-cuts every 镜头切换 seam whole — this labels the seam
+ * in the stitch panel the same way.
  */
 function stitchSeamOneTake(
   prev: CanvasNode,
@@ -8034,7 +8036,13 @@ function NodeCard({
     chips.push("拼接成片");
     if (node.meta.durationSec) chips.push(formatClockSec(node.meta.durationSec));
     if (node.meta.stitchedFrom?.length) {
-      chips.push(`${node.meta.stitchedFrom.length}段硬切`);
+      // Films exported before the 4-frame dissolve carry no count and
+      // are all hard-cut, which is what the chip says for them.
+      chips.push(
+        node.meta.stitchDissolvedSeamCount
+          ? `${node.meta.stitchedFrom.length}段 · ${node.meta.stitchDissolvedSeamCount}处4帧溶解`
+          : `${node.meta.stitchedFrom.length}段硬切`,
+      );
     }
   } else if (node.kind === "video") {
     chips.push(`约${node.meta.durationSec ?? 10}秒`);
@@ -10800,7 +10808,9 @@ function formatClockSec(sec: number): string {
  * chain): resolves the whole 接上一段 chain from whichever segment is
  * open, lists every segment's current version / probed duration /
  * state, previews the seams by playing the current versions back to
- * back, and hard-cut stitches them into one MP4 on export. Forks need
+ * back, and stitches them into one MP4 on export — 一镜到底 / 尾帧承接
+ * seams with a 4-frame cross-dissolve, 镜头切换 seams hard-cut whole.
+ * Forks need
  * an explicit path choice, cycles and missing/generating segments
  * block export with the culprits named, and per-segment downloads stay
  * available as the fallback if server stitching ever fails.
@@ -10866,14 +10876,32 @@ function StitchExportSection({
       i > 0 &&
       stitchSeamOneTake(displaySegments[i - 1] as CanvasNode, n, nodes, edges),
   ).length;
+  // Each dissolved 一镜到底 seam overlaps 4 frames (~0.17s at 24fps), so
+  // the film runs that much shorter than the segment sum; a neighbour
+  // probed too short to dissolve (server falls back to a hard cut
+  // there) does not count. The exported duration/file name always
+  // report the probed real length — this only keeps the panel's
+  // estimate honest.
+  const dissolveOverlapSec =
+    displaySegments.filter((n, i) => {
+      if (i === 0) return false;
+      const prev = displaySegments[i - 1] as CanvasNode;
+      if (!stitchSeamOneTake(prev, n, nodes, edges)) return false;
+      const prevDur = probed[probeKey(prev)]?.durationSec;
+      const dur = probed[probeKey(n)]?.durationSec;
+      return (prevDur == null || prevDur > 0.34) && (dur == null || dur > 0.34);
+    }).length *
+    (4 / 24);
   const totalProbedSec = probedDurations.every((d) => d != null)
-    ? probedDurations.reduce((sum, d) => sum + (d ?? 0), 0)
+    ? probedDurations.reduce((sum, d) => sum + (d ?? 0), 0) -
+      dissolveOverlapSec
     : null;
-  const totalEstimatedSec = displaySegments.reduce(
-    (sum, n) =>
-      sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
-    0,
-  );
+  const totalEstimatedSec =
+    displaySegments.reduce(
+      (sum, n) =>
+        sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
+      0,
+    ) - dissolveOverlapSec;
 
   const [previewIndex, setPreviewIndex] = useState(0);
   const [previewAutoplay, setPreviewAutoplay] = useState(false);
@@ -10914,10 +10942,14 @@ function StitchExportSection({
       queryClient.invalidateQueries();
       setResult(r);
       setFailure(null);
+      const seamText =
+        r.dissolvedSeamCount > 0
+          ? `${r.segmentCount}段拼接（${r.dissolvedSeamCount}处一镜到底接缝4帧溶解）成`
+          : `${r.segmentCount}段整段硬切成`;
       onNotice(
         r.reusedExistingOutput
-          ? `拼接好了：${r.segmentCount}段整段硬切成 ${formatClockSec(r.durationSec)}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
-          : `拼接好了：${r.segmentCount}段整段硬切成 ${formatClockSec(r.durationSec)}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
+          ? `拼接好了：${seamText} ${formatClockSec(r.durationSec)}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
+          : `拼接好了：${seamText} ${formatClockSec(r.durationSec)}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
       );
     },
     onError: (e) => {
@@ -10943,10 +10975,10 @@ function StitchExportSection({
         <Hint label="拼接导出">
           {isStitchedOutput(node)
             ? "这是拼接成片节点，不属于分段链。下面是它来源链的当前状态；重新拼接会用各段现在的当前版更新这个节点为新版本，旧成片保留在版本历史里。"
-            : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版硬切拼接（不加转场）成一条 MP4，统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。拼接用每段现在的当前版（恢复过旧版就用恢复后的那版），分辨率以最大一段为准等比缩放补边、不拉伸。"}
-          {" 每段整段拼接、不切掉任何一帧，总时长约等于各段之和，文件名和时长按实际成片算。一镜到底接缝的顿挫靠生成时拼词的速度恒定约束减轻（承接段开头同速不加速、非最后一段结尾不减速）。"}
+            : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版拼接成一条 MP4：一镜到底/尾帧承接接缝做4帧交叉溶解（按成片帧率，24fps约0.17秒，画面和声音同时长溶解），镜头切换接缝整段硬切、不加转场。统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。拼接用每段现在的当前版（恢复过旧版就用恢复后的那版），分辨率以最大一段为准等比缩放补边、不拉伸。"}
+          {" 不做接缝修剪、不切掉任何一帧；每处溶解接缝成片短约0.17秒，总时长约等于各段之和减去溶解重叠，文件名和时长按实际成片算。某段太短不足以溶解时，那处接缝退回硬切。一镜到底接缝的顿挫靠生成时拼词的速度恒定约束加这4帧溶解一起减轻（承接段开头同速不加速、非最后一段结尾不减速）。"}
           {oneTakeSeamCount > 0
-            ? ` 这条链有 ${oneTakeSeamCount} 处一镜到底/尾帧承接接缝。某段尾帧与上一段当前版不一致时，先在那段面板按当前版重新取尾帧并重新生成，接缝才对得上。`
+            ? ` 这条链有 ${oneTakeSeamCount} 处一镜到底/尾帧承接接缝，导出时逐处4帧溶解。某段尾帧与上一段当前版不一致时，先在那段面板按当前版重新取尾帧并重新生成，接缝才对得上。`
             : ""}
         </Hint>
         <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
@@ -10974,6 +11006,9 @@ function StitchExportSection({
             )
             .join("、")}{" "}
           拼成
+          {node.meta.stitchDissolvedSeamCount
+            ? `（${node.meta.stitchDissolvedSeamCount}处一镜到底接缝4帧溶解）`
+            : ""}
           {node.meta.stitchWidth && node.meta.stitchHeight
             ? `，${node.meta.stitchWidth}×${node.meta.stitchHeight}`
             : ""}
@@ -11096,7 +11131,11 @@ function StitchExportSection({
                         previewAt(previewIndex + 1, true);
                       } else {
                         setPreviewAutoplay(false);
-                        onNotice("接缝预览播完了：每段播完自动硬切到下一段，就是导出成片的切法");
+                        onNotice(
+                          oneTakeSeamCount > 0
+                            ? "接缝预览播完了：连播是逐段硬切预览，导出时一镜到底接缝会做4帧溶解、镜头切换接缝硬切"
+                            : "接缝预览播完了：每段播完自动硬切到下一段，就是导出成片的切法",
+                        );
                       }
                     }}
                   />
@@ -11120,7 +11159,16 @@ function StitchExportSection({
                 </button>
                 <span className="shrink-0 px-1 text-[11px] text-[var(--dim)]">
                   {previewIndex + 1 < displaySegments.length
-                    ? `播完硬切 → 第${previewIndex + 2}段`
+                    ? nextPreviewSegment &&
+                      previewSegment &&
+                      stitchSeamOneTake(
+                        previewSegment,
+                        nextPreviewSegment,
+                        nodes,
+                        edges,
+                      )
+                      ? `播完 → 第${previewIndex + 2}段（导出时4帧溶解）`
+                      : `播完硬切 → 第${previewIndex + 2}段`
                     : "最后一段"}
                 </span>
                 <button
@@ -11151,7 +11199,17 @@ function StitchExportSection({
                         nodes,
                         edges,
                       )
-                        ? `接缝：一镜到底 · 整段硬切 → 第${i + 1}段`
+                        ? (() => {
+                            const prevDur =
+                              probed[
+                                probeKey(displaySegments[i - 1] as CanvasNode)
+                              ]?.durationSec;
+                            const dur = probe?.durationSec;
+                            return (prevDur != null && prevDur <= 0.34) ||
+                              (dur != null && dur <= 0.34)
+                              ? `接缝：一镜到底 · 段太短，退回硬切 → 第${i + 1}段`
+                              : `接缝：一镜到底 · 4帧溶解 → 第${i + 1}段`;
+                          })()
                         : `接缝：整段硬切 → 第${i + 1}段`}
                       <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
                     </p>
@@ -11320,7 +11378,7 @@ function StitchExportSection({
               <Download size={16} />
             )}
             {exportMutation.isPending
-              ? "正在拼接…硬切合并中，别重复点"
+              ? "正在拼接…合并中，别重复点"
               : ambiguous
                 ? "先选一条路径再拼接"
                 : blockers.length > 0
@@ -11333,8 +11391,9 @@ function StitchExportSection({
           {exportMutation.isPending && (
             <p className="mt-2 flex items-center gap-1.5 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]">
               <Loader2 size={13} className="animate-spin" />
-              拼接中：正在统一分辨率/帧率并硬切合并 {displaySegments.length}{" "}
-              段，好了会存成成片节点并给出下载。
+              拼接中：正在统一分辨率/帧率并
+              {oneTakeSeamCount > 0 ? "按接缝溶解/硬切" : "硬切"}合并{" "}
+              {displaySegments.length} 段，好了会存成成片节点并给出下载。
             </p>
           )}
 
@@ -11358,7 +11417,10 @@ function StitchExportSection({
                 <Check size={15} /> 拼接完成
               </p>
               <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                {result.segmentCount}段整段硬切成 {formatClockSec(result.durationSec)} ·{" "}
+                {result.dissolvedSeamCount > 0
+                  ? `${result.segmentCount}段拼接（${result.dissolvedSeamCount}处一镜到底接缝4帧溶解）成`
+                  : `${result.segmentCount}段整段硬切成`}{" "}
+                {formatClockSec(result.durationSec)} ·{" "}
                 {result.width}×{result.height} · {result.fps}fps · H.264/AAC。
                 {result.reusedExistingOutput
                   ? `已更新已有成片「${result.outputTitle}」为第${result.versionNumber}版（共${result.versionCount}版）。`
@@ -12724,6 +12786,7 @@ function Inspector({
           stitchHeight: undefined,
           stitchFps: undefined,
           stitchFileName: undefined,
+          stitchDissolvedSeamCount: undefined,
         },
       });
       // A copied 人物档案 keeps its hung reference pictures (same order

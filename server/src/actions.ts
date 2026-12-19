@@ -109,17 +109,21 @@
 // - 分段拼接导出： from any segment, the 接上一段 chain is resolved
 //   (forks/merges need an explicit path choice, cycles and missing or
 //   still-generating segments block the export), then the host ffmpeg
-//   (server/src/privileged.ts) hard-cut concatenates each segment's
-//   current version, whole and untouched, into one H.264/AAC MP4 —
-//   every seam （一镜到底 / 尾帧承接 / 镜头切换 alike) keeps both
-//   segments entire, so the film runs about the segment sum and its
-//   file name/duration say the real length. Seam trimming was tried
-//   and dropped: on fast camera moves the cut-out frames read as a
-//   visible slice jump, worse than the brief speed pause; the stutter
-//   is handled at generation time by the 速度恒定句 above instead. The
-//   result lands on a 拼接成片 video node beside the chain — never
-//   linked into the chain — and re-exporting the same chain appends a
-//   new version there.
+//   (server/src/privileged.ts) joins each segment's current version
+//   into one H.264/AAC MP4. Seam treatment follows isNoCutSeam: a
+//   一镜到底 / 尾帧承接 seam gets a 4-frame cross-dissolve (xfade fade +
+//   acrossfade, 4 frames at the output frame rate, ~0.167s at 24fps),
+//   so the film runs about 0.17s shorter per dissolved seam; a 镜头切换
+//   seam stays a whole-segment hard cut, and a too-short neighbour
+//   falls back to a hard cut too. Seam trimming stays dropped: on fast
+//   camera moves the cut-out frames read as a visible slice jump,
+//   worse than the brief speed pause — the dissolve overlaps the two
+//   segments' own frames instead of removing time, and the 速度恒定句
+//   above still handles the stutter at generation time. Duration and
+//   file name report the probed real length. The result lands on a
+//   拼接成片 video node beside the chain — never linked into the
+//   chain — and re-exporting the same chain appends a new version
+//   there.
 // - 手动一致性检查： the panel's 「检查一致性」 button — and only that
 //   click — sends the current result (the picture itself, or a video's
 //   first/middle/last frames captured by the client) plus the linked
@@ -238,6 +242,11 @@ const metaSchema = z
     stitchHeight: z.number().int().min(2).max(8192).optional(),
     stitchFps: z.number().min(1).max(120).optional(),
     stitchFileName: z.string().max(300).optional(),
+    // How many seams of the current film were joined with the 4-frame
+    // cross-dissolve （一镜到底 / 尾帧承接 seams; 镜头切换 seams hard-cut).
+    // Absent on films exported before the dissolve existed — those are
+    // all hard-cut, which is exactly how the chip reads them.
+    stitchDissolvedSeamCount: z.number().int().min(0).max(49).optional(),
     // 人物档案 (character profile): body holds 人物特征 （脸型/发型/年龄感）,
     // these two hold the fixed outfit and the prohibitions. Linked into
     // an image/video node, all three texts plus the profile's hung
@@ -278,6 +287,7 @@ function stripStitchIdentity(meta: Meta): Meta {
     stitchHeight: undefined,
     stitchFps: undefined,
     stitchFileName: undefined,
+    stitchDissolvedSeamCount: undefined,
   };
 }
 
@@ -1956,10 +1966,11 @@ const SHOT_SCALE_LOCK_LINE =
  * ending half on every segment a no-cut seam continues from (end at
  * full speed, never decelerate or settle — the chain's last segment
  * gets no ending half and may come to a natural stop; the first
- * segment gets only the ending half). This line is the only seam
- * stutter defence: stitch export concatenates segments whole (seam
- * trimming read as a slice jump and was dropped), so the generated
- * motion itself must not ease at the edges. A brief that already
+ * segment gets only the ending half). Together with the 4-frame
+ * cross-dissolve stitch export applies at these seams, this line is
+ * the seam stutter defence (seam trimming read as a slice jump and
+ * stays dropped), so the generated motion itself must not ease at the
+ * edges. A brief that already
  * states a half in similar words
  * （手写「保持与上一段相同速度」「结尾不减速」之类） is not given a
  * second copy of that half.
@@ -2038,8 +2049,10 @@ function linkedTailRefs(refs: IncomingRef[], prevSegmentId: number): IncomingRef
  * 首帧锁定 for prompt purposes, but the seam against this previous
  * segment is still a cut, so it does not count here. This definition
  * drives the ending half of the 速度恒定句 (only a segment continued
- * this way must not decelerate into its tail); stitch export does not
- * trim any seam, no-cut or shot-cut.
+ * this way must not decelerate into its tail) and stitch export's
+ * seam treatment: a no-cut seam is joined with a 4-frame
+ * cross-dissolve, every other seam hard-cuts whole (no seam is ever
+ * trimmed).
  */
 async function isNoCutSeam(
   ctx: Ctx,
@@ -12194,7 +12207,7 @@ export const Actions = {
 
   exportStitchedVideo: defineAction({
     description:
-      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), hard-cut stitches each segment's current version whole and untouched into one H.264/AAC MP4 via host ffmpeg (no seam trimming at 一镜到底 / 尾帧承接 / 镜头切换 seams — the film runs about the segment sum, and duration/file name report the real length), and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Returns the download URL and file name; failure creates no half-finished node.",
+      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), stitches each segment's current version into one H.264/AAC MP4 via host ffmpeg — 一镜到底 / 尾帧承接 seams get a 4-frame cross-dissolve (xfade fade + acrossfade at the output frame rate, ~0.167s at 24fps, so the film runs about 0.17s shorter per such seam; a too-short neighbour falls back to a hard cut), 镜头切换 seams stay whole-segment hard cuts, and no seam is ever trimmed — and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Duration and file name report the probed real length; dissolvedSeamCount says how many seams actually dissolved. Returns the download URL and file name; failure creates no half-finished node.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
@@ -12210,6 +12223,7 @@ export const Actions = {
       height: z.number(),
       fps: z.number(),
       segmentCount: z.number(),
+      dissolvedSeamCount: z.number(),
       versionNumber: z.number(),
       versionCount: z.number(),
       reusedExistingOutput: z.boolean(),
@@ -12234,6 +12248,7 @@ export const Actions = {
       height: number;
       fps: number;
       segmentCount: number;
+      dissolvedSeamCount: number;
       versionNumber: number;
       versionCount: number;
       reusedExistingOutput: boolean;
@@ -12274,6 +12289,20 @@ export const Actions = {
       if (stitchInFlight.has(lockKey)) {
         throw new Error("这条链正在拼接中，等这次完成再导出");
       }
+      // Seam treatment per segment: a 一镜到底 / 尾帧承接 continuation
+      // (isNoCutSeam — same definition the 速度恒定句 uses) dissolves
+      // into the previous segment over 4 frames; a 镜头切换 seam
+      // hard-cuts whole. The host still falls back to a hard cut when
+      // a neighbour is too short to dissolve, and reports which seams
+      // actually dissolved.
+      const dissolveFromPrev = await Promise.all(
+        chain.segments.map(async (node, i) => {
+          if (i === 0) return false;
+          const prev = chain.segments[i - 1] as NodeRow;
+          return isNoCutSeam(ctx, prev, node);
+        }),
+      );
+
       stitchInFlight.add(lockKey);
       try {
         let stitched: PrivilegedResponse<typeof privileged.stitchVideos>;
@@ -12283,6 +12312,7 @@ export const Actions = {
             segments: chain.segments.map((node, i) => ({
               blobKey: results[i]?.blobKey as string,
               title: node.title || `第${i + 1}段`,
+              dissolveFromPrev: dissolveFromPrev[i] ?? false,
             })),
           });
         } catch (error) {
@@ -12307,8 +12337,21 @@ export const Actions = {
           versionNumber: results[i]?.versionNumber ?? null,
           durationSec: stitched.segments[i]?.durationSec ?? 0,
         }));
+        const dissolvedSeamCount = stitched.seams.filter(
+          (s) => s.dissolved,
+        ).length;
+        const seamSummary =
+          dissolvedSeamCount === 0
+            ? "整段硬切拼接（无转场、不改内容）"
+            : dissolvedSeamCount === chain.segments.length - 1
+              ? `拼接（一镜到底接缝 ${dissolvedSeamCount} 处 4帧交叉溶解，每处成片短约0.17秒）`
+              : `拼接（一镜到底接缝 ${dissolvedSeamCount} 处 4帧交叉溶解、每处成片短约0.17秒，镜头切换接缝整段硬切）`;
+        const stitchModelName =
+          dissolvedSeamCount > 0
+            ? `拼接 · ${chain.segments.length}段（${dissolvedSeamCount}处4帧溶解）`
+            : `硬切拼接 · ${chain.segments.length}段`;
         const composition =
-          `由 ${chain.segments.length} 段当前版按链顺序整段硬切拼接（无转场、不改内容）：\n` +
+          `由 ${chain.segments.length} 段当前版按链顺序${seamSummary}：\n` +
           segmentSnapshots
             .map(
               (s, i) =>
@@ -12326,6 +12369,7 @@ export const Actions = {
           stitchHeight: stitched.height,
           stitchFps: stitched.fps,
           stitchFileName: fileName,
+          stitchDissolvedSeamCount: dissolvedSeamCount,
           durationSec: Math.min(3600, Math.max(0.1, stitched.durationSec)),
           orientation:
             stitched.width > stitched.height
@@ -12382,7 +12426,7 @@ export const Actions = {
               blobKey,
               contentType: "video/mp4",
               method: "stitch",
-              modelName: `硬切拼接 · ${chain.segments.length}段`,
+              modelName: stitchModelName,
               metaPatch,
             });
           } catch (error) {
@@ -12458,7 +12502,7 @@ export const Actions = {
               blobKey,
               contentType: "video/mp4",
               method: "stitch",
-              modelName: `硬切拼接 · ${chain.segments.length}段`,
+              modelName: stitchModelName,
               metaPatch,
             });
           } catch (error) {
@@ -12484,6 +12528,7 @@ export const Actions = {
           height: stitched.height,
           fps: stitched.fps,
           segmentCount: chain.segments.length,
+          dissolvedSeamCount,
           versionNumber: saved.versionNumber,
           versionCount: saved.versionCount,
           reusedExistingOutput: !!existingOutput,
