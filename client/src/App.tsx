@@ -4508,6 +4508,34 @@ function CanvasApp() {
       return !prev;
     });
   }, []);
+  // Left zoom controls auto-hide: shown on open and whenever summoned
+  // by double-tapping blank canvas (see handlePointerUp), then slide
+  // away after a few idle seconds. Hovering, keyboard focus, or
+  // tapping the controls themselves keeps them up; the countdown
+  // restarts from the last interaction.
+  const [zoomControlsVisible, setZoomControlsVisible] = useState(true);
+  const zoomHideTimer = useRef<number | undefined>(undefined);
+  const zoomControlsHovered = useRef(false);
+  const zoomControlsFocused = useRef(false);
+  const lastBlankTap = useRef({ at: 0, x: 0, y: 0 });
+  const scheduleZoomControlsHide = useCallback((delayMs = 3500) => {
+    window.clearTimeout(zoomHideTimer.current);
+    zoomHideTimer.current = window.setTimeout(() => {
+      if (zoomControlsHovered.current || zoomControlsFocused.current) {
+        scheduleZoomControlsHide(1000);
+        return;
+      }
+      setZoomControlsVisible(false);
+    }, delayMs);
+  }, []);
+  const showZoomControls = useCallback(() => {
+    setZoomControlsVisible(true);
+    scheduleZoomControlsHide();
+  }, [scheduleZoomControlsHide]);
+  useEffect(() => {
+    scheduleZoomControlsHide();
+    return () => window.clearTimeout(zoomHideTimer.current);
+  }, [scheduleZoomControlsHide]);
   // Canvas pixel size, for the minimap's viewport rectangle.
   const [containerSize, setContainerSize] = useState({ w: 0, h: 0 });
   // 删除撤销提示栈： each deletion gets its own toast + 撤销 button for
@@ -5502,7 +5530,22 @@ function CanvasApp() {
       // because selection opens the inspector panel over the canvas.
       // Opening the panel is reserved for a tap below.
     } else if (!g.moved && e.type !== "pointercancel") {
-      // A tap.
+      // A tap. Double-tap / double-click on blank canvas summons the
+      // auto-hidden left zoom controls (and restarts their idle
+      // countdown); a grouping frame's empty interior counts as blank
+      // here, since that is where most empty space sits. Single taps
+      // keep their existing behavior below.
+      const tappedKind = g.nodeId != null ? nodeById.get(g.nodeId)?.kind : null;
+      if (connectFrom == null && (g.nodeId == null || tappedKind === "frame")) {
+        const now = Date.now();
+        const last = lastBlankTap.current;
+        if (now - last.at < 350 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 48) {
+          lastBlankTap.current = { at: 0, x: 0, y: 0 };
+          showZoomControls();
+        } else {
+          lastBlankTap.current = { at: now, x: e.clientX, y: e.clientY };
+        }
+      }
       if (connectFrom != null && g.nodeId != null && g.nodeId !== connectFrom) {
         const from = nodeById.get(connectFrom);
         const to = nodeById.get(g.nodeId);
@@ -5935,8 +5978,38 @@ function CanvasApp() {
         </div>
       </div>
 
-      {/* Zoom controls */}
-      <div className="absolute left-3 top-1/2 flex -translate-y-1/2 flex-col items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 p-1 shadow-lg backdrop-blur">
+      {/* Zoom controls + minimap toggle (icon only, below fit-all).
+          Auto-hides after a few idle seconds; double-tap blank canvas
+          to summon it back. While hidden it is visibility:hidden +
+          pointer-events-none, so it neither blocks canvas taps nor
+          takes keyboard focus. */}
+      <div
+        className={`absolute left-3 top-1/2 flex flex-col items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 p-1 shadow-lg backdrop-blur transition-[transform,opacity,visibility] duration-300 motion-reduce:transition-none ${
+          zoomControlsVisible ? "opacity-100" : "pointer-events-none invisible opacity-0"
+        }`}
+        style={{
+          transform: `translate(${zoomControlsVisible ? "0%" : "-140%"}, -50%)`,
+        }}
+        onPointerEnter={() => {
+          zoomControlsHovered.current = true;
+          window.clearTimeout(zoomHideTimer.current);
+        }}
+        onPointerLeave={() => {
+          zoomControlsHovered.current = false;
+          scheduleZoomControlsHide(2500);
+        }}
+        onPointerDownCapture={() => scheduleZoomControlsHide()}
+        onFocus={() => {
+          zoomControlsFocused.current = true;
+          window.clearTimeout(zoomHideTimer.current);
+        }}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            zoomControlsFocused.current = false;
+            scheduleZoomControlsHide(2500);
+          }
+        }}
+      >
         <button
           type="button"
           aria-label="放大"
@@ -5964,6 +6037,18 @@ function CanvasApp() {
         >
           <Maximize size={16} />
         </button>
+        <span aria-hidden className="h-px w-5 bg-[var(--border)]" />
+        <button
+          type="button"
+          aria-label={minimapCollapsed ? "展开小地图" : "收起小地图"}
+          aria-expanded={!minimapCollapsed}
+          className={`flex h-9 w-9 items-center justify-center rounded-full hover:bg-[var(--surface-2)] ${
+            minimapCollapsed ? "" : "bg-[var(--surface-2)] text-[var(--cyan)]"
+          }`}
+          onClick={toggleMinimap}
+        >
+          <MapIcon size={16} />
+        </button>
       </div>
 
       {searchOpen && (
@@ -5981,25 +6066,26 @@ function CanvasApp() {
         />
       )}
 
-      {/* Minimap + fit-all, bottom-right above the add toolbar; undo
-          toasts and notices render above it (z-50) so it never covers
-          them. Collapsed state is remembered across visits. */}
-      <div className="absolute bottom-0 right-3 z-30 pb-safe">
-        <div className="mb-[92px]">
-          <MiniMap
-            nodes={nodes}
-            overrides={overrides}
-            viewport={viewport}
-            containerSize={containerSize}
-            selectedId={selectedId}
-            highlightId={highlight?.id ?? null}
-            collapsed={minimapCollapsed}
-            onToggleCollapsed={toggleMinimap}
-            onPanTo={panToWorldCenter}
-            onFitAll={() => fitView(nodes, true, true)}
-          />
+      {/* Minimap panel, bottom-right above the add toolbar, only while
+          expanded; its toggle is the icon button in the left zoom
+          controls. Undo toasts and notices render above it (z-50) so
+          it never covers them. Collapsed state is remembered across
+          visits. */}
+      {!minimapCollapsed && (
+        <div className="absolute bottom-0 right-3 z-30 pb-safe">
+          <div className="mb-[92px]">
+            <MiniMap
+              nodes={nodes}
+              overrides={overrides}
+              viewport={viewport}
+              containerSize={containerSize}
+              selectedId={selectedId}
+              highlightId={highlight?.id ?? null}
+              onPanTo={panToWorldCenter}
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {connectFrom != null && (
         <div className="absolute left-1/2 top-16 flex -translate-x-1/2 items-center gap-3 rounded-full bg-[var(--accent)] px-4 py-2 text-sm text-[var(--on-accent)] shadow-xl">
@@ -6329,11 +6415,12 @@ function CanvasApp() {
 
 /**
  * 小地图： every live node as a kind-colored thumbnail rectangle plus
- * the current viewport frame, bottom-right. Click or drag pans the
- * canvas (zoom kept); 适应全部节点 sits with it, expanded or
- * collapsed. Bounds cover all nodes and the visible area, so the
- * viewport frame is always on the map. Node moves (drag overrides)
- * and add/delete flow in through props, so it stays live.
+ * the current viewport frame, bottom-right. Rendered only while
+ * expanded; the toggle lives in the left zoom controls. Click or
+ * drag pans the canvas (zoom kept). Bounds cover all nodes and the
+ * visible area, so the viewport frame is always on the map. Node
+ * moves (drag overrides) and add/delete flow in through props, so
+ * it stays live.
  */
 function MiniMap({
   nodes,
@@ -6342,10 +6429,7 @@ function MiniMap({
   containerSize,
   selectedId,
   highlightId,
-  collapsed,
-  onToggleCollapsed,
   onPanTo,
-  onFitAll,
 }: {
   nodes: CanvasNode[];
   overrides: Record<number, Override>;
@@ -6353,10 +6437,7 @@ function MiniMap({
   containerSize: { w: number; h: number };
   selectedId: number | null;
   highlightId: number | null;
-  collapsed: boolean;
-  onToggleCollapsed: () => void;
   onPanTo: (worldX: number, worldY: number) => void;
-  onFitAll: () => void;
 }) {
   const mapRef = useRef<HTMLDivElement>(null);
   const [mapSize, setMapSize] = useState({ w: 0, h: 0 });
@@ -6370,7 +6451,7 @@ function MiniMap({
     const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [collapsed]);
+  }, []);
 
   // World-space visible rectangle from the viewport transform.
   const visible = {
@@ -6416,71 +6497,17 @@ function MiniMap({
     onPanTo(worldX, worldY);
   };
 
-  if (collapsed) {
-    return (
-      <div className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/92 p-1 shadow-lg backdrop-blur">
-        <button
-          type="button"
-          aria-label="展开小地图"
-          aria-expanded={false}
-          onClick={onToggleCollapsed}
-          className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--surface-2)]"
-          style={{ minHeight: 34 }}
-        >
-          <MapIcon size={15} className="text-[var(--cyan)]" />
-          小地图
-          <ChevronUp size={13} className="text-[var(--dim)]" />
-        </button>
-        <button
-          type="button"
-          aria-label="适应全部节点"
-          disabled={nodes.length === 0}
-          onClick={onFitAll}
-          className="flex h-[34px] w-[34px] items-center justify-center rounded-full hover:bg-[var(--surface-2)] disabled:opacity-40"
-          style={{ minHeight: 34 }}
-        >
-          <Maximize size={15} />
-        </button>
-      </div>
-    );
-  }
-
   const visiblePos = toMap(visible.x, visible.y);
   return (
     <section
       aria-label="小地图"
       className="w-[168px] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]/94 shadow-xl backdrop-blur sm:w-[212px]"
     >
-      <div className="flex items-center gap-1 px-2.5 pb-1 pt-2">
-        <MapIcon size={14} className="shrink-0 text-[var(--cyan)]" aria-hidden />
-        <span className="whitespace-nowrap text-xs font-medium">小地图</span>
-        <button
-          type="button"
-          aria-label="适应全部节点"
-          disabled={nodes.length === 0}
-          onClick={onFitAll}
-          className="ml-auto flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] disabled:opacity-40"
-          style={{ minHeight: 30 }}
-        >
-          <Maximize size={13} />
-          <span className="hidden whitespace-nowrap sm:inline">适应全部</span>
-        </button>
-        <button
-          type="button"
-          aria-label="收起小地图"
-          aria-expanded={true}
-          onClick={onToggleCollapsed}
-          className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-2)]"
-          style={{ minHeight: 30 }}
-        >
-          <ChevronDown size={15} />
-        </button>
-      </div>
       <div
         ref={mapRef}
         role="application"
         aria-label={`小地图，共${nodes.length}个节点，点击或拖动平移画布`}
-        className="canvas-bg relative mx-2 h-[104px] touch-none select-none overflow-hidden rounded-xl border border-[var(--border)] sm:h-[132px]"
+        className="canvas-bg relative mx-2 mt-2 h-[104px] touch-none select-none overflow-hidden rounded-xl border border-[var(--border)] sm:h-[132px]"
         style={{ backgroundSize: "14px 14px", cursor: "pointer" }}
         onPointerDown={(e) => {
           draggingRef.current = true;
