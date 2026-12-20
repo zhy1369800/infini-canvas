@@ -9,22 +9,12 @@
 // stretched), one frame rate, silent AAC padded in for segments without
 // an audio track, and every segment trimmed/padded to its probed
 // duration so audio and video stay aligned across each seam. Seam
-// treatment follows the action layer's per-segment dissolveFromPrev flag
-// (set only at 一镜到底 / 尾帧承接 seams, where the next segment continues
-// the same shot from the previous tail frame): those seams get a 4-frame
-// cross-dissolve (xfade fade + acrossfade of the same length, 4 frames
-// at the output frame rate — about 0.167s at 24fps), so the film runs
-// about 0.17s shorter per dissolved seam and the residual speed pause
-// at the seam is blended over instead of landing as a hard step. Every
-// other seam （镜头切换） stays a whole-segment hard cut. No seam trimming
-// anywhere: cutting the stutter frames out was tried and read as a
-// visible slice jump on fast camera moves (the picture position leaps),
-// worse than the brief speed pause — the dissolve overlaps the two
-// segments' own frames instead of removing time from either side, and
-// the 速度恒定 prompt constraint (see actions.ts SPEED_LOCK_*_LINE)
-// still handles the stutter at generation time. A segment too short to
-// dissolve (either neighbour no longer than twice the dissolve) falls
-// back to a hard cut at that seam, reported in the response seams.
+// handling is per seam （三层接缝处理第三层）: a 一镜到底/尾帧承接 seam
+// gets a 4-frame cross-dissolve (xfade fade + acrossfade at the output
+// frame rate, no frames trimmed beyond the dissolve overlap itself) so
+// the tail-frame hand-off does not flash; a 智能切镜 seam stays a hard
+// cut. A segment too short to hold the dissolve falls back to a hard
+// cut at that seam, and the response reports which seams dissolved.
 //
 // If ffmpeg is unavailable or a segment cannot be probed/decoded, the
 // handler throws a plain-language error and writes nothing; the action
@@ -53,11 +43,12 @@ export const privileged = definePrivilegedContracts({
           z.object({
             blobKey: z.string().min(1).max(1000),
             title: z.string().max(200),
-            // True only when this segment continues the previous one
-            // without a cut （一镜到底 / 尾帧承接）: that seam is joined
-            // with a 4-frame cross-dissolve instead of a hard cut.
-            // Always false for the first segment and at 镜头切换 seams.
-            dissolveFromPrev: z.boolean(),
+            /**
+             * Seam into this segment is 一镜到底/尾帧承接： join with a
+             * 4-frame cross-dissolve instead of a hard cut. Ignored on
+             * the first segment; 智能切镜 seams pass false.
+             */
+            dissolveFromPrev: z.boolean().optional(),
           }),
         )
         .min(1)
@@ -69,6 +60,10 @@ export const privileged = definePrivilegedContracts({
       width: z.number(),
       height: z.number(),
       fps: z.number(),
+      /** Seams actually dissolved (short segments fall back to hard cut). */
+      dissolvedSeamCount: z.number(),
+      /** Per seam into segments[1..]: true when that seam dissolved. */
+      dissolvedSeams: z.array(z.boolean()),
       segments: z.array(
         z.object({
           durationSec: z.number(),
@@ -76,15 +71,6 @@ export const privileged = definePrivilegedContracts({
           height: z.number(),
           fps: z.number(),
           hasAudio: z.boolean(),
-        }),
-      ),
-      // One entry per seam (segments.length - 1), in chain order:
-      // whether that seam actually dissolved (a too-short neighbour
-      // falls back to a hard cut) and the dissolve length used.
-      seams: z.array(
-        z.object({
-          dissolved: z.boolean(),
-          durationSec: z.number(),
         }),
       ),
     }),
@@ -339,89 +325,74 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       const outputPath = join(workDir, "stitched.mp4");
       const filters: string[] = [];
       for (const [i, probe] of probes.entries()) {
-        // Whole segment, head to tail: no seam trimming (see header).
-        const start = "0.0000";
-        const end = probe.durationSec.toFixed(4);
-        const kept = end;
+        const dur = probe.durationSec.toFixed(3);
         // Normalize picture: fit inside the target frame without
         // stretching, pad the rest black, one frame rate, then pad/trim
-        // to the whole probed duration so the seam lands exactly where
-        // the segment ends. settb=AVTB gives every segment the same
-        // timebase, which xfade requires of both its inputs.
+        // to the segment's probed duration so the seam lands exactly
+        // where the segment ends.
         filters.push(
           `[${i}:v:0]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,` +
             `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p,` +
-            `tpad=stop_mode=clone:stop_duration=2,trim=${start}:${end},setpts=PTS-STARTPTS,settb=AVTB[v${i}]`,
+            // settb=AVTB: xfade refuses inputs whose timebases differ,
+            // and concat output is AVTB while fps output is 1/fps.
+            `tpad=stop_mode=clone:stop_duration=2,trim=0:${dur},setpts=PTS-STARTPTS,settb=AVTB[v${i}]`,
         );
         if (probe.hasAudio) {
-          // Same window as the picture, so sound does not slide across
-          // the seam; apad first so a short audio track still fills it.
           filters.push(
-            `[${i}:a:0]aresample=48000:out_chlayout=stereo,apad=whole_dur=${end},atrim=${start}:${end},asetpts=PTS-STARTPTS[a${i}]`,
+            `[${i}:a:0]aresample=48000:out_chlayout=stereo,apad=whole_dur=${dur},atrim=0:${dur},asetpts=PTS-STARTPTS[a${i}]`,
           );
         } else {
-          // No audio track: pad silence of exactly the kept length so
-          // later segments' sound does not slide earlier.
+          // No audio track: pad silence of exactly this segment's length
+          // so later segments' sound does not slide earlier.
           filters.push(
-            `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:${kept},asetpts=PTS-STARTPTS[a${i}]`,
+            `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:${dur},asetpts=PTS-STARTPTS[a${i}]`,
           );
         }
       }
-      // Join the normalized segments one seam at a time. A 一镜到底 /
-      // 尾帧承接 seam (dissolveFromPrev) overlaps the accumulated film's
-      // last 4 frames with the next segment's first 4 frames: xfade
-      // fade for picture, acrossfade of the same length for sound, so
-      // the film runs one dissolve shorter per such seam. A 镜头切换
-      // seam is a plain concat hard cut. Short-segment guard: if either
-      // neighbour is no longer than twice the dissolve, the dissolve
-      // would swallow most of it (and a middle segment's two dissolves
-      // would overlap each other), so that seam falls back to a hard
-      // cut and is reported as not dissolved.
+      // Join pairwise so each seam keeps its own treatment: 一镜到底/
+      // 尾帧承接 seams dissolve over 4 output frames (xfade fade +
+      // acrossfade, offset at the accumulated end minus the dissolve,
+      // so no frames are trimmed beyond the overlap), 智能切镜 seams
+      // hard-cut via concat. A side too short to hold the dissolve
+      // (accumulated film or next segment ≤ dissolve length) falls
+      // back to a hard cut at that seam.
       const dissolveSec = 4 / fps;
-      const seams: { dissolved: boolean; durationSec: number }[] = [];
-      let curV = "[v0]";
-      let curA = "[a0]";
-      let curDur = (probes[0] as Probe).durationSec;
+      const dissolvedSeams: boolean[] = [];
+      let curV = "v0";
+      let curA = "a0";
+      let curDur = probes[0]?.durationSec ?? 0;
       for (let i = 1; i < probes.length; i++) {
         const probe = probes[i] as Probe;
-        const prevProbe = probes[i - 1] as Probe;
-        const last = i === probes.length - 1;
-        const outV = last ? "[vout]" : `[vx${i}]`;
-        const outA = last ? "[aout]" : `[ax${i}]`;
-        const dissolve =
+        const wantDissolve =
           args.segments[i]?.dissolveFromPrev === true &&
-          prevProbe.durationSec > dissolveSec * 2 &&
-          probe.durationSec > dissolveSec * 2 &&
-          curDur > dissolveSec;
-        if (dissolve) {
+          curDur > dissolveSec &&
+          probe.durationSec > dissolveSec;
+        const nextV = i === probes.length - 1 ? "vout" : `vx${i}`;
+        const nextA = i === probes.length - 1 ? "aout" : `ax${i}`;
+        if (wantDissolve) {
           const offset = Math.max(0, curDur - dissolveSec);
           filters.push(
-            `${curV}[v${i}]xfade=transition=fade:duration=${dissolveSec.toFixed(6)}:offset=${offset.toFixed(6)}[vj${i}]`,
+            `[${curV}][v${i}]xfade=transition=fade:duration=${dissolveSec.toFixed(6)}:offset=${offset.toFixed(6)}[${nextV}]`,
           );
           filters.push(
-            `${curA}[a${i}]acrossfade=d=${dissolveSec.toFixed(6)}[aj${i}]`,
+            `[${curA}][a${i}]acrossfade=d=${dissolveSec.toFixed(6)}[${nextA}]`,
           );
-          curDur = curDur + probe.durationSec - dissolveSec;
-          seams.push({ dissolved: true, durationSec: dissolveSec });
+          curDur += probe.durationSec - dissolveSec;
+          dissolvedSeams.push(true);
         } else {
           filters.push(
-            `${curV}${curA}[v${i}][a${i}]concat=n=2:v=1:a=1[vj${i}][aj${i}]`,
+            `[${curV}][${curA}][v${i}][a${i}]concat=n=2:v=1:a=1[${nextV}][${nextA}]`,
           );
-          curDur = curDur + probe.durationSec;
-          seams.push({ dissolved: false, durationSec: 0 });
+          curDur += probe.durationSec;
+          dissolvedSeams.push(false);
         }
-        // Re-stamp the joined picture at the output frame rate before
-        // the next seam: xfade output carries no frame-rate metadata,
-        // and a following xfade then misplaces the next segment by a
-        // frame (the film gains a frame per extra dissolve).
-        filters.push(`[vj${i}]fps=${fps},settb=AVTB${outV}`);
-        filters.push(`[aj${i}]anull${outA}`);
-        curV = outV;
-        curA = outA;
+        curV = nextV;
+        curA = nextA;
       }
       if (probes.length === 1) {
-        filters.push(`[v0]fps=${fps},settb=AVTB[vout]`, "[a0]anull[aout]");
+        filters.push("[v0]null[vout]", "[a0]anull[aout]");
       }
+      const dissolvedSeamCount = dissolvedSeams.filter(Boolean).length;
 
       const ffmpegArgs: string[] = ["-hide_banner", "-loglevel", "error", "-y"];
       for (const file of files) ffmpegArgs.push("-i", file);
@@ -434,15 +405,10 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         "[aout]",
         "-c:v",
         "libx264",
-        // Speed over marginal quality: the whole stitch request runs
-        // under the platform's 30s wall-clock budget, and veryfast/crf18
-        // re-encoding left longer chains no headroom (measured on the
-        // host: an 18s 720p clip encodes in ~10.9s at veryfast/crf18
-        // vs ~6.5s at superfast/crf21, with a smaller file).
         "-preset",
-        "superfast",
+        "veryfast",
         "-crf",
-        "21",
+        "18",
         "-profile:v",
         "high",
         "-pix_fmt",
@@ -495,6 +461,8 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         width: outProbe.width,
         height: outProbe.height,
         fps: outProbe.fps,
+        dissolvedSeamCount,
+        dissolvedSeams,
         segments: probes.map((p) => ({
           durationSec: p.durationSec,
           width: p.width,
@@ -502,7 +470,6 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
           fps: p.fps,
           hasAudio: p.hasAudio,
         })),
-        seams,
       };
     } finally {
       await rm(workDir, { recursive: true, force: true }).catch(() => undefined);

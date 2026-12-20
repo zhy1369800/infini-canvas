@@ -10,6 +10,12 @@ export const privileged = definePrivilegedContracts({
           z.object({
             blobKey: z.string().min(1).max(1000),
             title: z.string().max(200),
+            /**
+             * Seam into this segment is 一镜到底/尾帧承接： join with a
+             * 4-frame cross-dissolve instead of a hard cut. Ignored on
+             * the first segment; 智能切镜 seams pass false.
+             */
+            dissolveFromPrev: z.boolean().optional(),
           }),
         )
         .min(1)
@@ -21,6 +27,10 @@ export const privileged = definePrivilegedContracts({
       width: z.number(),
       height: z.number(),
       fps: z.number(),
+      /** Seams actually dissolved (short segments fall back to hard cut). */
+      dissolvedSeamCount: z.number(),
+      /** Per seam into segments[1..]: true when that seam dissolved. */
+      dissolvedSeams: z.array(z.boolean()),
       segments: z.array(
         z.object({
           durationSec: z.number(),

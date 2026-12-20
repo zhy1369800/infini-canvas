@@ -209,7 +209,11 @@ export const generationQueues = sqliteTable("generation_queues", {
   })
     .notNull()
     .default("running"),
-  /** 一镜到底 run: auto tail-frame hand-off between segments. */
+  /**
+   * Derived summary only: true when at least one seam in the run is
+   * 一镜到底. Per-item seamMode snapshots govern execution; old queues
+   * without snapshots fall back to this whole-chain flag.
+   */
   oneTake: integer("one_take", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
@@ -236,6 +240,16 @@ export const generationQueueItems = sqliteTable("generation_queue_items", {
   /** 1-based position in the chain (kept on retry queues). */
   position: integer("position").notNull().default(1),
   titleSnapshot: text("title_snapshot").notNull().default(""),
+  /**
+   * Seam into this segment, snapshotted when the queue was created
+   * ("one-take" | "shot-cut" | "first-frame" | "opening"). Null on
+   * queues created before per-seam continuation; those derive from
+   * generation_queues.one_take / node meta.
+   */
+  seamMode: text("seam_mode", {
+    enum: ["one-take", "shot-cut", "first-frame", "opening"],
+  }),
+  seamLabel: text("seam_label"),
   status: text("status", {
     enum: [
       "queued",

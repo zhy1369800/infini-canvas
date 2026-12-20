@@ -7,7 +7,6 @@ useMemo,
 useRef,
 useState,
 type PointerEvent as ReactPointerEvent,
-type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -845,15 +844,15 @@ function consistencyStatusClass(status: ConsistencyStatus): string {
 }
 
 /**
- * Seam rule for chained video segments: a specified first frame (or the
- * previous segment's tail frame) locks the opening with no cut; without
- * one, the default is shot-cut continuation （镜头切换承接）. A segment
- * marked 一镜到底 (meta.oneTake) is its own seam: 图1 must be the
- * previous segment's tail frame, auto-extracted at generation time;
- * until it is linked the segment is 等待上一段尾帧 and never generates
- * shot-cut instead. Mirrors the server's seamModeOf.
+ * Per-seam continuation for chained video segments, mirroring the
+ * server: each seam separately is 一镜到底 tail-frame hand-off or
+ * 智能切镜 (stored on the downstream segment; old nodes derive from
+ * meta.oneTake / cutType / a linked first frame). Mixed chains are
+ * normal — seam 1 can wait for a tail frame while seam 2 smart-cuts.
  */
 type SeamMode = "one-take" | "first-frame" | "shot-cut";
+type SeamChoice = "one-take" | "shot-cut";
+type NoCutInterval = NonNullable<Meta["noCutIntervals"]>[number];
 
 function isStitchedOutput(node: CanvasNode): boolean {
   return node.kind === "video" && node.meta.isStitchedOutput === true;
@@ -870,11 +869,1014 @@ function seamModeFor(
     !incoming.some((r) => r.from.kind === "video" && !isStitchedOutput(r.from))
   )
     return null;
-  if (node.meta.oneTake === true) return "one-take";
+  const choice = seamChoiceOfMeta(node.meta);
+  if (choice) return choice;
   const hasFirstFrame = effectiveRefsFor(node.id, nodes, edges).some((r) =>
     isFrameRef(r.edge, r.from),
   );
   return hasFirstFrame ? "first-frame" : "shot-cut";
+}
+
+function seamChoiceOfMeta(meta: Meta): SeamChoice | null {
+  if (meta.seamMode) return meta.seamMode;
+  if (meta.oneTake === true) return "one-take";
+  if (meta.cutType) return "shot-cut";
+  return null;
+}
+
+function isLegacyWholeOneTake(meta: Meta): boolean {
+  return (
+    meta.oneTake === true &&
+    !meta.seamMode &&
+    !(meta.noCutIntervals && meta.noCutIntervals.length > 0)
+  );
+}
+
+function prevSegmentFor(
+  node: CanvasNode,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+): CanvasNode | null {
+  return (
+    incomingFor(node.id, nodes, edges).find(
+      (r) => r.from.kind === "video" && !isStitchedOutput(r.from),
+    )?.from ?? null
+  );
+}
+
+function nextSegmentFor(
+  node: CanvasNode,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[],
+): CanvasNode | null {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  for (const edge of edges) {
+    if (edge.fromId !== node.id || edge.label !== "接上一段") continue;
+    const target = byId.get(edge.toId);
+    if (target && target.kind === "video" && !isStitchedOutput(target)) {
+      return target;
+    }
+  }
+  return null;
+}
+
+function seamSourceLabel(source: CutSource | undefined | null): string {
+  return source === "brief"
+    ? "按原稿"
+    : source === "user"
+      ? "手动改定"
+      : source === "model"
+        ? "模型按原稿判断"
+        : "旧节点推导";
+}
+
+function seamLabelForMeta(
+  meta: Meta,
+  seam: SeamMode | "opening" | null,
+): string {
+  if (seam === "one-take") return "一镜到底 · 尾帧承接";
+  if (seam === "first-frame") return "首帧锁定 · 不切镜";
+  if (seam === "shot-cut") {
+    const type = meta.cutType ?? "hard";
+    const source = meta.cutSource ?? "model";
+    return `智能切镜 · ${meta.cutLabel ?? cutTypeLabel(type, source)}`;
+  }
+  return "首段开场";
+}
+
+/**
+ * 智能分镜切镜类型， mirroring the server's cut helpers: the model
+ * chooses per seam (or the brief dictates it), the preview can change
+ * it, and changing it rewrites only the seam staging lines in both
+ * neighbouring prompts plus the cut-state notes on their ending/
+ * opening states. applySmartStoryboard re-derives the same lines
+ * server-side, so preview and canvas cannot drift. 动作衔接 is not a
+ * smart cut type — that is 一镜到底 tail-frame continuation.
+ */
+type StoryboardPlan = NonNullable<
+  ApiResponse<typeof api, "planSmartStoryboard">["plan"]
+>;
+type StoryboardSegmentPlan = StoryboardPlan["segments"][number];
+type CutType = NonNullable<StoryboardSegmentPlan["cutType"]>;
+type CutSource = NonNullable<StoryboardSegmentPlan["cutSource"]>;
+
+interface CutInfo {
+  type: CutType;
+  label: string;
+  reason: string;
+  detail: string;
+  source: CutSource;
+}
+
+const CUT_TYPE_OPTIONS: { type: CutType; label: string }[] = [
+  { type: "hard", label: "普通镜头切换 / 硬切" },
+  { type: "similar", label: "相似衔接" },
+  { type: "gaze", label: "视觉衔接（视线引导）" },
+  { type: "whip", label: "甩镜转场" },
+  { type: "occlusion", label: "遮挡转场" },
+];
+
+function cutTypeLabel(type: CutType, source: CutSource): string {
+  if (type !== "hard") {
+    return CUT_TYPE_OPTIONS.find((o) => o.type === type)?.label ?? type;
+  }
+  return source === "brief"
+    ? "硬切（按原稿）"
+    : source === "user"
+      ? "硬切"
+      : "普通镜头切换";
+}
+
+function cutSeamLabel(info: CutInfo): string {
+  return `智能切镜 · ${info.label}`;
+}
+
+function cutInfoFromSegment(
+  seg: StoryboardSegmentPlan | undefined,
+): CutInfo | null {
+  if (!seg?.cutType) return null;
+  const source = seg.cutSource ?? "model";
+  return {
+    type: seg.cutType,
+    label: seg.cutLabel ?? cutTypeLabel(seg.cutType, source),
+    reason: seg.cutChoiceReason ?? "",
+    detail: seg.cutDetail ?? "",
+    source,
+  };
+}
+
+/** Saved cut info on a canvas node; old nodes read as ordinary. */
+function cutInfoFromNode(node: CanvasNode): CutInfo {
+  const type = node.meta.cutType ?? "hard";
+  const source = node.meta.cutSource ?? "model";
+  return {
+    type,
+    label: node.meta.cutLabel ?? cutTypeLabel(type, source),
+    reason:
+      node.meta.cutReason ??
+      (node.meta.cutType
+        ? ""
+        : "旧节点未记录切镜类型，按普通镜头切换显示。"),
+    detail: node.meta.cutDetail ?? "",
+    source,
+  };
+}
+
+function stripCutConstraintLines(prompt: string): string {
+  return prompt
+    .split("\n")
+    .filter(
+      (line) =>
+        !/^\s*(承接方式：|结尾切镜准备|结尾一镜到底准备|切镜类型：|段内切镜：|无切镜区间：|景别锁定：|速度恒定（开头）：|速度恒定（结尾）：)/.test(line),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function cutIncomingLine(info: CutInfo): string {
+  switch (info.type) {
+    case "hard":
+      return info.source === "brief"
+        ? "承接方式：智能切镜 · 硬切（按原稿）。直接切到新镜头、新构图继续叙事，不加模糊、遮挡或构图呼应类转场约束；靠人物、场景锚点、光线、风格和声音承接。"
+        : `承接方式：智能切镜 · ${info.label}。切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图。`;
+    case "similar":
+      return `承接方式：智能切镜 · 切镜类型：相似衔接。开头以与上一段结尾相呼应的轮廓、构图或主色落点进入（呼应点：${info.detail}），让切点两侧形成匹配；只对齐呼应点，不要复刻上一段整幅画面。`;
+    case "gaze":
+      return `承接方式：智能切镜 · 切镜类型：视觉衔接（视线引导）。开头切到上一段主体视线所指的落点（${info.detail}），落点在画面中的位置与上一段视线方向对应，先让观众看清落点再继续本段动作。`;
+    case "whip":
+      return `承接方式：智能切镜 · 切镜类型：甩镜转场。开头延续上一段结尾的快速甩镜（${info.detail}），第一帧带明显运动模糊，随后迅速稳住进入本段画面；切点落在模糊帧上，不要先停稳再切。`;
+    case "occlusion":
+      return `承接方式：智能切镜 · 切镜类型：遮挡转场。开头先由与上一段结尾同一遮挡物占满画面（${info.detail}），随即移开露出本段画面；遮挡物移开前不要提前露出新场景。`;
+  }
+}
+
+function cutOutgoingLine(info: CutInfo): string {
+  switch (info.type) {
+    case "hard":
+      return info.source === "brief"
+        ? "结尾切镜准备（硬切，按原稿）：结尾停在动作停顿处，下一段直接切入，不做转场效果。"
+        : "结尾切镜准备（普通镜头切换）：结尾停在动作停顿处，下一段切到新镜头继续。";
+    case "similar":
+      return `结尾切镜准备（相似衔接）：结尾让${info.detail}形成明确呼应点并停住，下一段开头以相近的轮廓、构图或色彩落点承接。`;
+    case "gaze":
+      return `结尾切镜准备（视觉衔接）：结尾让主体视线明确指向${info.detail}并短暂停住，下一段顺着视线切到该落点。`;
+    case "whip":
+      return `结尾切镜准备（甩镜转场）：结尾${info.detail}快速甩镜，最后数帧形成明显运动模糊，下一段以同方向、同速度的模糊帧开头。`;
+    case "occlusion":
+      return `结尾切镜准备（遮挡转场）：结尾让${info.detail}贴近镜头并占满整个画面，最后停在完全遮挡状态，下一段开头由同一遮挡物移开露出新画面。`;
+  }
+}
+
+interface SeamDescriptor {
+  mode: SeamMode | "opening";
+  cut: CutInfo | null;
+}
+
+function oneTakeIncomingLine(): string {
+  return "承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。";
+}
+
+function oneTakeOutgoingLine(): string {
+  return "结尾一镜到底准备：结尾保持同一连续镜头、不切镜，人物位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度、道具状态和光线停在可冻结延续的状态；下一段第一帧与本段尾帧完全一致，从这一刻继续。";
+}
+
+// 一镜到底三层接缝前两层（景别锁定/速度恒定）， mirroring the server:
+// injected per seam into one-take/first-frame segments only, ending
+// half never on the last segment, handwritten equivalents not doubled.
+const SHOT_SCALE_LOCK_LINE =
+  "景别锁定：全程保持与首帧同一景别、同一焦段、同一机位高度和同一距镜头距离，人物占画面高度与首帧一致；开头3秒禁止拉远、变焦缩小和重新构图。原稿写了连续推近/拉远时，也只能从首帧景别缓慢连续过渡，不得跳变；其他参考图只锁各自职责，不采用它们的构图和景别。";
+const CONSTANT_SPEED_OPENING_LINE =
+  "速度恒定（开头）：本段第一帧起就保持与上一段结尾相同的镜头运动速度、主体运动速度和运动方向，直接以那个速度继续运动；禁止从静止或慢速加速起步，禁止开头停顿、迟疑或重新起步，开头几帧的速度不得低于上一段结尾的速度。";
+const CONSTANT_SPEED_ENDING_LINE =
+  "速度恒定（结尾）：本段结尾保持当前镜头运动速度和主体运动速度匀速延续到最后一帧，禁止减速、停顿和收束停住，不要为了收尾把速度降下来；最后一帧仍在以同样的速度运动，为下一段承接留出连续速度。";
+
+function threeLayerSeamLines(args: {
+  incomingContinuous: boolean;
+  openingContinuous: boolean;
+  outgoingContinuous: boolean;
+  userText: string;
+}): { head: string[]; tail: string[] } {
+  const prose = args.userText
+    .replace(/「[^」]*」|“[^”]*”|"[^"\n]*"/g, (m) => " ".repeat(m.length))
+    .split("\n")
+    .filter(
+      (line) =>
+        !/^\s*(承接方式：|结尾切镜准备|结尾一镜到底准备|切镜类型：|段内切镜：|无切镜区间：|景别锁定：|速度恒定（开头）：|速度恒定（结尾）：)/.test(
+          line,
+        ),
+    )
+    .join("\n");
+  const head: string[] = [];
+  if (
+    (args.incomingContinuous || args.openingContinuous) &&
+    !/景别锁定|同一景别|保持[^。；\n]{0,10}景别|景别[^。；\n]{0,10}(一致|不变|保持)|占画面高度[^。；\n]{0,8}(一致|不变)/.test(
+      prose,
+    )
+  ) {
+    head.push(SHOT_SCALE_LOCK_LINE);
+  }
+  if (
+    args.incomingContinuous &&
+    !/速度恒定（开头）|第一帧起[^。；\n]{0,40}速度|开头[^。；\n]{0,30}(上一段|上段)结尾[^。；\n]{0,20}速度|(禁止|不要|不得)[^。；\n]{0,20}(加速起步|静止起步|慢速起步|开头停顿|开头迟疑|重新起步)|以[^。；\n]{0,12}速度继续运动|速度不得低于[^。；\n]{0,12}结尾/.test(
+      prose,
+    )
+  ) {
+    head.push(CONSTANT_SPEED_OPENING_LINE);
+  }
+  const tail: string[] = [];
+  if (
+    args.outgoingContinuous &&
+    !/速度恒定（结尾）|结尾[^。；\n]{0,30}(匀速|保持[^。；\n]{0,12}速度)|(禁止|不要|不得)[^。；\n]{0,20}(减速|停顿收束|收束停住|把速度降下来)|匀速延续到最后一帧|最后一帧仍在[^。；\n]{0,16}速度/.test(
+      prose,
+    )
+  ) {
+    tail.push(CONSTANT_SPEED_ENDING_LINE);
+  }
+  return { head, tail };
+}
+
+function seamIncomingLine(seam: SeamDescriptor | null): string | null {
+  if (!seam) return null;
+  if (seam.mode === "one-take") return oneTakeIncomingLine();
+  if (seam.mode === "shot-cut") {
+    return cutIncomingLine(
+      seam.cut ?? {
+        type: "hard",
+        label: "普通镜头切换",
+        reason: "",
+        detail: "",
+        source: "model",
+      },
+    );
+  }
+  if (seam.mode === "first-frame") {
+    return "承接方式：首帧锁定、不切镜。开头与指定首帧/上一段尾帧的状态一致，从那里继续。";
+  }
+  return null;
+}
+
+function seamOutgoingLine(seam: SeamDescriptor | null): string | null {
+  if (!seam) return null;
+  if (seam.mode === "one-take") return oneTakeOutgoingLine();
+  if (seam.mode === "shot-cut") {
+    return cutOutgoingLine(
+      seam.cut ?? {
+        type: "hard",
+        label: "普通镜头切换",
+        reason: "",
+        detail: "",
+        source: "model",
+      },
+    );
+  }
+  return null;
+}
+
+function applySegmentConstraints(
+  prompt: string,
+  args: {
+    incoming: SeamDescriptor | null;
+    outgoing: SeamDescriptor | null;
+    internalCuts?: InternalCut[] | null;
+    noCutIntervals?: NoCutInterval[] | null;
+    legacyWholeOneTake?: boolean;
+    hasPrevSegment?: boolean;
+  },
+): string {
+  const body = stripCutConstraintLines(prompt);
+  const incomingLine = seamIncomingLine(args.incoming);
+  const outgoingLine = seamOutgoingLine(args.outgoing);
+  const incomingContinuous =
+    (args.incoming?.mode === "one-take" ||
+      args.incoming?.mode === "first-frame") &&
+    args.hasPrevSegment !== false;
+  const threeLayer = threeLayerSeamLines({
+    incomingContinuous,
+    openingContinuous:
+      !incomingContinuous &&
+      (args.incoming?.mode === "one-take" ||
+        args.incoming?.mode === "first-frame"),
+    outgoingContinuous:
+      args.outgoing?.mode === "one-take" ||
+      args.outgoing?.mode === "first-frame",
+    userText: prompt,
+  });
+  const preservedInternalLine =
+    !args.internalCuts && !args.noCutIntervals && !args.legacyWholeOneTake
+      ? (prompt
+          .split("\n")
+          .find((line) => /^\s*段内切镜：/.test(line))
+          ?.trim() ?? null)
+      : null;
+  const internalLine =
+    args.internalCuts || args.noCutIntervals
+      ? args.legacyWholeOneTake
+        ? null
+        : internalCutsLine(args.internalCuts ?? [], args.noCutIntervals ?? [])
+      : preservedInternalLine;
+  return [
+    ...(incomingLine ? [incomingLine] : []),
+    ...threeLayer.head,
+    ...(internalLine ? [internalLine] : []),
+    body,
+    ...(outgoingLine ? [outgoingLine] : []),
+    ...threeLayer.tail,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function stripCutStateNote(state: string): string {
+  return state
+    .replace(/（(?:切镜状态|一镜到底状态)：[^）]*）\s*$/, "")
+    .trim();
+}
+
+function withCutStateNote(
+  state: string,
+  info: CutInfo | null,
+  side: "incoming" | "outgoing",
+): string {
+  const base = stripCutStateNote(state);
+  if (!info || info.type === "hard") return base;
+  const note =
+    info.type === "similar"
+      ? side === "incoming"
+        ? `开头以呼应上一段结尾的轮廓/构图/主色落点进入（${info.detail}）`
+        : `结尾停在与下一段开头呼应的轮廓/构图/主色落点（${info.detail}）`
+      : info.type === "gaze"
+        ? side === "incoming"
+          ? `开头切到上一段视线所指落点（${info.detail}）`
+          : `结尾视线明确指向${info.detail}并停住`
+        : info.type === "whip"
+          ? side === "incoming"
+            ? `开头延续同方向快速甩镜与运动模糊（${info.detail}）后稳住`
+            : `结尾${info.detail}快速甩镜，最后数帧运动模糊`
+          : side === "incoming"
+            ? `开头由同一遮挡物占满画面后移开露出新画面（${info.detail}）`
+            : `结尾由${info.detail}占满整个画面、完全遮挡`;
+  return `${base}（切镜状态：${note}）`.slice(0, 2000);
+}
+
+function withSeamStateNote(
+  state: string,
+  seam: SeamDescriptor | null,
+  side: "incoming" | "outgoing",
+): string {
+  const base = stripCutStateNote(state);
+  if (!seam) return base;
+  if (seam.mode === "one-take") {
+    const note =
+      side === "incoming"
+        ? "开头与上一段尾帧完全一致，不切镜，人物位置、朝向、距镜头距离、镜头高度与道具状态从尾帧继续"
+        : "结尾保持同一连续镜头到尾帧，不切镜，人物位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度停在可冻结延续的状态";
+    return `${base}（一镜到底状态：${note}）`.slice(0, 2000);
+  }
+  if (seam.mode === "shot-cut") return withCutStateNote(base, seam.cut, side);
+  return base;
+}
+
+/**
+ * 段内切镜， mirroring the server's internal-cut helpers: each segment
+ * lists its internal cuts (beat point/type/reason/detail/source),
+ * brief-written cuts win, 动作衔接 is annotatable but never
+ * auto-chosen, prompts carry the injected 段内切镜/无切镜区间 line,
+ * and cuts inside a no-cut interval warn and are not injected.
+ */
+type InternalCut = StoryboardSegmentPlan["internalCuts"][number];
+type InternalCutType = InternalCut["type"];
+
+const INTERNAL_CUT_TYPE_OPTIONS: { type: InternalCutType; label: string }[] = [
+  { type: "hard", label: "普通镜头切换 / 硬切" },
+  { type: "similar", label: "相似衔接" },
+  { type: "gaze", label: "视觉衔接（视线引导）" },
+  { type: "whip", label: "甩镜转场" },
+  { type: "occlusion", label: "遮挡转场" },
+  { type: "action", label: "动作衔接" },
+];
+
+function internalCutLabel(type: InternalCutType, source: CutSource): string {
+  if (type !== "hard") {
+    return (
+      INTERNAL_CUT_TYPE_OPTIONS.find((o) => o.type === type)?.label ?? type
+    );
+  }
+  return source === "brief"
+    ? "硬切（按原稿）"
+    : source === "user"
+      ? "硬切"
+      : "普通镜头切换";
+}
+
+function fmtCutSec(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
+function internalCutConstraint(cut: InternalCut): string {
+  switch (cut.type) {
+    case "hard":
+      return cut.source === "brief"
+        ? "直接硬切到新景别/新构图，不加模糊、遮挡或构图呼应类转场效果"
+        : "普通镜头切换到新景别/新构图，靠人物、场景锚点、光线和声音承接";
+    case "similar":
+      return `切点两侧以${cut.detail}呼应（轮廓/构图/主色匹配），只对齐呼应点，不要复刻上一镜整幅画面`;
+    case "gaze":
+      return `切前让主体视线明确指向${cut.detail}，随即顺着视线切到该落点，落点位置与视线方向对应`;
+    case "whip":
+      return `切前${cut.detail}快速甩镜形成明显运动模糊，切点落在模糊帧上，下一镜以同方向模糊帧进入后迅速稳住`;
+    case "occlusion":
+      return `切前让${cut.detail}贴近镜头占满整个画面，在完全遮挡时切，下一镜由同一遮挡物移开露出新画面，移开前不要提前露出`;
+    case "action":
+      return `上一镜未完成的动作（${cut.detail}）在下一镜继续，动作方向、速度和人物位置与切前一致，不要重置姿势`;
+  }
+}
+
+const CIRCLED_CUTS = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳"];
+
+function normalizeNoCutIntervals(
+  raw: NoCutInterval[] | undefined | null,
+  durationSec?: number,
+): NoCutInterval[] {
+  if (!raw) return [];
+  const cap = durationSec != null ? Math.min(durationSec, 30) : 30;
+  const cleaned = raw
+    .map((interval) => ({
+      startSec: Math.round(Math.min(cap, Math.max(0, interval.startSec)) * 10) / 10,
+      endSec: Math.round(Math.min(cap, Math.max(0, interval.endSec)) * 10) / 10,
+      reason: interval.reason?.trim().slice(0, 1000) || undefined,
+      source: interval.source,
+    }))
+    .filter((interval) => interval.endSec > interval.startSec)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  const merged: NoCutInterval[] = [];
+  for (const interval of cleaned) {
+    const last = merged[merged.length - 1];
+    if (last && interval.startSec <= last.endSec + 0.05) {
+      last.endSec = Math.max(last.endSec, interval.endSec);
+      if (!last.reason && interval.reason) last.reason = interval.reason;
+      if (!last.source && interval.source) last.source = interval.source;
+    } else {
+      merged.push({ ...interval });
+    }
+  }
+  return merged.slice(0, 12);
+}
+
+function noCutIntervalLabel(interval: NoCutInterval): string {
+  return `${fmtCutSec(interval.startSec)}–${fmtCutSec(interval.endSec)}秒无切镜`;
+}
+
+function noCutIntervalsSummary(intervals: NoCutInterval[]): string {
+  if (intervals.length === 0) return "无无切镜区间";
+  return `无切镜区间${intervals.map(noCutIntervalLabel).join("、")}`;
+}
+
+function intervalContainingCut(
+  cut: InternalCut,
+  intervals: NoCutInterval[],
+): NoCutInterval | null {
+  return (
+    intervals.find(
+      (interval) => cut.atSec > interval.startSec && cut.atSec < interval.endSec,
+    ) ?? null
+  );
+}
+
+function effectiveInternalCuts(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[],
+): InternalCut[] {
+  return cuts.filter((cut) => !intervalContainingCut(cut, intervals));
+}
+
+function violatingInternalCuts(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[],
+): { cut: InternalCut; interval: NoCutInterval }[] {
+  return cuts.flatMap((cut) => {
+    const interval = intervalContainingCut(cut, intervals);
+    return interval ? [{ cut, interval }] : [];
+  });
+}
+
+function ensureBoundaryNoCutInterval(
+  intervals: NoCutInterval[],
+  durationSec: number,
+  side: "incoming" | "outgoing",
+  cuts: InternalCut[],
+  source: CutSource = "user",
+): NoCutInterval[] {
+  const duration = Math.min(durationSec, 30);
+  const normalized = normalizeNoCutIntervals(intervals, duration);
+  const covers =
+    side === "incoming"
+      ? normalized.some((i) => i.startSec <= 0.05)
+      : normalized.some((i) => i.endSec >= duration - 0.05);
+  if (covers) return normalized;
+  const sorted = [...cuts].sort((a, b) => a.atSec - b.atSec);
+  const added: NoCutInterval =
+    side === "incoming"
+      ? {
+          startSec: 0,
+          endSec: sorted.find((c) => c.atSec > 0)?.atSec ?? duration,
+          reason: "一镜到底入接缝：开头与上一段尾帧连续，区间内不切镜。",
+          source,
+        }
+      : {
+          startSec: sorted.filter((c) => c.atSec < duration).at(-1)?.atSec ?? 0,
+          endSec: duration,
+          reason: "一镜到底出接缝：结尾与下一段首帧连续，区间内不切镜。",
+          source,
+        };
+  return normalizeNoCutIntervals([...normalized, added], duration);
+}
+
+function internalCutsLine(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[] = [],
+): string {
+  const normalized = normalizeNoCutIntervals(intervals);
+  const effective = effectiveInternalCuts(cuts, normalized);
+  const intervalText =
+    normalized.length > 0
+      ? `无切镜区间：${normalized
+          .map(
+            (i) =>
+              `${fmtCutSec(i.startSec)}–${fmtCutSec(i.endSec)}秒一镜到底，区间内不切镜，只用镜头运动（推近/拉远/摇摄/跟拍）改变景别`,
+          )
+          .join("；")}。`
+      : "";
+  if (effective.length === 0) {
+    return normalized.length > 0
+      ? `段内切镜：无有效切镜。${intervalText}区间外也不要切镜，本段按连续镜头生成。`
+      : "段内切镜：无。本段一个镜头连续拍完，段内不切镜，只用镜头运动（推近/拉远/摇摄/跟拍）改变景别。";
+  }
+  const parts = effective.map(
+    (cut, i) =>
+      `${CIRCLED_CUTS[i] ?? `${i + 1}.`}约${fmtCutSec(cut.atSec)}秒（${cut.beatLabel}）${cut.label}：${internalCutConstraint(cut)}`,
+  );
+  return `段内切镜：共${effective.length}次。${parts.join("；")}。${intervalText}除这${effective.length}次外段内不要再切镜。`;
+}
+
+function internalCutsSummary(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[] = [],
+): string {
+  const normalized = normalizeNoCutIntervals(intervals);
+  const effective = effectiveInternalCuts(cuts, normalized);
+  const violating = cuts.length - effective.length;
+  const base =
+    effective.length === 0
+      ? "无段内切镜"
+      : `段内切镜${effective.length}次（${effective
+          .map((c) => `约${fmtCutSec(c.atSec)}秒${c.label}`)
+          .join("、")}）`;
+  return [
+    base,
+    ...(normalized.length ? [noCutIntervalsSummary(normalized)] : []),
+    ...(violating > 0 ? [`${violating}次落在无切镜区间内不注入`] : []),
+  ].join(" · ");
+}
+
+/** Mirror of the server's per-segment internal-cut warnings. */
+function internalCutWarningsForSegment(args: {
+  segmentIndex: number;
+  durationSec: number;
+  cuts: InternalCut[];
+  mode: "smart" | "one-take";
+  outgoingCut: CutInfo | null;
+  endingState: string;
+  prompt: string;
+  noCutIntervals?: NoCutInterval[];
+  incomingSeamMode?: SeamMode | "opening" | null;
+  outgoingSeamMode?: SeamMode | "opening" | null;
+  legacyWholeOneTake?: boolean;
+}): string[] {
+  const { segmentIndex, durationSec, cuts, mode, outgoingCut } = args;
+  const label = `第${segmentIndex + 1}段`;
+  const warnings: string[] = [];
+  const intervals = normalizeNoCutIntervals(args.noCutIntervals ?? [], durationSec);
+  const violating = violatingInternalCuts(cuts, intervals);
+  const effective = effectiveInternalCuts(cuts, intervals);
+  const legacy =
+    args.legacyWholeOneTake === true ||
+    (mode === "one-take" &&
+      intervals.length === 0 &&
+      !args.incomingSeamMode &&
+      !args.outgoingSeamMode);
+  if (violating.length > 0) {
+    warnings.push(
+      `${label}有${violating.length}次段内切镜落在无切镜区间内（${violating
+        .map(({ cut, interval }) => `约${fmtCutSec(cut.atSec)}秒${cut.label}在${noCutIntervalLabel(interval)}内`)
+        .join("、")}），与一镜到底区间矛盾：区间内不切镜，这几次切镜约束不注入，生成按连续镜头走。把切镜移到区间外，或缩短/删除无切镜区间；只警告，不拦截。`,
+    );
+  }
+  if (legacy && cuts.length > 0 && violating.length === 0) {
+    warnings.push(
+      `${label}段内有${cuts.length}次切镜（${cuts.map((c) => `约${fmtCutSec(c.atSec)}秒${c.label}`).join("、")}），与一镜到底矛盾：一镜到底全程不切镜、靠尾帧承接，段内切镜会断掉连续性。建议把接缝改成智能切镜，或删掉原稿里的段内切镜写法；仍确认也可以——清单只留痕警告，段内切镜约束不注入，本段按无切镜的连续镜头生成。`,
+    );
+  }
+  if (
+    args.incomingSeamMode === "one-take" &&
+    !intervals.some((i) => i.startSec <= 0.05)
+  ) {
+    warnings.push(
+      `${label}入接缝是一镜到底，但没有从0秒开始的无切镜区间：开头应与上一段尾帧连续、不切镜。补一个从0秒开始的无切镜区间，或把这个接缝改成智能切镜；只警告，不拦截。`,
+    );
+  }
+  if (
+    args.outgoingSeamMode === "one-take" &&
+    !intervals.some((i) => i.endSec >= Math.min(durationSec, 30) - 0.05)
+  ) {
+    warnings.push(
+      `${label}出接缝是一镜到底，但没有覆盖到段尾的无切镜区间：结尾应保持连续镜头到尾帧。补一个到${fmtCutSec(Math.min(durationSec, 30))}秒的无切镜区间（如后10秒无切镜），或把这个接缝改成智能切镜；只警告，不拦截。`,
+    );
+  }
+  if (internalCutsTooDense(durationSec, effective.length)) {
+    const perShot = durationSec / (effective.length + 1);
+    warnings.push(
+      `${label}段内切镜${effective.length}次，太密：约${fmtCutSec(durationSec)}秒里平均每镜约${perShot.toFixed(1)}秒（不足约2.5秒），动作和台词容易被挤占，生成模型还可能漏切或合并镜头。建议考虑拆段，或减少段内切镜；只警告，不拦截。`,
+    );
+  }
+  const last = effective[effective.length - 1];
+  const outgoingSmart =
+    args.outgoingSeamMode == null
+      ? mode === "smart"
+      : args.outgoingSeamMode === "shot-cut";
+  if (outgoingSmart && last && outgoingCut && outgoingCut.type !== "hard") {
+    const tailText = stripCutConstraintLines(args.prompt).slice(-360);
+    const endingBase = stripCutStateNote(args.endingState);
+    const cue =
+      outgoingCut.type === "occlusion"
+        ? /(遮挡|占满画面|遮满|贴近镜头|完全遮挡)/
+        : outgoingCut.type === "whip"
+          ? /(甩镜|运动模糊|动态模糊|拖影)/
+          : outgoingCut.type === "similar"
+            ? /(呼应|相似|轮廓|构图|主色|色彩|剪影)/
+            : /(视线|目光|眼神|看向|望向|落点)/;
+    const detailWord = outgoingCut.detail.replace(/[，。、\s]/g, "").slice(0, 6);
+    const hasCue =
+      cue.test(tailText) ||
+      cue.test(endingBase) ||
+      (detailWord.length >= 2 &&
+        (tailText.includes(detailWord) || endingBase.includes(detailWord)));
+    const tooLate = last.atSec >= durationSec - 1;
+    if (!hasCue || tooLate) {
+      warnings.push(
+        `${label}段内最后一次切镜（约${fmtCutSec(last.atSec)}秒，${last.beatLabel}，${last.label}）可能让接缝的${outgoingCut.label}落空：${tooLate ? "末镜只剩约1秒，接缝需要的首尾状态来不及建立" : `本段结尾状态「${endingBase.slice(0, 60)}」和提示词结尾都没有写出${outgoingCut.label}需要的落点（${outgoingCut.detail}）`}。把段内末镜状态改到能配合接缝（遮挡物/甩动/呼应点/视线落点保留到段尾），或在预览里改接缝切镜类型；只警告，不自动改。`,
+      );
+    }
+  }
+  return warnings;
+}
+
+/** Staging detail for a type the user picks in the preview. */
+function deriveCutDetail(
+  type: CutType,
+  prev: StoryboardSegmentPlan | undefined,
+  seg: StoryboardSegmentPlan,
+): string {
+  if (type === "hard") return "";
+  const around = `${prev?.endingState ?? ""}\n${prev?.prompt.slice(-400) ?? ""}\n${seg.openingState}\n${seg.prompt.slice(0, 400)}`;
+  if (type === "whip") {
+    return (
+      around.match(/(向左|往左|向右|往右|向上|往上|向下|往下)/)?.[1] ?? "向右"
+    );
+  }
+  if (type === "occlusion") {
+    return (
+      around.match(
+        /(站台柱子|柱子|自动门|车门|房门|大门|门框|墙角|墙壁|大树|树干|车辆|汽车|火车|身体|肩膀|窗帘|招牌|广告牌|路牌|雨伞)/,
+      )?.[1] ?? "前景遮挡物"
+    );
+  }
+  if (type === "gaze") {
+    const opening = seg.openingState
+      .replace(/（切镜状态：[^）]*）\s*$/, "")
+      .trim();
+    return opening ? opening.slice(0, 60) : "下一段的视线落点";
+  }
+  const shape = around.match(
+    /(圆形|圆盘|月亮|太阳|窗框|门框|拱门|剪影|绿色|蓝色|红色)/,
+  )?.[1];
+  return shape ? `${shape}轮廓与构图/主色` : "主体轮廓、构图或主色";
+}
+
+function descriptorFromSegment(
+  seg: StoryboardSegmentPlan | undefined,
+): SeamDescriptor | null {
+  if (!seg) return null;
+  return {
+    mode: seg.seamMode,
+    cut: seg.seamMode === "shot-cut" ? cutInfoFromSegment(seg) : null,
+  };
+}
+
+function storyboardWarningsFor(
+  segments: StoryboardSegmentPlan[],
+  i: number,
+  prompt: string,
+  endingState: string,
+): string[] {
+  const s = segments[i];
+  if (!s) return [];
+  const outgoing = descriptorFromSegment(segments[i + 1]);
+  return internalCutWarningsForSegment({
+    segmentIndex: i,
+    durationSec: s.durationSec,
+    cuts: s.internalCuts,
+    mode: s.seamMode === "one-take" ? "one-take" : "smart",
+    outgoingCut: outgoing?.mode === "shot-cut" ? outgoing.cut : null,
+    endingState,
+    prompt,
+    noCutIntervals: s.noCutIntervals,
+    incomingSeamMode: s.seamMode,
+    outgoingSeamMode: outgoing?.mode ?? null,
+  });
+}
+
+/**
+ * Change one seam's continuation in the preview （一镜到底 vs 智能切镜）:
+ * both neighbouring prompts, opening/ending state notes, boundary
+ * no-cut intervals and warnings follow; other seams untouched.
+ */
+function reviseStoryboardSeam(
+  segments: StoryboardSegmentPlan[],
+  index: number,
+  choice: SeamChoice,
+): StoryboardSegmentPlan[] {
+  const seg = segments[index];
+  if (!seg || index <= 0) return segments;
+  if (seg.seamMode === choice) return segments;
+  const prev = segments[index - 1];
+  if (!prev) return segments;
+  const cut: CutInfo | null =
+    choice === "shot-cut"
+      ? (cutInfoFromSegment(seg) ?? {
+          type: "hard",
+          label: "普通镜头切换",
+          reason: "你在预览中把这个接缝改成智能切镜，默认普通镜头切换，可再改切镜类型。",
+          detail: "",
+          source: "user",
+        })
+      : null;
+  const descriptor: SeamDescriptor = { mode: choice, cut };
+  const label =
+    choice === "one-take" ? "一镜到底 · 尾帧承接" : cutSeamLabel(cut as CutInfo);
+  const next = segments.map((s, i) => {
+    if (i === index) {
+      const intervals =
+        choice === "one-take"
+          ? ensureBoundaryNoCutInterval(
+              s.noCutIntervals,
+              s.durationSec,
+              "incoming",
+              s.internalCuts,
+              "user",
+            )
+          : s.noCutIntervals.filter(
+              (interval) =>
+                !(
+                  interval.startSec <= 0.05 &&
+                  interval.source !== "brief" &&
+                  (interval.reason ?? "").startsWith("一镜到底入接缝")
+                ),
+            );
+      const openingBase =
+        choice === "one-take"
+          ? stripCutStateNote(prev.endingState)
+          : stripCutStateNote(s.openingState);
+      return {
+        ...s,
+        seamMode: choice,
+        seamLabel: label,
+        seamSource: "user" as const,
+        seamReason: `你在预览中把这个接缝改成${label}，前后两段提示词与无切镜区间已同步更新。`,
+        cutType: cut?.type ?? null,
+        cutLabel: cut?.label ?? null,
+        cutChoiceReason: cut?.reason ?? null,
+        cutDetail: cut?.detail ?? null,
+        cutSource: cut?.source ?? null,
+        noCutIntervals: intervals,
+        openingState: withSeamStateNote(openingBase, descriptor, "incoming"),
+      };
+    }
+    if (i === index - 1) {
+      const intervals =
+        choice === "one-take"
+          ? ensureBoundaryNoCutInterval(
+              s.noCutIntervals,
+              s.durationSec,
+              "outgoing",
+              s.internalCuts,
+              "user",
+            )
+          : s.noCutIntervals.filter(
+              (interval) =>
+                !(
+                  interval.endSec >= s.durationSec - 0.05 &&
+                  interval.source !== "brief" &&
+                  (interval.reason ?? "").startsWith("一镜到底出接缝")
+                ),
+            );
+      return {
+        ...s,
+        noCutIntervals: intervals,
+        endingState: withSeamStateNote(s.endingState, descriptor, "outgoing"),
+      };
+    }
+    return s;
+  });
+  return next.map((s, i) => {
+    if (i !== index && i !== index - 1) return s;
+    const prompt = applySegmentConstraints(s.prompt, {
+      incoming: descriptorFromSegment(next[i]),
+      outgoing: descriptorFromSegment(next[i + 1]),
+      internalCuts: s.internalCuts,
+      noCutIntervals: s.noCutIntervals,
+      hasPrevSegment: i > 0,
+    });
+    const withPrompt = { ...s, prompt };
+    const all = next.map((x, j) => (j === i ? withPrompt : x));
+    return {
+      ...withPrompt,
+      internalCutWarnings: storyboardWarningsFor(all, i, prompt, s.endingState),
+    };
+  });
+}
+
+/**
+ * Change one smart seam's cut type in the preview: both neighbouring
+ * prompts and state notes follow; other seams untouched.
+ */
+function reviseStoryboardCut(
+  segments: StoryboardSegmentPlan[],
+  index: number,
+  type: CutType,
+): StoryboardSegmentPlan[] {
+  const seg = segments[index];
+  if (!seg || seg.seamMode !== "shot-cut" || seg.cutType === type) return segments;
+  const prev = segments[index - 1];
+  const label = cutTypeLabel(type, "user");
+  const info: CutInfo = {
+    type,
+    label,
+    reason: `你在预览中改为${label}，前后两段提示词的首尾约束已同步更新。`,
+    detail: deriveCutDetail(type, prev, seg),
+    source: "user",
+  };
+  const next = segments.map((s, i) => {
+    if (i === index) {
+      return {
+        ...s,
+        cutType: type,
+        cutLabel: label,
+        cutChoiceReason: info.reason,
+        cutDetail: info.detail,
+        cutSource: "user" as const,
+        seamLabel: cutSeamLabel(info),
+        openingState: withCutStateNote(s.openingState, info, "incoming"),
+      };
+    }
+    if (i === index - 1) {
+      return {
+        ...s,
+        endingState: withCutStateNote(s.endingState, info, "outgoing"),
+      };
+    }
+    return s;
+  });
+  return next.map((s, i) => {
+    if (i !== index && i !== index - 1) return s;
+    const prompt = applySegmentConstraints(s.prompt, {
+      incoming: descriptorFromSegment(next[i]),
+      outgoing: descriptorFromSegment(next[i + 1]),
+      internalCuts: s.internalCuts,
+      noCutIntervals: s.noCutIntervals,
+      hasPrevSegment: i > 0,
+    });
+    const withPrompt = { ...s, prompt };
+    const all = next.map((x, j) => (j === i ? withPrompt : x));
+    return {
+      ...withPrompt,
+      internalCutWarnings: storyboardWarningsFor(all, i, prompt, s.endingState),
+    };
+  });
+}
+
+/** Staging detail for an internal cut type picked in the preview. */
+function deriveInternalCutDetail(
+  type: InternalCutType,
+  seg: StoryboardSegmentPlan,
+  cut: InternalCut,
+): string {
+  if (type === "hard") return "";
+  if (cut.type === type && cut.detail) return cut.detail;
+  const around = `${cut.beatLabel}\n${seg.prompt}`;
+  if (type === "whip") {
+    return around.match(/(向左|往左|向右|往右|向上|往上|向下|往下)/)?.[1] ?? "向右";
+  }
+  if (type === "occlusion") {
+    return (
+      around.match(
+        /(站台柱子|柱子|自动门|车门|房门|大门|门框|墙角|墙壁|大树|树干|车辆|汽车|火车|身体|肩膀|窗帘|招牌|广告牌|路牌|雨伞)/,
+      )?.[1] ?? "前景遮挡物"
+    );
+  }
+  if (type === "gaze") return cut.beatLabel.slice(0, 60) || "视线所指的落点";
+  if (type === "action") return cut.beatLabel.slice(0, 60) || "未完成的动作";
+  const shape = around.match(
+    /(圆形|圆盘|月亮|太阳|窗框|门框|拱门|剪影|绿色|蓝色|红色)/,
+  )?.[1];
+  return shape ? `${shape}轮廓与构图/主色` : "主体轮廓、构图或主色";
+}
+
+/**
+ * Change one internal cut's type in the preview: the segment's
+ * internal-cut / no-cut-interval line and warnings follow.
+ */
+function reviseStoryboardInternalCut(
+  segments: StoryboardSegmentPlan[],
+  segmentIndex: number,
+  cutIndex: number,
+  type: InternalCutType,
+): StoryboardSegmentPlan[] {
+  const seg = segments[segmentIndex];
+  const cut = seg?.internalCuts[cutIndex];
+  if (!seg || !cut || cut.type === type) return segments;
+  const label = internalCutLabel(type, "user");
+  const internalCuts = seg.internalCuts.map((c, j) =>
+    j === cutIndex
+      ? {
+          ...c,
+          type,
+          label,
+          reason: `你在预览中改为${label}，段内切镜约束已同步更新。`,
+          detail: deriveInternalCutDetail(type, seg, c),
+          source: "user" as const,
+        }
+      : c,
+  );
+  const next = segments.map((s, i) =>
+    i === segmentIndex ? { ...s, internalCuts } : s,
+  );
+  return next.map((s, i) => {
+    if (i !== segmentIndex) return s;
+    const prompt = applySegmentConstraints(s.prompt, {
+      incoming: descriptorFromSegment(next[i]),
+      outgoing: descriptorFromSegment(next[i + 1]),
+      internalCuts,
+      noCutIntervals: s.noCutIntervals,
+      hasPrevSegment: i > 0,
+    });
+    const withPrompt = { ...s, prompt };
+    const all = next.map((x, j) => (j === i ? withPrompt : x));
+    return {
+      ...withPrompt,
+      internalCutWarnings: storyboardWarningsFor(all, i, prompt, s.endingState),
+    };
+  });
 }
 
 interface OneTakeState {
@@ -900,7 +1902,7 @@ function oneTakeStateFor(
   nodes: CanvasNode[],
   edges: CanvasEdge[],
 ): OneTakeState | null {
-  if (node.kind !== "video" || node.meta.oneTake !== true) return null;
+  if (node.kind !== "video" || seamModeFor(node, nodes, edges) !== "one-take") return null;
   const incoming = incomingFor(node.id, nodes, edges);
   const prev = incoming.find(
     (r) => r.from.kind === "video" && !isStitchedOutput(r.from),
@@ -1106,31 +2108,6 @@ function stitchSegmentStateText(node: CanvasNode): string {
   }
 }
 
-/**
- * 一镜到底接缝判定，mirroring the server's isNoCutSeam: a seam is a
- * no-cut continuation when the next segment is marked 一镜到底， or
- * already carries the previous segment's tail frame linked in as its
- * first frame. Stitch export joins such a seam with a 4-frame
- * cross-dissolve (~0.17s at 24fps, the film runs that much shorter
- * per dissolved seam; a too-short neighbour falls back to a hard
- * cut) and hard-cuts every 镜头切换 seam whole — this labels the seam
- * in the stitch panel the same way.
- */
-function stitchSeamOneTake(
-  prev: CanvasNode,
-  next: CanvasNode,
-  nodes: CanvasNode[],
-  edges: CanvasEdge[],
-): boolean {
-  if (next.meta.oneTake === true) return true;
-  return incomingFor(next.id, nodes, edges).some(
-    (r) =>
-      (r.from.kind === "reference" || r.from.kind === "image") &&
-      r.from.meta.frameOf === prev.id &&
-      (r.from.meta.role === "尾帧" || r.edge.label === "首帧"),
-  );
-}
-
 function segmentDownloadName(node: CanvasNode): string {
   const ext =
     node.contentType === "video/webm"
@@ -1144,20 +2121,32 @@ function segmentDownloadName(node: CanvasNode): string {
 }
 
 /**
- * Over-10-second split reminder. One video node generates one segment of
- * about 10 seconds; writing 20 seconds into a single node does not split
- * it (and shot-cut continuation is only how segments join, not a way to
- * fit 20 seconds into one generation) — the brief just gets compressed
- * or truncated. So scan the duration setting, the title, the node's own
- * text and any linked prompt nodes for a stated duration or a timed-beat
- * timeline running past 10 seconds, and warn before generating.
+ * Over-30-second split reminder. One video node generates one segment of
+ * at most about 30 seconds (raised from ~10s on 2026-12-20); a brief
+ * stated at 30 seconds or under generates whole, but writing 60 seconds
+ * into a single node does not split it (and shot-cut continuation is
+ * only how segments join, not a way to fit 60 seconds into one
+ * generation) — the brief just gets compressed or truncated. So scan
+ * the duration setting, the title, the node's own text and any linked
+ * prompt nodes for a stated duration or a timed-beat timeline running
+ * past 30 seconds, and warn before generating.
  *
  * A segment already scoped by a split (meta.splitScope, e.g. 本段只演
- * 完整原稿的0-10秒） keeps the full-length original text for context, so
+ * 完整原稿的0-30秒） keeps the full-length original text for context, so
  * text mentions no longer warn for it — only a duration setting pushed
- * back over 10 seconds does.
+ * back over 30 seconds does. Old nodes keep their stored duration.
  */
-const SEGMENT_LIMIT_SEC = 10;
+const SEGMENT_LIMIT_SEC = 30;
+/**
+ * 段内切镜 density warning (mirrors the server): warn when the average
+ * shot inside a segment runs under about 2.5s — the old ">3 cuts in
+ * 10s" rule scaled by duration, so a 30s segment warns around a dozen
+ * cuts. Warning only, never blocking.
+ */
+const MIN_PER_SHOT_SEC = 2.5;
+function internalCutsTooDense(durationSec: number, cutCount: number): boolean {
+  return cutCount > 0 && durationSec / (cutCount + 1) < MIN_PER_SHOT_SEC;
+}
 
 interface DurationWarning {
   /** Longest stated duration in seconds (for sizing the next segment). */
@@ -1247,7 +2236,7 @@ function scanTextForOverlong(
   const overlapsConsumed = (start: number, end: number) =>
     consumed.some(([a, b]) => start < b && end > a);
 
-  // Timed-beat ranges: 0-20秒 / 10秒到20秒 / 十到二十秒 / 0:00-0:20.
+  // Timed-beat ranges: 0-60秒 / 30秒到60秒 / 三十到六十秒 / 0:00-1:00.
   const rangeRe = new RegExp(
     `(${NUM_TOKEN})\\s*(${UNIT_TOKEN})?\\s*[-–—~～至到]\\s*(${NUM_TOKEN})\\s*(${UNIT_TOKEN})(?![a-z])`,
     "gi",
@@ -1285,7 +2274,7 @@ function scanTextForOverlong(
     const v = parseNumberToken(m[1] ?? "");
     if (v != null) add(v * 60 + 30, `${sourceLabel}写了${formatSec(v * 60 + 30)}秒`);
   }
-  if (/半分钟/.test(text)) add(30, `${sourceLabel}写了30秒`);
+  // 半分钟 is exactly the 30s limit — whole-segment, no warning.
   const minSecRe = new RegExp(`(${NUM_TOKEN})\\s*分\\s*(${NUM_TOKEN})\\s*秒`, "g");
   for (const m of text.matchAll(minSecRe)) {
     const start = m.index ?? 0;
@@ -1298,8 +2287,9 @@ function scanTextForOverlong(
     }
   }
 
-  // Plain stated durations: 20秒 / 二十秒 / 1分钟 / 15s, plus 超过10秒 /
-  // 10秒以上 style phrasing where the number itself is the limit.
+  // Plain stated durations: 60秒 / 六十秒 / 1分钟 / 45s, plus 超过30秒 /
+  // 30秒以上 style phrasing where the number itself is the limit. A plain
+  // 30秒 (or timeline ending at 30秒） is within the limit and never warns.
   const singleRe = new RegExp(
     `(超过|多于|大于)?\\s*(${NUM_TOKEN})\\s*(${UNIT_TOKEN})(?![a-z])(多|余|以上)?`,
     "gi",
@@ -1319,7 +2309,7 @@ function scanTextForOverlong(
     // 「不要生成20秒」「不是20秒」 state what to avoid, not the brief.
     const before = text.slice(Math.max(0, start - 8), start);
     if (/(不要|不是|别做|别生成|禁止|避免)\s*$/.test(before)) continue;
-    // 超过10秒 gives no exact total; size the split as a full next segment.
+    // 超过30秒 gives no exact total; size the split as a full next segment.
     const sized = seconds > SEGMENT_LIMIT_SEC ? seconds : SEGMENT_LIMIT_SEC * 2;
     add(
       sized,
@@ -1568,10 +2558,7 @@ async function captureFrameAt(
     "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none;";
   video.setAttribute("aria-hidden", "true");
   document.body.appendChild(video);
-  // Prefer the player's locally cached copy when it has one: seeking a
-  // blob URL never re-downloads, so 取帧 stays instant and does not
-  // compete with playback for bandwidth.
-  video.src = cachedVideoObjectUrl(src) ?? src;
+  video.src = src;
   try {
     await waitVideoEvent(video, "loadedmetadata");
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
@@ -1610,1120 +2597,6 @@ async function captureFrameAt(
     video.load();
     video.remove();
   }
-}
-
-/**
- * ── Smooth video playback ─────────────────────────────────────────────
- * Generated segments are ~7MB / 10s (≈5.8Mbps). Streaming that straight
- * from the blob gateway stutters whenever throughput dips, and the same
- * file used to be mounted by several <video> elements at once (card,
- * detail panel, version thumbnails, stitch previews), each downloading
- * its own copy and competing for the same bandwidth.
- *
- * Instead, every player of a file shares ONE background download into a
- * local blob URL (deduplicated by media URL, fetched sequentially so
- * segments never fight each other). Playback then runs from memory:
- * no mid-play buffering, instant seeking, smooth fullscreen. If the
- * download fails (or the file is too large to cache whole), playback
- * falls back to direct streaming. Player identity is node+version at
- * the call sites, never the URL, so the 8s canvas poll can never
- * remount a playing video.
- *
- * First play of a not-yet-cached file (a just-generated segment sits
- * at the tail of the background queue) must not stream in parallel
- * with the background download of the same file — that double download
- * is what made new videos stutter on first play. Pressing play instead
- * promotes the file to the front, preempts whatever background
- * download is in flight (it re-queues right behind), holds playback
- * with a small 缓存中 progress badge, and auto-starts from the local
- * copy the moment it lands. The hold is hard-capped and the badge
- * offers 直接播 / 取消， so a bad network can never trap playback.
- *
- * A download must never freeze the queue: if no bytes arrive for
- * VIDEO_FETCH_STALL_MS (network stall, iOS suspending the page), the
- * attempt is aborted and retried with a Range resume from the bytes
- * already held, up to VIDEO_FETCH_MAX_ATTEMPTS; only then does the
- * file fall back to streaming (and it may retry in the background
- * after a cooldown). Completed files are also kept in a persistent
- * on-device cache (Cache Storage, else IndexedDB) keyed by the media
- * URL's path, so reopening the canvas plays from disk instead of
- * re-downloading every segment. Persistence is best-effort: any
- * failure there just means the in-memory behavior above.
- */
-type VideoCacheStatus = "idle" | "queued" | "loading" | "ready" | "failed" | "direct";
-type VideoCacheSnapshot = {
-  status: VideoCacheStatus;
-  objectUrl: string | null;
-  /** 0..1 while loading, null when the size is unknown. */
-  progress: number | null;
-  /** A stalled/failed attempt is being retried (progress is kept). */
-  retrying: boolean;
-};
-type VideoCacheEntry = {
-  snapshot: VideoCacheSnapshot;
-  /** The downloaded file itself, kept so a download click can save it
-   * under its real filename without fetching the media URL again. */
-  blob: Blob | null;
-  listeners: Set<() => void>;
-  lastUsed: number;
-  /** Bytes held from an interrupted attempt, resumed via Range. */
-  partial: {
-    chunks: Uint8Array[];
-    received: number;
-    total: number;
-    contentType: string;
-  } | null;
-  failedAt: number;
-  /** Persistent-cache lookup in flight; enqueue calls merge into it. */
-  hydrating: boolean;
-  pendingPriority: "normal" | "front" | "now" | null;
-};
-
-const videoCache = new Map<string, VideoCacheEntry>();
-const videoFetchQueue: string[] = [];
-let videoFetchActive = false;
-let videoFetchActiveUrl: string | null = null;
-let videoFetchAbort: AbortController | null = null;
-/** Why the in-flight attempt was aborted: a play press preempting it
- * (re-queue quietly) vs the stall watchdog (retry with resume). */
-let videoFetchAbortReason: "preempt" | "stall" | null = null;
-let videoFetchLastProgressAt = 0;
-/** Monotonic token for "the user most recently asked to play this":
- * a player held waiting for its cache only auto-starts if its request
- * is still the latest, so moving on to another video never gets
- * hijacked when an earlier file finishes downloading. */
-let latestPlayIntent = 0;
-const MAX_CACHED_VIDEOS = 10;
-const MAX_CACHE_BYTES = 32 * 1024 * 1024;
-/** No bytes for this long = the attempt is frozen; abort and resume. */
-const VIDEO_FETCH_STALL_MS = 12_000;
-const VIDEO_FETCH_MAX_ATTEMPTS = 4;
-/** A failed file may be background-retried after this long. */
-const VIDEO_FETCH_FAILED_COOLDOWN_MS = 60_000;
-/** Persistent on-device cache: keep at most this many whole files. */
-const PERSIST_MAX_ENTRIES = 16;
-const PERSIST_HYDRATE_TIMEOUT_MS = 3_000;
-
-function videoCacheEntry(url: string): VideoCacheEntry {
-  let entry = videoCache.get(url);
-  if (!entry) {
-    entry = {
-      snapshot: { status: "idle", objectUrl: null, progress: null, retrying: false },
-      blob: null,
-      listeners: new Set(),
-      lastUsed: Date.now(),
-      partial: null,
-      failedAt: 0,
-      hydrating: false,
-      pendingPriority: null,
-    };
-    videoCache.set(url, entry);
-  }
-  entry.lastUsed = Date.now();
-  return entry;
-}
-
-function setVideoCacheSnapshot(url: string, patch: Partial<VideoCacheSnapshot>) {
-  const entry = videoCacheEntry(url);
-  entry.snapshot = { ...entry.snapshot, ...patch };
-  entry.lastUsed = Date.now();
-  for (const listener of entry.listeners) listener();
-}
-
-function cachedVideoObjectUrl(url: string): string | null {
-  return videoCache.get(url)?.snapshot.objectUrl ?? null;
-}
-
-/**
- * ── Persistent on-device video cache ──────────────────────────────────
- * Keyed by origin+path: the media URL's path encodes the stored file,
- * while any signature/expiry lives in the query and may rotate between
- * sessions. Cache Storage first, IndexedDB (ArrayBuffer, not Blob, for
- * older Safari) as fallback; every operation is best-effort.
- */
-const PERSIST_CACHE_NAME = "infini-canvas-videos-v1";
-
-function persistentVideoKey(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    return url;
-  }
-}
-
-type PersistedVideoRecord = {
-  key: string;
-  data: ArrayBuffer;
-  type: string;
-  at: number;
-};
-
-let videoIdbPromise: Promise<IDBDatabase> | null = null;
-function openVideoIdb(): Promise<IDBDatabase> {
-  if (!videoIdbPromise) {
-    videoIdbPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open("infini-canvas-videos", 1);
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore("videos", { keyPath: "key" });
-      };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error ?? new Error("indexedDB open failed"));
-      request.onblocked = () => reject(new Error("indexedDB blocked"));
-    });
-  }
-  return videoIdbPromise;
-}
-
-function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("indexedDB request failed"));
-  });
-}
-
-async function persistentVideoGet(key: string): Promise<Blob | null> {
-  if (typeof caches !== "undefined") {
-    try {
-      const cache = await caches.open(PERSIST_CACHE_NAME);
-      const hit = await cache.match(key);
-      if (hit) return await hit.blob();
-    } catch {
-      // Fall through to IndexedDB.
-    }
-  }
-  try {
-    const db = await openVideoIdb();
-    const record = await idbRequest<PersistedVideoRecord | undefined>(
-      db.transaction("videos", "readonly").objectStore("videos").get(key),
-    );
-    if (record && record.data.byteLength > 0) {
-      return new Blob([record.data], { type: record.type || "video/mp4" });
-    }
-  } catch {
-    // No persistent cache in this environment; memory-only it is.
-  }
-  return null;
-}
-
-async function persistentVideoPut(key: string, blob: Blob): Promise<void> {
-  if (typeof caches !== "undefined") {
-    try {
-      const cache = await caches.open(PERSIST_CACHE_NAME);
-      // Delete first so re-putting refreshes eviction order.
-      await cache.delete(key).catch(() => false);
-      await cache.put(
-        key,
-        new Response(blob, {
-          headers: { "content-type": blob.type || "video/mp4" },
-        }),
-      );
-      const keys = await cache.keys();
-      for (const stale of keys.slice(0, Math.max(0, keys.length - PERSIST_MAX_ENTRIES))) {
-        await cache.delete(stale).catch(() => false);
-      }
-      return;
-    } catch {
-      // Quota or unavailable: try IndexedDB below.
-    }
-  }
-  try {
-    const db = await openVideoIdb();
-    const record: PersistedVideoRecord = {
-      key,
-      data: await blob.arrayBuffer(),
-      type: blob.type || "video/mp4",
-      at: Date.now(),
-    };
-    await idbRequest(
-      db.transaction("videos", "readwrite").objectStore("videos").put(record),
-    );
-    // Prune oldest beyond the cap (cursor: one record in memory at a time).
-    const metas: { key: string; at: number }[] = [];
-    await new Promise<void>((resolve, reject) => {
-      const cursorRequest = db
-        .transaction("videos", "readonly")
-        .objectStore("videos")
-        .openCursor();
-      cursorRequest.onsuccess = () => {
-        const cursor = cursorRequest.result;
-        if (!cursor) {
-          resolve();
-          return;
-        }
-        const value = cursor.value as PersistedVideoRecord;
-        metas.push({ key: value.key, at: value.at });
-        cursor.continue();
-      };
-      cursorRequest.onerror = () =>
-        reject(cursorRequest.error ?? new Error("indexedDB cursor failed"));
-    });
-    metas.sort((a, b) => a.at - b.at);
-    const excess = metas.slice(0, Math.max(0, metas.length - PERSIST_MAX_ENTRIES));
-    if (excess.length > 0) {
-      const store = db.transaction("videos", "readwrite").objectStore("videos");
-      await Promise.all(excess.map((meta) => idbRequest(store.delete(meta.key))));
-    }
-  } catch {
-    // Best-effort only.
-  }
-}
-
-/** Look in the persistent cache before queueing a network download, so
- * reopening the canvas plays from disk. Bounded by a timeout: a hung
- * store must never delay (or block) the download path. */
-async function hydrateVideoFromPersistentCache(url: string): Promise<boolean> {
-  const blob = await Promise.race([
-    persistentVideoGet(persistentVideoKey(url)),
-    new Promise<null>((resolve) =>
-      window.setTimeout(() => resolve(null), PERSIST_HYDRATE_TIMEOUT_MS),
-    ),
-  ]).catch(() => null);
-  if (!blob || blob.size === 0 || blob.size > MAX_CACHE_BYTES) return false;
-  const entry = videoCacheEntry(url);
-  if (entry.snapshot.status === "ready") return true;
-  entry.blob = blob;
-  entry.partial = null;
-  setVideoCacheSnapshot(url, {
-    status: "ready",
-    objectUrl: URL.createObjectURL(blob),
-    progress: 1,
-    retrying: false,
-  });
-  evictVideoCache(url);
-  return true;
-}
-
-function preemptActiveVideoFetch() {
-  videoFetchAbortReason = "preempt";
-  videoFetchAbort?.abort();
-}
-
-function abortActiveVideoFetchAsStalled() {
-  if (!videoFetchActive) return;
-  videoFetchAbortReason = "stall";
-  videoFetchAbort?.abort();
-}
-
-// Returning to the foreground after iOS suspended the page: if the
-// in-flight download has made no progress for a while it is frozen —
-// abort it so the retry/resume path takes over immediately instead of
-// waiting for a throttled timer, and make sure the queue is pumping.
-if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
-    if (
-      videoFetchActive &&
-      Date.now() - videoFetchLastProgressAt > VIDEO_FETCH_STALL_MS
-    ) {
-      abortActiveVideoFetchAsStalled();
-    }
-    pumpVideoFetchQueue();
-  });
-}
-
-/**
- * Queue a background download. "normal" waits its turn (visible cards
- * on open, in canvas order); "front" jumps the queue but lets the
- * in-flight download finish (prefetching the next 连播 segment);
- * "now" is an explicit play press: front of the queue AND the
- * in-flight background download is aborted to give this file the
- * whole pipe (the aborted file re-queues right behind it, keeping
- * its partial bytes for a Range resume).
- */
-function enqueueVideoFetch(
-  url: string,
-  priority: "normal" | "front" | "now" = "normal",
-) {
-  if (!url) return;
-  const entry = videoCacheEntry(url);
-  const { status } = entry.snapshot;
-  if (status === "ready" || status === "direct" || status === "loading") {
-    return;
-  }
-  if (status === "queued") {
-    queueVideoFetch(url, priority);
-    return;
-  }
-  if (status === "failed") {
-    // Streaming is the fallback meanwhile; background-retry later.
-    if (Date.now() - entry.failedAt < VIDEO_FETCH_FAILED_COOLDOWN_MS) return;
-    queueVideoFetch(url, priority);
-    return;
-  }
-  // idle: check the persistent on-device cache first (disk beats the
-  // network queue); merge concurrent enqueue calls into one lookup,
-  // remembering the strongest priority in case it misses.
-  if (entry.hydrating) {
-    if (
-      priority === "now" ||
-      (priority === "front" && entry.pendingPriority === "normal")
-    ) {
-      entry.pendingPriority = priority;
-    }
-    return;
-  }
-  entry.hydrating = true;
-  entry.pendingPriority = priority;
-  setVideoCacheSnapshot(url, { status: "queued", retrying: false });
-  void hydrateVideoFromPersistentCache(url).then((hit) => {
-    entry.hydrating = false;
-    const pending = entry.pendingPriority ?? "normal";
-    entry.pendingPriority = null;
-    if (!hit && entry.snapshot.status !== "ready") {
-      queueVideoFetch(url, pending);
-    }
-  });
-}
-
-function queueVideoFetch(url: string, priority: "normal" | "front" | "now") {
-  const { status } = videoCacheEntry(url).snapshot;
-  if (status === "ready" || status === "direct" || status === "loading") {
-    return;
-  }
-  const queuedAt = videoFetchQueue.indexOf(url);
-  if (queuedAt >= 0) {
-    if (priority !== "normal" && queuedAt > 0) {
-      videoFetchQueue.splice(queuedAt, 1);
-      videoFetchQueue.unshift(url);
-    }
-  } else {
-    if (priority !== "normal") videoFetchQueue.unshift(url);
-    else videoFetchQueue.push(url);
-  }
-  setVideoCacheSnapshot(url, { status: "queued", retrying: false });
-  if (
-    priority === "now" &&
-    videoFetchActiveUrl != null &&
-    videoFetchActiveUrl !== url
-  ) {
-    preemptActiveVideoFetch();
-  }
-  pumpVideoFetchQueue();
-}
-
-function pumpVideoFetchQueue() {
-  if (videoFetchActive) return;
-  const url = videoFetchQueue.shift();
-  if (!url) return;
-  videoFetchActive = true;
-  videoFetchActiveUrl = url;
-  void loadVideoIntoCache(url).finally(() => {
-    videoFetchActive = false;
-    videoFetchActiveUrl = null;
-    videoFetchAbort = null;
-    videoFetchAbortReason = null;
-    pumpVideoFetchQueue();
-  });
-}
-
-/** Backoff sleep that a preempt (or the stall watchdog) can cut short. */
-function sleepBeforeVideoRetry(ms: number): Promise<void> {
-  const controller = new AbortController();
-  videoFetchAbort = controller;
-  videoFetchAbortReason = null;
-  videoFetchLastProgressAt = Date.now();
-  return new Promise((resolve) => {
-    const timer = window.setTimeout(resolve, ms);
-    controller.signal.addEventListener(
-      "abort",
-      () => {
-        window.clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
-  });
-}
-
-function finishVideoCacheLoad(url: string, blob: Blob) {
-  const entry = videoCacheEntry(url);
-  entry.partial = null;
-  entry.blob = blob;
-  setVideoCacheSnapshot(url, {
-    status: "ready",
-    objectUrl: URL.createObjectURL(blob),
-    progress: 1,
-    retrying: false,
-  });
-  void persistentVideoPut(persistentVideoKey(url), blob);
-  evictVideoCache(url);
-}
-
-async function loadVideoIntoCache(url: string) {
-  const entry = videoCacheEntry(url);
-  setVideoCacheSnapshot(url, {
-    status: "loading",
-    retrying: false,
-    progress:
-      entry.partial && entry.partial.total > 0
-        ? Math.min(1, entry.partial.received / entry.partial.total)
-        : entry.snapshot.progress,
-  });
-  videoFetchLastProgressAt = Date.now();
-  // Stall watchdog: a frozen attempt (dead network, suspended page)
-  // must not block the whole queue behind it forever.
-  const watchdog = window.setInterval(() => {
-    if (Date.now() - videoFetchLastProgressAt > VIDEO_FETCH_STALL_MS) {
-      abortActiveVideoFetchAsStalled();
-    }
-  }, 2_000);
-  try {
-    for (let attempt = 1; attempt <= VIDEO_FETCH_MAX_ATTEMPTS; attempt++) {
-      const controller = new AbortController();
-      videoFetchAbort = controller;
-      videoFetchAbortReason = null;
-      videoFetchLastProgressAt = Date.now();
-      try {
-        const partial = entry.partial;
-        const res = await fetch(url, {
-          signal: controller.signal,
-          headers:
-            partial && partial.received > 0
-              ? { Range: `bytes=${partial.received}-` }
-              : undefined,
-        });
-        if (res.status === 416 && partial) {
-          if (partial.total > 0 && partial.received >= partial.total) {
-            // We already hold the whole file.
-            finishVideoCacheLoad(
-              url,
-              new Blob(partial.chunks as BlobPart[], {
-                type: partial.contentType || "video/mp4",
-              }),
-            );
-            return;
-          }
-          // Range not satisfiable and the partial is not the whole
-          // file: drop it and retry from scratch.
-          entry.partial = null;
-          throw new Error("video fetch 416");
-        }
-        if (!res.ok || !res.body) throw new Error(`video fetch ${res.status}`);
-        const resumed =
-          res.status === 206 && partial != null && partial.received > 0;
-        let total = 0;
-        if (resumed && partial) {
-          const rangeTotal = Number(
-            res.headers.get("content-range")?.split("/")[1],
-          );
-          total =
-            rangeTotal ||
-            partial.total ||
-            partial.received + (Number(res.headers.get("content-length")) || 0);
-        } else {
-          // Fresh download (or the server ignored Range and sent the
-          // whole file): start over from byte 0.
-          total = Number(res.headers.get("content-length")) || 0;
-        }
-        if (total > MAX_CACHE_BYTES) {
-          // Too large to hold whole (long stitch exports): stream directly.
-          await res.body.cancel().catch(() => {});
-          entry.partial = null;
-          setVideoCacheSnapshot(url, {
-            status: "direct",
-            progress: null,
-            retrying: false,
-          });
-          return;
-        }
-        const chunks: Uint8Array[] =
-          resumed && partial ? partial.chunks : [];
-        let received = resumed && partial ? partial.received : 0;
-        const contentType =
-          res.headers.get("content-type") ||
-          partial?.contentType ||
-          "video/mp4";
-        entry.partial = { chunks, received, total, contentType };
-        const reader = res.body.getReader();
-        let lastReported = total > 0 ? received / total : -1;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            chunks.push(value);
-            received += value.byteLength;
-            entry.partial.received = received;
-            videoFetchLastProgressAt = Date.now();
-            if (received > MAX_CACHE_BYTES) {
-              await reader.cancel().catch(() => {});
-              entry.partial = null;
-              setVideoCacheSnapshot(url, {
-                status: "direct",
-                progress: null,
-                retrying: false,
-              });
-              return;
-            }
-            if (total > 0) {
-              const progress = Math.min(1, received / total);
-              if (progress - lastReported >= 0.01) {
-                lastReported = progress;
-                setVideoCacheSnapshot(url, { progress });
-              }
-            }
-          }
-        }
-        if (total > 0 && received < total) {
-          // Truncated body: retry resumes from the bytes held.
-          throw new Error("video fetch truncated");
-        }
-        finishVideoCacheLoad(
-          url,
-          new Blob(chunks as BlobPart[], { type: contentType }),
-        );
-        return;
-      } catch {
-        if (videoFetchAbortReason === "preempt") {
-          // Preempted by a play press on another video: not a failure.
-          // Re-queue right behind the wanted file (queue head), keeping
-          // partial bytes so the restart resumes instead of restarting.
-          if (!videoFetchQueue.includes(url)) {
-            videoFetchQueue.splice(Math.min(1, videoFetchQueue.length), 0, url);
-          }
-          setVideoCacheSnapshot(url, { status: "queued", retrying: false });
-          return;
-        }
-        if (attempt >= VIDEO_FETCH_MAX_ATTEMPTS) break;
-        // Stall or network error: keep the partial bytes and retry
-        // with a short backoff; progress stays where it was.
-        setVideoCacheSnapshot(url, { status: "loading", retrying: true });
-        await sleepBeforeVideoRetry(Math.min(4_000, 1_000 * attempt));
-        if (videoFetchAbortReason === "preempt") {
-          if (!videoFetchQueue.includes(url)) {
-            videoFetchQueue.splice(Math.min(1, videoFetchQueue.length), 0, url);
-          }
-          setVideoCacheSnapshot(url, { status: "queued", retrying: false });
-          return;
-        }
-      }
-    }
-    entry.failedAt = Date.now();
-    setVideoCacheSnapshot(url, {
-      status: "failed",
-      progress: null,
-      retrying: false,
-    });
-  } finally {
-    window.clearInterval(watchdog);
-  }
-}
-
-/** Keep at most MAX_CACHED_VIDEOS files in memory; never evict one a
- * mounted player is subscribed to. Evicted files stay in the
- * persistent cache and rehydrate from disk on next use. */
-function evictVideoCache(keepUrl: string) {
-  const ready = [...videoCache.entries()]
-    .filter(([, e]) => e.snapshot.status === "ready")
-    .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
-  let excess = ready.length - MAX_CACHED_VIDEOS;
-  for (const [url, entry] of ready) {
-    if (excess <= 0) break;
-    if (url === keepUrl || entry.listeners.size > 0) continue;
-    if (entry.snapshot.objectUrl) URL.revokeObjectURL(entry.snapshot.objectUrl);
-    entry.blob = null;
-    videoCache.delete(url);
-    excess -= 1;
-  }
-}
-
-function useCachedVideo(url: string): VideoCacheSnapshot {
-  const [snapshot, setSnapshot] = useState<VideoCacheSnapshot>(
-    () => videoCacheEntry(url).snapshot,
-  );
-  useEffect(() => {
-    const entry = videoCacheEntry(url);
-    setSnapshot(entry.snapshot);
-    const listener = () => setSnapshot(entry.snapshot);
-    entry.listeners.add(listener);
-    return () => {
-      entry.listeners.delete(listener);
-    };
-  }, [url]);
-  return snapshot;
-}
-
-/**
- * ── Saving a media file under its real filename ─────────────────────
- * A plain <a href={mediaUrl} download={fileName}> does not survive iOS:
- * the media URL points at the platform blob gateway, and the phone
- * ignores the download attribute there, saving the file under the
- * URL's last path segment — an encoded storage path with no extension,
- * which iOS then refuses to open as a video. So never link straight to
- * the media URL for a download. Fetch the bytes (or reuse the playback
- * cache's copy, which is already local), wrap them in a File carrying
- * the intended name and MIME type, and save that: on iPhone/iPad via
- * the share sheet （存储到"文件"/保存视频 keep the name and type), and
- * everywhere else via a blob-URL anchor, where download= is honored.
- */
-const DOWNLOAD_EXT_BY_TYPE: Record<string, string> = {
-  "video/mp4": "mp4",
-  "video/quicktime": "mov",
-  "video/webm": "webm",
-  "video/x-m4v": "m4v",
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/webp": "webp",
-  "image/gif": "gif",
-};
-const DOWNLOAD_TYPE_BY_EXT: Record<string, string> = {
-  mp4: "video/mp4",
-  mov: "video/quicktime",
-  webm: "video/webm",
-  m4v: "video/x-m4v",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-  gif: "image/gif",
-};
-
-function ensureDownloadName(fileName: string, contentType?: string | null): string {
-  const clean =
-    fileName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim() || "视频";
-  if (/\.(mp4|mov|webm|m4v|png|jpe?g|webp|gif)$/i.test(clean)) return clean;
-  const ext =
-    (contentType ? DOWNLOAD_EXT_BY_TYPE[contentType] : undefined) ?? "mp4";
-  return `${clean}.${ext}`;
-}
-
-function isAppleTouchDevice(): boolean {
-  return (
-    /iPhone|iPad|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
-  );
-}
-
-async function saveDownloadBlob(
-  blob: Blob,
-  fileName: string,
-  contentType?: string | null,
-): Promise<void> {
-  const name = ensureDownloadName(fileName, contentType ?? blob.type);
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  const mime =
-    contentType && contentType.includes("/")
-      ? contentType
-      : DOWNLOAD_TYPE_BY_EXT[ext] ??
-        (blob.type.includes("/") ? blob.type : "video/mp4");
-  const file = new File([blob], name, { type: mime });
-  if (
-    isAppleTouchDevice() &&
-    typeof navigator.canShare === "function" &&
-    navigator.canShare({ files: [file] })
-  ) {
-    try {
-      // Called synchronously from the click when the playback cache
-      // already holds the file, so the share sheet keeps the user's
-      // tap activation; a slow fetch can lose it, hence the fallback.
-      await navigator.share({ files: [file] });
-      return;
-    } catch (e) {
-      if (e instanceof DOMException && e.name === "AbortError") return;
-      // Share refused (e.g. activation expired during the fetch):
-      // fall through to the blob-URL download below.
-    }
-  }
-  const objectUrl = URL.createObjectURL(file);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  anchor.download = name;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
-}
-
-async function downloadMediaFile(
-  url: string,
-  fileName: string,
-  contentType?: string | null,
-): Promise<void> {
-  const cached = videoCache.get(url)?.blob ?? null;
-  if (cached) {
-    await saveDownloadBlob(cached, fileName, contentType);
-    return;
-  }
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`文件读取失败（${res.status}）`);
-  const blob = await res.blob();
-  await saveDownloadBlob(blob, fileName, contentType);
-}
-
-/** Every media download in the canvas goes through this button, so no
- * surface can regress to a bare media-URL link that loses its filename
- * on iOS. */
-function MediaDownloadButton({
-  url,
-  fileName,
-  contentType,
-  ariaLabel,
-  title,
-  className,
-  style,
-  onNotice,
-  onPointerDown,
-  children,
-}: {
-  url: string;
-  fileName: string;
-  contentType?: string | null;
-  ariaLabel: string;
-  title?: string;
-  className: string;
-  style?: React.CSSProperties;
-  onNotice: NoticeFn;
-  onPointerDown?: (e: ReactPointerEvent) => void;
-  children: React.ReactNode;
-}) {
-  const [busy, setBusy] = useState(false);
-  return (
-    <button
-      type="button"
-      aria-label={ariaLabel}
-      aria-busy={busy}
-      title={title}
-      disabled={busy}
-      onPointerDown={onPointerDown}
-      onClick={(e) => {
-        e.stopPropagation();
-        if (busy) return;
-        setBusy(true);
-        void downloadMediaFile(url, fileName, contentType)
-          .catch((err: unknown) => {
-            onNotice(
-              `下载失败：${err instanceof Error ? err.message : "再试一次"}`,
-            );
-          })
-          .finally(() => setBusy(false));
-      }}
-      style={style}
-      className={`${className} disabled:opacity-70`}
-    >
-      {busy ? (
-        <>
-          <Loader2 size={14} className="shrink-0 animate-spin" />
-          <span className="truncate">下载中…</span>
-        </>
-      ) : (
-        children
-      )}
-    </button>
-  );
-}
-
-/** Every mounted player, so starting one pauses the rest: two segments
- * (or a card + its panel copy) never decode/stream at the same time. */
-const mountedVideos = new Set<HTMLVideoElement>();
-function pauseOtherVideos(except: HTMLVideoElement | null) {
-  for (const video of mountedVideos) {
-    if (video !== except && !video.paused) video.pause();
-  }
-}
-
-function SmoothVideo({
-  src,
-  title,
-  ariaLabel,
-  className,
-  wrapperClassName,
-  thumb = false,
-  autoPlay = false,
-  videoRef,
-  onError,
-  onEnded,
-  onLoadedMetadata,
-}: {
-  src: string;
-  title: string;
-  ariaLabel?: string;
-  className: string;
-  wrapperClassName?: string;
-  /** Muted thumbnail: no controls, no background download. */
-  thumb?: boolean;
-  autoPlay?: boolean;
-  videoRef?: RefObject<HTMLVideoElement | null>;
-  onError?: () => void;
-  onEnded?: () => void;
-  onLoadedMetadata?: (video: HTMLVideoElement) => void;
-}) {
-  const cache = useCachedVideo(src);
-  const innerRef = useRef<HTMLVideoElement | null>(null);
-  const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const playbackRef = useRef({ time: 0, playing: false });
-  const prevSrcRef = useRef(src);
-  const prevPlayableRef = useRef<string | null>(null);
-  /** Play was pressed before the local copy was ready: playback is
-   * held (badge shows 缓存中 progress) and auto-starts on ready. */
-  const [waitingToPlay, setWaitingToPlay] = useState(false);
-  const playIntentRef = useRef(0);
-  const autoplayForRef = useRef<string | null>(null);
-  /** Set when a long wait falls back to streaming, so the play press
-   * that follows is not held again for the same file. */
-  const streamOverrideRef = useRef(false);
-  const playableSrc = cache.objectUrl ?? src;
-  const canPlayNow =
-    cache.status === "ready" || cache.status === "failed" || cache.status === "direct";
-
-  const setRefs = useCallback(
-    (el: HTMLVideoElement | null) => {
-      if (innerRef.current) mountedVideos.delete(innerRef.current);
-      innerRef.current = el;
-      if (el) mountedVideos.add(el);
-      if (videoRef) videoRef.current = el;
-    },
-    [videoRef],
-  );
-  useEffect(
-    () => () => {
-      if (innerRef.current) mountedVideos.delete(innerRef.current);
-    },
-    [],
-  );
-
-  // Background-download visible main players (sequentially, deduped), so
-  // by the time the user taps play the file is usually already local.
-  useEffect(() => {
-    if (thumb) return;
-    const el = wrapperRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      enqueueVideoFetch(src);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          enqueueVideoFetch(src);
-          observer.disconnect();
-        }
-      },
-      { threshold: 0.05 },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [src, thumb]);
-
-  const startPlayback = useCallback(() => {
-    const video = innerRef.current;
-    if (!video) return;
-    pauseOtherVideos(video);
-    void video.play().catch(() => {});
-  }, []);
-
-  /**
-   * The user asked to play (native play press, or chain autoplay).
-   * If the local copy is not ready yet, do NOT stream in parallel
-   * with the background download of the same file — that double
-   * download is the first-play stutter. Promote this file to the
-   * front, preempt the in-flight background download, hold with a
-   * 缓存中 badge, and auto-start from memory when it lands (or stream
-   * if the download fails / the file is too large to cache).
-   */
-  const requestPlay = useCallback(() => {
-    playIntentRef.current = ++latestPlayIntent;
-    if (canPlayNow || streamOverrideRef.current) {
-      startPlayback();
-      return;
-    }
-    playbackRef.current.playing = true;
-    setWaitingToPlay(true);
-    enqueueVideoFetch(src, "now");
-  }, [canPlayNow, src, startPlayback]);
-
-  const cancelWaiting = useCallback(() => {
-    setWaitingToPlay(false);
-    playbackRef.current.playing = false;
-  }, []);
-
-  /** 不等了直接播： stream this play now; the background download keeps
-   * going and the swap effect moves playback onto the local copy (at
-   * the same position) when it lands. */
-  const streamNow = useCallback(() => {
-    setWaitingToPlay(false);
-    streamOverrideRef.current = true;
-    startPlayback();
-  }, [startPlayback]);
-
-  // Chain autoplay: one request per file; if it has to wait for the
-  // cache, the resume effect below starts it (cancelling the wait
-  // must not be overridden when the cache later lands).
-  useEffect(() => {
-    if (!autoPlay || thumb) return;
-    if (autoplayForRef.current === src) return;
-    autoplayForRef.current = src;
-    requestPlay();
-  }, [autoPlay, thumb, src, requestPlay]);
-
-  // A different file under the same player (version restored in place):
-  // reset intent; the position restore below only applies to the
-  // direct→local swap of the SAME file.
-  useEffect(() => {
-    if (prevSrcRef.current !== src) {
-      prevSrcRef.current = src;
-      playbackRef.current = { time: 0, playing: false };
-      streamOverrideRef.current = false;
-      setWaitingToPlay(false);
-    }
-  }, [src]);
-
-  // Direct→local swap (cache landed while held waiting, or while
-  // streaming after a long-wait fallback): keep position and the
-  // playing intent across the src change.
-  useEffect(() => {
-    const prev = prevPlayableRef.current;
-    prevPlayableRef.current = playableSrc;
-    if (!prev || prev === playableSrc) return;
-    const video = innerRef.current;
-    const saved = playbackRef.current;
-    if (!video || saved.time <= 0.05) return;
-    const restore = () => {
-      video.currentTime = saved.time;
-      if (saved.playing) startPlayback();
-    };
-    video.addEventListener("loadedmetadata", restore, { once: true });
-    return () => video.removeEventListener("loadedmetadata", restore);
-  }, [playableSrc, startPlayback]);
-
-  // Held waiting and the file just became playable (local copy ready,
-  // or download failed / too large so streaming is the fallback):
-  // start now, unless the user has since asked to play something else.
-  useEffect(() => {
-    if (!waitingToPlay || !canPlayNow) return;
-    setWaitingToPlay(false);
-    if (playIntentRef.current !== latestPlayIntent) {
-      playbackRef.current.playing = false;
-      return;
-    }
-    startPlayback();
-  }, [waitingToPlay, canPlayNow, startPlayback]);
-
-  // A wait that drags (stalled download, very slow link) must not trap
-  // the user: the hold is hard-capped at 25s whatever the progress —
-  // a download frozen above half used to re-arm this timer forever.
-  // After the cap, stream this play; the background download keeps
-  // going (with stall retry/resume) and the swap above moves playback
-  // onto the local copy when it lands. The badge's 直接播 is the same
-  // exit, available immediately.
-  useEffect(() => {
-    if (!waitingToPlay) return;
-    const timer = window.setTimeout(() => {
-      if (playIntentRef.current !== latestPlayIntent) {
-        setWaitingToPlay(false);
-        playbackRef.current.playing = false;
-        return;
-      }
-      streamNow();
-    }, 25_000);
-    return () => window.clearTimeout(timer);
-  }, [waitingToPlay, streamNow]);
-
-  return (
-    <div ref={wrapperRef} className={`relative ${wrapperClassName ?? ""}`}>
-      <video
-        ref={setRefs}
-        src={playableSrc}
-        controls={!thumb}
-        muted={thumb}
-        playsInline
-        preload={
-          thumb
-            ? cache.status === "idle"
-              ? "metadata"
-              : "none"
-            : cache.objectUrl || cache.status === "direct" || cache.status === "failed"
-              ? "auto"
-              : "metadata"
-        }
-        className={`block ${className}`}
-        aria-label={thumb ? undefined : (ariaLabel ?? `${title} 视频`)}
-        aria-hidden={thumb || undefined}
-        onPlay={(e) => {
-          pauseOtherVideos(innerRef.current);
-          if (!thumb && !canPlayNow && !streamOverrideRef.current) {
-            // First play before the local copy is ready: hold instead
-            // of streaming against the background download (see
-            // requestPlay). The badge shows progress and cancelling.
-            e.currentTarget.pause();
-            requestPlay();
-            return;
-          }
-          playIntentRef.current = ++latestPlayIntent;
-          playbackRef.current.playing = true;
-        }}
-        onPause={() => {
-          // The hold above pauses the element; that is not the user
-          // cancelling, so keep the playing intent while waiting.
-          if (!waitingToPlay) playbackRef.current.playing = false;
-        }}
-        onTimeUpdate={(e) => {
-          playbackRef.current.time = e.currentTarget.currentTime;
-        }}
-        onEnded={() => {
-          playbackRef.current.playing = false;
-          onEnded?.();
-        }}
-        onLoadedMetadata={(e) => onLoadedMetadata?.(e.currentTarget)}
-        onError={onError}
-      />
-      {!thumb && (cache.status === "queued" || cache.status === "loading") &&
-        (waitingToPlay ? (
-          <span className="absolute left-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full bg-black/70 py-1 pl-2.5 pr-1 text-[11px] font-medium text-white backdrop-blur-sm">
-            <span className="generating-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cyan)]" />
-            <span className="truncate">
-              {cache.status === "queued"
-                ? "排队缓存中"
-                : cache.progress != null
-                  ? `缓存中 ${Math.round(cache.progress * 100)}%`
-                  : "缓存中…"}
-              {cache.retrying ? " · 重试中" : ""}，好了自动播
-            </span>
-            <button
-              type="button"
-              aria-label={`不等「${title}」缓存，直接播放`}
-              title="不等缓存了，直接播；缓存会在后台继续，好了自动切到本地"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                streamNow();
-              }}
-              style={{ minHeight: 24 }}
-              className="shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-[11px] font-medium text-white"
-            >
-              直接播
-            </button>
-            <button
-              type="button"
-              aria-label={`取消等待「${title}」缓存好自动播放`}
-              title="点此取消等待，缓存会在后台继续"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                cancelWaiting();
-              }}
-              style={{ minHeight: 24 }}
-              className="shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium text-white/80"
-            >
-              取消
-            </button>
-          </span>
-        ) : (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute left-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur-sm"
-          >
-            <span className="generating-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cyan)]" />
-            <span className="truncate">
-              {cache.status === "queued"
-                ? "排队缓存中"
-                : cache.progress != null
-                  ? `缓存中 ${Math.round(cache.progress * 100)}%`
-                  : "缓存中…"}
-              {cache.retrying ? " · 重试中" : ""}
-            </span>
-          </span>
-        ))}
-    </div>
-  );
 }
 
 function FrameButtons({
@@ -3292,7 +3165,7 @@ function CanvasApp() {
     }, 30_000);
     return () => window.clearInterval(timer);
   }, []);
-  // Over-10-second split dialog requested from a video card button. The
+  // Over-30-second split dialog requested from a video card button. The
   // dialog host renders outside the scaled canvas transform (a fixed
   // overlay inside a card would be scaled with the canvas) and without
   // opening the detail panel.
@@ -3795,7 +3668,7 @@ function CanvasApp() {
       ) {
         const c = q.counts;
         showNotice(
-          `批量生成队列${q.oneTake ? "（一镜到底）" : ""}${q.status === "cancelled" ? "已取消并结束" : "结束了"}：成功 ${c.done} 段，失败 ${c.failed} 段，跳过 ${c.skipped} 段${c.waiting > 0 ? `，等待上一段 ${c.waiting} 段（一镜到底：上一段没成功，后段没有启动）` : ""}${c.cancelled > 0 ? `，取消 ${c.cancelled} 段` : ""}。${c.failed > 0 ? "失败段可以在详情面板的队列区「只重试失败段」。" : ""}`,
+          `批量生成队列${q.oneTake ? "（含一镜到底接缝）" : ""}${q.status === "cancelled" ? "已取消并结束" : "结束了"}：成功 ${c.done} 段，失败 ${c.failed} 段，跳过 ${c.skipped} 段${c.waiting > 0 ? `，等待上一段 ${c.waiting} 段（一镜到底接缝：上一段没成功，后段没有启动；智能切镜段不受影响）` : ""}${c.cancelled > 0 ? `，取消 ${c.cancelled} 段` : ""}。${c.failed > 0 ? "失败段可以在详情面板的队列区「只重试失败段」。" : ""}`,
         );
       }
       prev.set(q.id, q.status);
@@ -4535,6 +4408,12 @@ function CanvasApp() {
                   : null
               }
               seamMode={seamModeFor(node, nodes, edges)}
+              outgoingSeamLabel={(() => {
+                const next = node.kind === "video" ? nextSegmentFor(node, nodes, edges) : null;
+                if (!next) return null;
+                const mode = seamModeFor(next, nodes, edges);
+                return mode ? `出接缝：${seamLabelForMeta(next.meta, mode)}` : null;
+              })()}
               oneTakeChip={oneTakeChipText(oneTakeStateFor(node, nodes, edges))}
               geom={nodeGeom(node, overrides)}
               selected={node.id === selectedId}
@@ -4782,8 +4661,8 @@ function CanvasApp() {
           <div className="w-full max-w-md rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-2xl">
             <h1 className="font-display text-2xl leading-snug">把图片和视频的生成，铺在一张画布上</h1>
             <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
-              提示词节点连到视频段上，生成就按它的全文来；参考图连到视频段上，标明谁只锁脸、谁只锁服装、谁只锁背景；长镜头拆成一段段约10秒的节点，
-              用「接上一段」串起来。没指定首帧画面时默认镜头切换承接，指定了首帧或上一段尾帧才不切镜接续。
+              提示词节点连到视频段上，生成就按它的全文来；参考图连到视频段上，标明谁只锁脸、谁只锁服装、谁只锁背景；每段最长约30秒，30秒以内整段生成，更长的拆成一段段节点，
+              用「接上一段」串起来。每个接缝单独定承接方式：一镜到底尾帧承接或智能切镜，可混排；段内可标无切镜区间。
               所有节点、连线和生成结果都保存在这个专属空间里。
             </p>
             <button
@@ -4796,7 +4675,7 @@ function CanvasApp() {
               载入示例工作流
             </button>
             <p className="mt-2 text-center text-xs text-[var(--dim)]">
-              提示词 · 参考图职责 · 两段视频承接，可按自己的项目改写
+              提示词、参考图占位、示例图片与两段示例视频，含连线和拆段规则
             </p>
             <button
               type="button"
@@ -5366,7 +5245,7 @@ function NodeSearchPanel({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             aria-label="搜索节点关键词"
-            placeholder="搜标题、正文、类型或状态，如：雪地 / 视频段 / 未生成"
+            placeholder="搜标题、正文、类型或状态，如：街道 / 视频段 / 未生成"
             className="min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--dim)]"
           />
           {query && (
@@ -7955,6 +7834,7 @@ function NodeCard({
   characterInfo,
   durationWarning,
   seamMode,
+  outgoingSeamLabel,
   oneTakeChip,
   geom,
   selected,
@@ -7979,6 +7859,7 @@ function NodeCard({
   } | null;
   durationWarning: DurationWarning | null;
   seamMode: SeamMode | null;
+  outgoingSeamLabel: string | null;
   /** 一镜到底 seam-state chip （等待上一段/尾帧待更新/尾帧承接）, if any. */
   oneTakeChip: string | null;
   geom: { x: number; y: number; w: number; h: number };
@@ -7999,6 +7880,14 @@ function NodeCard({
   // placeholder with 重试 instead of a blank area.
   const [failedMediaUrl, setFailedMediaUrl] = useState<string | null>(null);
   const [mediaRetryNonce, setMediaRetryNonce] = useState(0);
+  // Actual duration of the current result file, probed from the video
+  // element itself: if the generation service returned shorter than the
+  // node's duration setting (e.g. ~10s for a 30s setting), the card says
+  // so instead of dressing the setting up as the result's length.
+  const [actualDuration, setActualDuration] = useState<{
+    url: string;
+    sec: number;
+  } | null>(null);
   const mediaFailed = !!node.mediaUrl && failedMediaUrl === node.mediaUrl;
   const retryMedia = () => {
     setFailedMediaUrl(null);
@@ -8036,26 +7925,48 @@ function NodeCard({
     chips.push("拼接成片");
     if (node.meta.durationSec) chips.push(formatClockSec(node.meta.durationSec));
     if (node.meta.stitchedFrom?.length) {
-      // Films exported before the 4-frame dissolve carry no count and
-      // are all hard-cut, which is what the chip says for them.
       chips.push(
-        node.meta.stitchDissolvedSeamCount
-          ? `${node.meta.stitchedFrom.length}段 · ${node.meta.stitchDissolvedSeamCount}处4帧溶解`
-          : `${node.meta.stitchedFrom.length}段硬切`,
+        `${node.meta.stitchedFrom.length}段拼接${
+          node.meta.stitchedFrom.some((s) => s.dissolvedFromPrev)
+            ? "·含溶解"
+            : ""
+        }`,
       );
     }
   } else if (node.kind === "video") {
-    chips.push(`约${node.meta.durationSec ?? 10}秒`);
+    const settingSec = node.meta.durationSec ?? 10;
+    const actualSec =
+      isVideoMedia && actualDuration?.url === node.mediaUrl
+        ? actualDuration.sec
+        : null;
+    if (actualSec != null && Number.isFinite(actualSec) && actualSec > 0) {
+      chips.push(`实际约${formatSec(Math.round(actualSec * 10) / 10)}秒`);
+      if (Math.abs(actualSec - settingSec) > 1.5) {
+        chips.push(`设定约${formatSec(settingSec)}秒`);
+      }
+    } else {
+      chips.push(`设定约${formatSec(settingSec)}秒`);
+    }
   }
-  if (seamMode === "shot-cut") chips.push("镜头切换承接");
+  if (seamMode === "shot-cut") chips.push(cutSeamLabel(cutInfoFromNode(node)));
   if (seamMode === "first-frame") chips.push("首帧锁定 · 不切镜");
   if (seamMode === "one-take" && oneTakeChip) chips.push(oneTakeChip);
-  else if (node.meta.oneTake === true && node.kind === "video")
-    chips.push("一镜到底");
+  else if (seamMode === "one-take") chips.push("一镜到底 · 尾帧承接");
+  if (outgoingSeamLabel) chips.push(outgoingSeamLabel);
   const smartChip = node.meta.splitScope?.match(
     /(?:智能分镜|一镜到底)第\d+\/\d+段/,
   );
   if (smartChip) chips.push(smartChip[0]);
+  if (node.kind === "video") {
+    const intervals = normalizeNoCutIntervals(node.meta.noCutIntervals ?? [], node.meta.durationSec ?? 10);
+    const cuts = node.meta.internalCuts ?? [];
+    if (cuts.length > 0) {
+      const effective = isLegacyWholeOneTake(node.meta) ? 0 : effectiveInternalCuts(cuts, intervals).length;
+      const violating = cuts.length - effective;
+      chips.push(violating > 0 ? `段内切镜${effective}次·${violating}次区间内不注入` : `段内切镜${effective}次`);
+    }
+    for (const interval of intervals) chips.push(noCutIntervalLabel(interval));
+  }
   if (
     smartChip &&
     seamMode == null &&
@@ -8211,14 +8122,22 @@ function NodeCard({
                 </button>
               </div>
             ) : (
-              <SmoothVideo
-                key={`${node.id}-v${node.currentVersionNumber ?? 0}:${mediaRetryNonce}`}
-                videoRef={videoRef}
-                src={node.mediaUrl ?? ""}
-                title={node.title || "视频段"}
-                wrapperClassName="h-full w-full"
-                className="h-full w-full object-contain"
+              <video
+                key={`${node.mediaUrl ?? "none"}:${mediaRetryNonce}`}
+                ref={videoRef}
+                src={node.mediaUrl ?? undefined}
+                controls
+                playsInline
+                preload="metadata"
                 onError={() => setFailedMediaUrl(node.mediaUrl)}
+                onLoadedMetadata={(e) => {
+                  const sec = e.currentTarget.duration;
+                  if (node.mediaUrl && Number.isFinite(sec) && sec > 0) {
+                    setActualDuration({ url: node.mediaUrl, sec });
+                  }
+                }}
+                className="h-full w-full object-contain"
+                aria-label={`${node.title} 视频`}
               />
             )}
           </div>
@@ -8369,7 +8288,7 @@ function NodeCard({
               title={`${durationWarning.reasons.join("；")}。点下方「生成这一段」会先提醒拆段，也可以点开节点处理。`}
             >
               <AlertTriangle size={11} className="shrink-0" />
-              超过10秒 · 建议拆段
+              超过30秒 · 建议拆段
             </span>
           )}
           {chips.map((chip) => (
@@ -8614,7 +8533,7 @@ type GenerationWiring = {
  * The one generation logic for image/video nodes, used by the card
  * buttons, the detail panel, and the card-triggered split dialog alike:
  * same brief/preset guards, same mutations, same pending semantics, same
- * over-10-second interception （智能分镜 / 一键拆段 / 仍按约10秒 / 返回修改）.
+ * over-30-second interception （智能分镜 / 一键拆段 / 仍按约30秒 / 返回修改）.
  * The panel passes its unsaved draft for live warnings; card surfaces
  * pass draft=null (saved node values) but still resolve/flush the open
  * panel's draft at click time so they never generate from stale text.
@@ -8725,7 +8644,7 @@ function useNodeGeneration(
           linkedPrompts: linkedPrompts.map((r) => r.from),
         })
       : null;
-  // Live over-10-second check (panel: against unsaved edits, so the
+  // Live over-30-second check (panel: against unsaved edits, so the
   // reminder appears as soon as the brief runs long). The card dialog
   // host falls back to the warning the card computed at click time.
   const durationWarning =
@@ -8914,11 +8833,11 @@ function useNodeGeneration(
             ? "一镜到底：生成时自动取上一段尾帧作图1首帧"
             : r.seamMode === "first-frame"
               ? "尾帧作首帧、无切镜接续"
-              : "没指定首帧，默认镜头切换承接";
+              : "智能切镜 · 普通镜头切换（机械拆段默认）";
         onNotice(
-          (vars.detectedSeconds ?? 0) > 20
-            ? `已拆段：上一段按前10秒，这一段约${formatSec(r.nextDurationSec)}秒（${seamText}）。原稿还超过两段，这一段会继续提醒拆段`
-            : `已拆段：上一段只演前10秒，这一段约${formatSec(r.nextDurationSec)}秒承接后半（${seamText}）。检查一下两段的分界，停在动作停顿处最好`,
+          (vars.detectedSeconds ?? 0) > SEGMENT_LIMIT_SEC * 2
+            ? `已拆段：上一段按前30秒，这一段约${formatSec(r.nextDurationSec)}秒（${seamText}）。原稿还超过两段，这一段会继续提醒拆段`
+            : `已拆段：上一段只演前30秒，这一段约${formatSec(r.nextDurationSec)}秒承接后半（${seamText}）。检查一下两段的分界，停在动作停顿处最好`,
         );
       } else {
         onNotice(
@@ -8926,7 +8845,7 @@ function useNodeGeneration(
             ? "下一段已建好（一镜到底）：骨架和参考图都带过去了，生成时自动取上一段尾帧作图1首帧，不切镜"
             : r.seamMode === "first-frame"
               ? "下一段已建好：骨架和参考图都带过去了，尾帧作首帧、无切镜接续"
-              : "下一段已建好：骨架和参考图都带过去了，没指定首帧，默认镜头切换承接",
+              : "下一段已建好：骨架和参考图都带过去了，这个接缝是智能切镜 · 普通镜头切换（可在下一段面板改成一镜到底）",
         );
       }
     },
@@ -8979,9 +8898,7 @@ function useNodeGeneration(
       setSmartError(null);
       onSelectNode(r.firstId);
       onNotice(
-        smartPlan?.mode === "one-take"
-          ? `一镜到底已建好${r.ids.length}段：每段提示词已按连续镜头改写，后段标了「等待上一段尾帧」。整链排队生成会自动取尾帧承接，单段生成也会先取上一段尾帧。原节点保留没动`
-          : `智能分镜已建好${r.ids.length}段：每段提示词已独立改写、骨架和锚点都重复带上，后段默认镜头切换承接。原节点保留没动，逐段点「生成这一段」即可`,
+        `拆段已建好${r.ids.length}段（${smartPlan?.segments.slice(1).map((seg) => seg.seamLabel).join("；") || "单段"}）：每段提示词已独立改写，逐接缝承接方式、段内切镜与无切镜区间已随段保存。原节点保留没动；整链排队按接缝走。`,
       );
     },
     onError: (e) => {
@@ -9094,12 +9011,12 @@ function useNodeGeneration(
       !warningFor(draftNow())
     ) {
       onNotice(
-        `等待上一段：这一段是一镜到底，需要上一段「${oneTakeState.prev.title || "上一段"}」的尾帧作首帧，上一段还没有生成结果。先生成上一段，或用整链排队生成（一镜到底开关打开时会自动取尾帧承接）。这一段不会按镜头切换偷偷生成。`,
+        `等待上一段：这一段是一镜到底，需要上一段「${oneTakeState.prev.title || "上一段"}」的尾帧作首帧，上一段还没有生成结果。先生成上一段，或用整链排队生成（队列按这个接缝的一镜到底自动取尾帧承接）。这一段不会按智能切镜偷偷生成。`,
       );
       return;
     }
-    // Over-10-second briefs get one explicit reminder before generating,
-    // instead of silently compressing into ~10s. Recomputed at click
+    // Over-30-second briefs get one explicit reminder before generating,
+    // instead of silently compressing into ~30s. Recomputed at click
     // time so an unsaved panel draft counts from the card too.
     const warning = warningFor(draftNow());
     if (warning) {
@@ -9212,24 +9129,24 @@ function useNodeGeneration(
           <section
             role="alertdialog"
             aria-modal="true"
-            aria-label="超过10秒拆段提醒"
+            aria-label="超过30秒拆段提醒"
             className="w-full max-w-md rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
             onClick={(e) => e.stopPropagation()}
           >
             <p className="flex items-center gap-2 text-base font-semibold text-[var(--amber)]">
               <AlertTriangle size={18} className="shrink-0" />
-              这一段超过10秒，先拆段？
+              这一段超过30秒，先拆段？
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              检测到{durationWarning.reasons.join("；")}。一次生成只有约10秒，
-              不会自动拆成两段；没指定首帧的镜头切换承接是段与段之间的接法，
-              不能把超过10秒的内容装进一段。现在硬生成，后半段容易被压赶或截掉。
+              检测到{durationWarning.reasons.join("；")}。一次生成最长约30秒，
+              不会自动拆成两段；承接方式是段与段之间每个接缝的接法，
+              不能把超过30秒的内容装进一段。现在硬生成，后半段容易被压赶或截掉。承接方式按每个接缝单独定：可混排一镜到底尾帧承接与智能切镜。
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              智能分镜按长镜头拆段的承接方式：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复，没指定首帧时后段镜头切换承接。先预览，确认后才建节点，不会直接生成视频。
+              智能分镜入口默认每个接缝智能切镜：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复；每个接缝单独定承接方式（一镜到底尾帧承接，或智能切镜带普通/硬切、相似、视觉、甩镜、遮挡）和每段的段内切镜/无切镜区间由模型按原稿选，原稿写明哪段一镜到底、哪处切镜或硬切则按原稿优先，预览里逐个接缝可改。先预览，确认后才建节点，不会直接生成视频。
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              一镜到底拆段按一个连续镜头改写：切点选在动作可连续的时刻，生成时自动取上一段尾帧作下一段图1首帧、不切镜，拼词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）和速度恒定（承接段开头同速不加速起步、非最后一段结尾不减速收束，防接缝顿挫）。原稿里有「数小时后」这类时间跳跃或场景转换时，预览会警告不适合一镜到底、建议改用智能分镜。
+              一镜到底入口默认每个接缝一镜到底尾帧承接，但不是整链锁定：原稿写明某处智能切镜就按原稿，预览里也可把单个接缝改成智能切镜（反之亦然）。段可标无切镜区间（如20秒段后10秒无切镜接下一段），区间外段内多次切镜正常，区间内混入切镜会警告且不注入。
             </p>
             {smartError && (
               <p role="alert" className="mt-3 rounded-xl bg-[var(--accent)]/10 px-3 py-2.5 text-sm leading-relaxed text-[var(--accent)]">
@@ -9279,7 +9196,7 @@ function useNodeGeneration(
                   ) : (
                     <Scissors size={16} />
                   )}
-                  一键拆段：本段前10秒，新建下一段
+                  一键拆段：本段前30秒，新建下一段
                 </button>
               )}
               <button
@@ -9291,7 +9208,7 @@ function useNodeGeneration(
                 }}
                 className="w-full rounded-full border border-[var(--border)] px-4 py-3 text-sm font-medium disabled:opacity-60"
               >
-                仍按约10秒生成这一段
+                仍按约30秒生成这一段
               </button>
               <button
                 type="button"
@@ -9338,9 +9255,7 @@ function useNodeGeneration(
               <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
                 原节点「{smartPlan.sourceTitle || node.title || "这一段"}」和连入的提示词节点都保留原样、不覆盖。
                 新段提示词已独立改写，不连原提示词节点，生成时不会再拼入完整原稿。确认后才在原节点旁建新节点，不会直接生成视频；取消则什么都不建。
-                {smartPlan.mode === "one-take"
-                  ? "后段会标「等待上一段尾帧」：整链排队生成或单段生成时，自动取上一段当前版尾帧建参考节点、连作图1首帧再启动，不切镜。"
-                  : ""}
+                承接方式逐接缝定（入口只给默认倾向，原稿写明优先）：一镜到底接缝的后段等上一段尾帧连图1再生成，智能切镜接缝不依赖尾帧、可直接排队，混排正常。每段卡片可改入接缝承接方式/切镜类型，改后前后两段提示词、无切镜区间与警告同步更新；拼接导出按接缝处理：一镜到底接缝4帧交叉溶解、智能切镜接缝硬切。
               </p>
             </div>
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 pb-4">
@@ -9351,9 +9266,7 @@ function useNodeGeneration(
                 >
                   <p className="flex items-center gap-1.5 font-semibold">
                     <AlertTriangle size={15} className="shrink-0" />
-                    {smartPlan.mode === "one-take"
-                      ? "一镜到底连续性警告"
-                      : "拆段警告"}
+                    拆段警告
                   </p>
                   <ul className="mt-1 list-disc space-y-1 pl-5">
                     {smartPlan.warnings.map((w, i) => (
@@ -9381,6 +9294,194 @@ function useNodeGeneration(
                     <span className="rounded-full bg-[var(--cyan)]/15 px-2 py-0.5 font-semibold text-[var(--cyan)]">
                       {seg.seamLabel}
                     </span>
+                  </div>
+                  {i > 0 && (
+                    <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label htmlFor={`storyboard-seam-${i}`} className="text-xs font-semibold">
+                          第{i}段 → 第{i + 1}段承接方式
+                        </label>
+                        <span className="rounded-full bg-[var(--cyan)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--cyan)]">
+                          {seamSourceLabel(seg.seamSource)}
+                        </span>
+                        <select
+                          id={`storyboard-seam-${i}`}
+                          aria-label={`第${i}段到第${i + 1}段承接方式`}
+                          value={seg.seamMode === "one-take" ? "one-take" : "shot-cut"}
+                          disabled={applySmart.isPending}
+                          onChange={(e) => {
+                            const choice = e.target.value as SeamChoice;
+                            setSmartPlan((prev) => prev ? { ...prev, segments: reviseStoryboardSeam(prev.segments, i, choice) } : prev);
+                          }}
+                          className="ml-auto min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                        >
+                          <option value="one-take">一镜到底 · 尾帧承接</option>
+                          <option value="shot-cut">智能切镜</option>
+                        </select>
+                      </div>
+                      {seg.seamReason && <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">选择理由：{seg.seamReason}</p>}
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+                        {seg.seamMode === "one-take" ? "这一段等上一段完成、自动取尾帧连图1再生成；上一段失败则等待。" : "这一段不依赖尾帧，队列里按顺序直接排队，上一段失败不阻塞它。"}
+                      </p>
+                    </div>
+                  )}
+                  {seg.seamMode === "shot-cut" && seg.cutType && (
+                    <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label
+                          htmlFor={`storyboard-cut-${i}`}
+                          className="text-xs font-semibold"
+                        >
+                          {i === 0
+                            ? "与上一段的切镜类型"
+                            : `第${i}段 → 第${i + 1}段切镜类型`}
+                        </label>
+                        <span className="rounded-full bg-[var(--cyan)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--cyan)]">
+                          {seg.cutSource === "brief"
+                            ? "按原稿"
+                            : seg.cutSource === "user"
+                              ? "预览中已改"
+                              : "模型自动选择"}
+                        </span>
+                        <select
+                          id={`storyboard-cut-${i}`}
+                          aria-label={
+                            i === 0
+                              ? "与上一段的切镜类型"
+                              : `第${i}段到第${i + 1}段的切镜类型`
+                          }
+                          value={seg.cutType}
+                          disabled={applySmart.isPending}
+                          onChange={(e) => {
+                            const type = e.target.value as CutType;
+                            setSmartPlan((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    segments: reviseStoryboardCut(
+                                      prev.segments,
+                                      i,
+                                      type,
+                                    ),
+                                  }
+                                : prev,
+                            );
+                          }}
+                          className="ml-auto min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                        >
+                          {CUT_TYPE_OPTIONS.map((option) => (
+                            <option key={option.type} value={option.type}>
+                              {option.type === "hard" &&
+                              seg.cutSource === "brief"
+                                ? "硬切（按原稿）"
+                                : option.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {seg.cutChoiceReason && (
+                        <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                          选择理由：{seg.cutChoiceReason}
+                          {seg.cutDetail
+                            ? ` 落点：${seg.cutDetail}。`
+                            : ""}
+                        </p>
+                      )}
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+                        {seg.cutSource === "brief"
+                          ? "原稿已指定这一处切法；在这里改动会覆盖原稿切法，前后两段提示词的首尾约束会同步更新。"
+                          : "改类型会同步更新前后两段提示词的首尾约束；不改就按模型选择确认。"}
+                      </p>
+                    </div>
+                  )}
+                  <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+                    <p className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                      段内切镜：{internalCutsSummary(seg.internalCuts, seg.noCutIntervals)}
+                      {internalCutsTooDense(seg.durationSec, effectiveInternalCuts(seg.internalCuts, seg.noCutIntervals).length) && (
+                        <span className="rounded-full bg-[var(--amber)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--amber)]">
+                          切镜太密 · 平均每镜约
+                          {(seg.durationSec / (effectiveInternalCuts(seg.internalCuts, seg.noCutIntervals).length + 1)).toFixed(1)}秒
+                        </span>
+                      )}
+                      {violatingInternalCuts(seg.internalCuts, seg.noCutIntervals).length > 0 && (
+                        <span className="rounded-full bg-[var(--amber)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--amber)]">
+                          无切镜区间内混切镜 · 不注入
+                        </span>
+                      )}
+                    </p>
+                    {seg.internalCuts.length > 0 && (
+                      <ul className="mt-2 space-y-2">
+                        {seg.internalCuts.map((cut, j) => (
+                          <li
+                            key={`${cut.atSec}-${j}`}
+                            className="rounded-lg bg-[var(--surface-2)] px-2.5 py-2"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-medium">
+                                约{formatSec(cut.atSec)}秒 · {cut.beatLabel}
+                              </span>
+                              <span className="rounded-full bg-[var(--cyan)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--cyan)]">
+                                {cut.source === "brief"
+                                  ? "按原稿"
+                                  : cut.source === "user"
+                                    ? "预览中已改"
+                                    : "模型按节拍提出"}
+                              </span>
+                              <select
+                                aria-label={`第${i + 1}段段内第${j + 1}次切镜类型`}
+                                value={cut.type}
+                                disabled={applySmart.isPending}
+                                onChange={(e) => {
+                                  const type = e.target.value as InternalCutType;
+                                  setSmartPlan((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          segments: reviseStoryboardInternalCut(
+                                            prev.segments,
+                                            i,
+                                            j,
+                                            type,
+                                          ),
+                                        }
+                                      : prev,
+                                  );
+                                }}
+                                className="ml-auto min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                              >
+                                {INTERNAL_CUT_TYPE_OPTIONS.map((option) => (
+                                  <option key={option.type} value={option.type}>
+                                    {option.type === "hard" && cut.source === "brief"
+                                      ? "硬切（按原稿）"
+                                      : option.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                              {cut.label}：{cut.reason}
+                              {cut.detail ? ` 落点：${cut.detail}。` : ""}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {seg.internalCutWarnings.length > 0 && (
+                      <ul className="mt-2 space-y-1" role="alert">
+                        {seg.internalCutWarnings.map((w, k) => (
+                          <li
+                            key={k}
+                            className="flex gap-1.5 text-xs leading-relaxed text-[var(--amber)]"
+                          >
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                            <span>{w}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                      无切镜区间外段内多次切镜正常；区间内切镜警告且不注入。改类型同步更新本段提示词；动作衔接只能按原稿标注或由你改定，模型不会自动选。
+                    </p>
                   </div>
                   <dl className="mt-3 space-y-2 text-sm leading-relaxed">
                     <div>
@@ -9425,9 +9526,7 @@ function useNodeGeneration(
                 )}
                 {applySmart.isPending
                   ? "正在建分镜节点…"
-                  : smartPlan.mode === "one-take" && smartPlan.warnings.length > 0
-                    ? `仍要一镜到底，确认建${smartPlan.segments.length}段`
-                    : `确认建${smartPlan.segments.length}段到画布`}
+                  : `确认建${smartPlan.segments.length}段到画布（${smartPlan.segments.slice(1).map((seg) => seg.seamLabel).join("；") || "单段"}）`}
               </button>
               <button
                 type="button"
@@ -9520,19 +9619,18 @@ function CardGenerateBar(
         <div className="shrink-0 px-3.5 pb-3 pt-1">
           <div className="flex gap-1.5">
             {node.mediaUrl ? (
-              <MediaDownloadButton
-                url={node.mediaUrl}
-                fileName={node.meta.stitchFileName ?? segmentDownloadName(node)}
-                contentType={node.contentType}
-                ariaLabel={`下载拼接成片 MP4（${node.title || "拼接成片"}）`}
-                onNotice={props.onNotice}
+              <a
+                href={node.mediaUrl}
+                download={node.meta.stitchFileName ?? segmentDownloadName(node)}
+                aria-label={`下载拼接成片 MP4（${node.title || "拼接成片"}）`}
                 onPointerDown={stop}
+                onClick={stop}
                 style={{ minHeight: 42 }}
                 className="flex min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--cyan)] px-3 py-2 text-[13px] font-semibold text-[#0b2226]"
               >
                 <Download size={15} className="shrink-0" />
                 <span className="truncate">下载成片</span>
-              </MediaDownloadButton>
+              </a>
             ) : (
               <span className="flex min-w-0 flex-1 items-center justify-center rounded-full bg-[var(--surface-2)] px-3 py-2 text-[13px] font-medium text-[var(--dim)]">
                 成片无当前版
@@ -9586,7 +9684,7 @@ function CardGenerateBar(
                   ? "这一段正在批量队列中生成，单段生成已禁用，避免双开"
                   : "这一段已在批量队列中排队，单段生成已禁用，避免双开"
                 : gen.durationWarning && !gen.generating
-                  ? "超过10秒，点后会先提醒拆段，不会直接生成"
+                  ? "超过30秒，点后会先提醒拆段，不会直接生成"
                   : ot?.waiting && !ot.prevHasResult
                     ? "一镜到底：上一段还没有结果，先生成上一段（点开有说明）"
                     : ot?.waiting
@@ -9713,7 +9811,7 @@ function CardGenerateBar(
 }
 
 /**
- * The over-10-second split dialog for a generation started from a video
+ * The over-30-second split dialog for a generation started from a video
  * card: same dialog and actions as the panel's, rendered at App level
  * (outside the scaled canvas) so the panel stays closed. Stays mounted
  * until its dialog is dismissed AND any mutation it started has settled,
@@ -9904,9 +10002,19 @@ function GenerationParamsDetail({
     metaLines.push({
       label: "承接方式",
       value: params.seam
-        ? `${params.seam.label} · 上一段「${params.seam.prevTitle}」${params.seam.prevDeleted ? "（已删除）" : ""}`
+        ? `${params.seam.label}${params.seam.source ? `（${seamSourceLabel(params.seam.source)}）` : ""} · 上一段「${params.seam.prevTitle}」${params.seam.prevDeleted ? "（已删除）" : ""}${params.seam.reason ? ` · ${params.seam.reason}` : ""}`
         : "首段，无上一段承接",
     });
+    metaLines.push({
+      label: "段内切镜",
+      value:
+        params.internalCuts.length === 0
+          ? "无（或生成时未记录清单）"
+          : internalCutsSummary(params.internalCuts, params.noCutIntervals ?? []),
+    });
+  }
+  if (params.sourceKind === "video" && (params.noCutIntervals?.length ?? 0) > 0) {
+    metaLines.push({ label: "无切镜区间", value: noCutIntervalsSummary(params.noCutIntervals ?? []) });
   }
   if (params.imageCount > 1) {
     metaLines.push({
@@ -10266,13 +10374,14 @@ function VersionHistorySection({
               </div>
               <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
                 {preview.contentType?.startsWith("video/") ? (
-                  <SmoothVideo
+                  <video
                     key={preview.id}
                     src={preview.mediaUrl}
-                    title={`${node.title || "视频段"} 第${preview.versionNumber}版`}
-                    ariaLabel={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
-                    wrapperClassName="w-full"
+                    controls
+                    playsInline
+                    preload="metadata"
                     className="max-h-64 w-full object-contain"
+                    aria-label={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
                   />
                 ) : (
                   <button
@@ -10356,12 +10465,13 @@ function VersionHistorySection({
                       style={{ minHeight: 56 }}
                     >
                       {version.contentType?.startsWith("video/") ? (
-                        <SmoothVideo
-                          thumb
+                        <video
                           src={version.mediaUrl}
-                          title={`${node.title || "视频段"} 第${version.versionNumber}版`}
-                          wrapperClassName="block"
+                          muted
+                          playsInline
+                          preload="metadata"
                           className="h-14 w-14 object-contain"
+                          aria-hidden
                         />
                       ) : (
                         <img
@@ -10808,9 +10918,8 @@ function formatClockSec(sec: number): string {
  * chain): resolves the whole 接上一段 chain from whichever segment is
  * open, lists every segment's current version / probed duration /
  * state, previews the seams by playing the current versions back to
- * back, and stitches them into one MP4 on export — 一镜到底 / 尾帧承接
- * seams with a 4-frame cross-dissolve, 镜头切换 seams hard-cut whole.
- * Forks need
+ * back, and stitches them into one MP4 on export （一镜到底接缝 4 帧
+ * 交叉溶解、智能切镜接缝硬切）. Forks need
  * an explicit path choice, cycles and missing/generating segments
  * block export with the culprits named, and per-segment downloads stay
  * available as the fallback if server stitching ever fails.
@@ -10871,37 +10980,13 @@ function StitchExportSection({
   const probedDurations = displaySegments.map(
     (n) => probed[probeKey(n)]?.durationSec,
   );
-  const oneTakeSeamCount = displaySegments.filter(
-    (n, i) =>
-      i > 0 &&
-      stitchSeamOneTake(displaySegments[i - 1] as CanvasNode, n, nodes, edges),
-  ).length;
-  // Each dissolved 一镜到底 seam overlaps 4 frames (~0.17s at 24fps), so
-  // the film runs that much shorter than the segment sum; a neighbour
-  // probed too short to dissolve (server falls back to a hard cut
-  // there) does not count. The exported duration/file name always
-  // report the probed real length — this only keeps the panel's
-  // estimate honest.
-  const dissolveOverlapSec =
-    displaySegments.filter((n, i) => {
-      if (i === 0) return false;
-      const prev = displaySegments[i - 1] as CanvasNode;
-      if (!stitchSeamOneTake(prev, n, nodes, edges)) return false;
-      const prevDur = probed[probeKey(prev)]?.durationSec;
-      const dur = probed[probeKey(n)]?.durationSec;
-      return (prevDur == null || prevDur > 0.34) && (dur == null || dur > 0.34);
-    }).length *
-    (4 / 24);
   const totalProbedSec = probedDurations.every((d) => d != null)
-    ? probedDurations.reduce((sum, d) => sum + (d ?? 0), 0) -
-      dissolveOverlapSec
+    ? probedDurations.reduce((sum, d) => sum + (d ?? 0), 0)
     : null;
-  const totalEstimatedSec =
-    displaySegments.reduce(
-      (sum, n) =>
-        sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
-      0,
-    ) - dissolveOverlapSec;
+  const totalEstimatedSec = displaySegments.reduce(
+    (sum, n) => sum + (probed[probeKey(n)]?.durationSec ?? n.meta.durationSec ?? 10),
+    0,
+  );
 
   const [previewIndex, setPreviewIndex] = useState(0);
   const [previewAutoplay, setPreviewAutoplay] = useState(false);
@@ -10917,18 +11002,6 @@ function StitchExportSection({
     setPreviewAutoplay(autoplay);
     setPlayNonce((n) => n + 1);
   };
-  // 连播时提前把下一段排到下载队首（不打断正在下的当前段），硬切到
-  // 下一段时它多半已经在本地，不用在接缝处等缓存。
-  const nextPreviewSegment = displaySegments[previewIndex + 1];
-  const nextPreviewUrl =
-    nextPreviewSegment && stitchSegmentState(nextPreviewSegment) === "ready"
-      ? nextPreviewSegment.mediaUrl
-      : null;
-  useEffect(() => {
-    if (previewAutoplay && nextPreviewUrl) {
-      enqueueVideoFetch(nextPreviewUrl, "front");
-    }
-  }, [previewAutoplay, nextPreviewUrl]);
 
   const [result, setResult] = useState<StitchExportResult | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
@@ -10942,14 +11015,10 @@ function StitchExportSection({
       queryClient.invalidateQueries();
       setResult(r);
       setFailure(null);
-      const seamText =
-        r.dissolvedSeamCount > 0
-          ? `${r.segmentCount}段拼接（${r.dissolvedSeamCount}处一镜到底接缝4帧溶解）成`
-          : `${r.segmentCount}段整段硬切成`;
       onNotice(
         r.reusedExistingOutput
-          ? `拼接好了：${seamText} ${formatClockSec(r.durationSec)}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
-          : `拼接好了：${seamText} ${formatClockSec(r.durationSec)}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
+          ? `拼接好了：${r.segmentCount}段拼成 ${formatClockSec(r.durationSec)}${r.dissolvedSeamCount > 0 ? `（${r.dissolvedSeamCount}处一镜到底接缝4帧溶解）` : ""}，已更新已有成片「${r.outputTitle}」为第${r.versionNumber}版（旧成片保留在版本历史里）。点拼接区的「下载 MP4」保存文件。`
+          : `拼接好了：${r.segmentCount}段拼成 ${formatClockSec(r.durationSec)}${r.dissolvedSeamCount > 0 ? `（${r.dissolvedSeamCount}处一镜到底接缝4帧溶解）` : ""}，成片节点「${r.outputTitle}」已建在链旁（第1版）。点拼接区的「下载 MP4」保存文件。`,
       );
     },
     onError: (e) => {
@@ -10975,11 +11044,8 @@ function StitchExportSection({
         <Hint label="拼接导出">
           {isStitchedOutput(node)
             ? "这是拼接成片节点，不属于分段链。下面是它来源链的当前状态；重新拼接会用各段现在的当前版更新这个节点为新版本，旧成片保留在版本历史里。"
-            : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版拼接成一条 MP4：一镜到底/尾帧承接接缝做4帧交叉溶解（按成片帧率，24fps约0.17秒，画面和声音同时长溶解），镜头切换接缝整段硬切、不加转场。统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。拼接用每段现在的当前版（恢复过旧版就用恢复后的那版），分辨率以最大一段为准等比缩放补边、不拉伸。"}
-          {" 不做接缝修剪、不切掉任何一帧；每处溶解接缝成片短约0.17秒，总时长约等于各段之和减去溶解重叠，文件名和时长按实际成片算。某段太短不足以溶解时，那处接缝退回硬切。一镜到底接缝的顿挫靠生成时拼词的速度恒定约束加这4帧溶解一起减轻（承接段开头同速不加速、非最后一段结尾不减速）。"}
-          {oneTakeSeamCount > 0
-            ? ` 这条链有 ${oneTakeSeamCount} 处一镜到底/尾帧承接接缝，导出时逐处4帧溶解。某段尾帧与上一段当前版不一致时，先在那段面板按当前版重新取尾帧并重新生成，接缝才对得上。`
-            : ""}
+            : "从任意一段打开，都会按「接上一段」识别整条链。用每段的当前版拼接成一条 MP4（一镜到底/尾帧承接接缝4帧交叉溶解、智能切镜接缝硬切，不改内容），统一分辨率/帧率/编码（H.264+AAC），无音轨的段补静音。成片会存成链旁的「拼接成片」节点，不连进链里；重复导出同一条链更新已有成片为新版本。拼接用每段现在的当前版（恢复过旧版就用恢复后的那版），分辨率以最大一段为准等比缩放补边、不拉伸，总时长约等于各段之和减去每处溶解重叠的4帧。"}
+          {" 每个接缝在下面单独标注承接方式（一镜到底尾帧承接 / 智能切镜·类型 / 首帧锁定）和实际拼法：一镜到底/首帧锁定接缝4帧交叉溶解（段太短不足溶解时退回硬切并标注），智能切镜接缝硬切。"}
         </Hint>
         <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
           {view.sourceMissing
@@ -11002,13 +11068,10 @@ function StitchExportSection({
               (s, i) =>
                 `${i + 1}.「${s.title}」${
                   s.versionNumber != null ? `第${s.versionNumber}版` : "当前版"
-                }`,
+                }${i > 0 && s.seamLabel ? `（入接缝：${s.seamLabel} · ${s.dissolvedFromPrev ? "拼接4帧交叉溶解" : "拼接硬切"}）` : ""}`,
             )
             .join("、")}{" "}
           拼成
-          {node.meta.stitchDissolvedSeamCount
-            ? `（${node.meta.stitchDissolvedSeamCount}处一镜到底接缝4帧溶解）`
-            : ""}
           {node.meta.stitchWidth && node.meta.stitchHeight
             ? `，${node.meta.stitchWidth}×${node.meta.stitchHeight}`
             : ""}
@@ -11025,16 +11088,14 @@ function StitchExportSection({
             原分段已经不在这张画布上了，不能重新拼接；当前成片还可以直接下载。
           </p>
           {node.mediaUrl && (
-            <MediaDownloadButton
-              url={node.mediaUrl}
-              fileName={node.meta.stitchFileName ?? segmentDownloadName(node)}
-              contentType={node.contentType}
-              ariaLabel="下载当前拼接成片 MP4"
-              onNotice={onNotice}
+            <a
+              href={node.mediaUrl}
+              download={node.meta.stitchFileName ?? segmentDownloadName(node)}
+              aria-label="下载当前拼接成片 MP4"
               className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--cyan)] px-4 py-2.5 text-sm font-semibold text-[#0b2226]"
             >
               <Download size={15} /> 下载当前成片 MP4
-            </MediaDownloadButton>
+            </a>
           )}
         </div>
       ) : view.cyclic ? (
@@ -11115,27 +11176,24 @@ function StitchExportSection({
               <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
                 {stitchSegmentState(previewSegment) === "ready" &&
                 previewSegment.mediaUrl ? (
-                  <SmoothVideo
+                  <video
                     key={`${previewSegment.id}-${previewSegment.currentVersionNumber ?? 0}-${playNonce}`}
                     src={previewSegment.mediaUrl}
-                    title={previewSegment.title || "视频段"}
-                    ariaLabel={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
+                    controls
+                    playsInline
                     autoPlay={previewAutoplay}
-                    wrapperClassName="w-full"
+                    preload="metadata"
                     className="max-h-56 w-full object-contain"
-                    onLoadedMetadata={(video) =>
-                      recordProbe(previewSegment, video)
+                    aria-label={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
+                    onLoadedMetadata={(e) =>
+                      recordProbe(previewSegment, e.currentTarget)
                     }
                     onEnded={() => {
                       if (previewIndex + 1 < displaySegments.length) {
                         previewAt(previewIndex + 1, true);
                       } else {
                         setPreviewAutoplay(false);
-                        onNotice(
-                          oneTakeSeamCount > 0
-                            ? "接缝预览播完了：连播是逐段硬切预览，导出时一镜到底接缝会做4帧溶解、镜头切换接缝硬切"
-                            : "接缝预览播完了：每段播完自动硬切到下一段，就是导出成片的切法",
-                        );
+                        onNotice("接缝预览播完了：预览是逐段连播；导出成片时一镜到底接缝4帧交叉溶解、智能切镜接缝硬切");
                       }
                     }}
                   />
@@ -11159,16 +11217,7 @@ function StitchExportSection({
                 </button>
                 <span className="shrink-0 px-1 text-[11px] text-[var(--dim)]">
                   {previewIndex + 1 < displaySegments.length
-                    ? nextPreviewSegment &&
-                      previewSegment &&
-                      stitchSeamOneTake(
-                        previewSegment,
-                        nextPreviewSegment,
-                        nodes,
-                        edges,
-                      )
-                      ? `播完 → 第${previewIndex + 2}段（导出时4帧溶解）`
-                      : `播完硬切 → 第${previewIndex + 2}段`
+                    ? `播完${(() => { const nxt = displaySegments[previewIndex + 1]; if (!nxt) return ""; const mode = seamModeFor(nxt, nodes, edges); const continuous = mode === "one-take" || mode === "first-frame"; const tooShort = [probedDurations[previewIndex], probedDurations[previewIndex + 1]].some((d) => d != null && d <= 0.17); return `${continuous && !tooShort ? "4帧溶解" : continuous ? "硬切（段太短不足溶解）" : "硬切"}（${seamLabelForMeta(nxt.meta, mode)}）`; })()}→ 第${previewIndex + 2}段`
                     : "最后一段"}
                 </span>
                 <button
@@ -11193,24 +11242,7 @@ function StitchExportSection({
                   {i > 0 && (
                     <p className="flex items-center gap-2 px-2 py-1 text-[11px] font-medium text-[var(--cyan)]">
                       <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
-                      {stitchSeamOneTake(
-                        displaySegments[i - 1] as CanvasNode,
-                        segment,
-                        nodes,
-                        edges,
-                      )
-                        ? (() => {
-                            const prevDur =
-                              probed[
-                                probeKey(displaySegments[i - 1] as CanvasNode)
-                              ]?.durationSec;
-                            const dur = probe?.durationSec;
-                            return (prevDur != null && prevDur <= 0.34) ||
-                              (dur != null && dur <= 0.34)
-                              ? `接缝：一镜到底 · 段太短，退回硬切 → 第${i + 1}段`
-                              : `接缝：一镜到底 · 4帧溶解 → 第${i + 1}段`;
-                          })()
-                        : `接缝：整段硬切 → 第${i + 1}段`}
+                      接缝{i}：{seamLabelForMeta(segment.meta, seamModeFor(segment, nodes, edges))} · {(() => { const mode = seamModeFor(segment, nodes, edges); const continuous = mode === "one-take" || mode === "first-frame"; const tooShort = [probedDurations[i - 1], probedDurations[i]].some((d) => d != null && d <= 0.17); return continuous && !tooShort ? "拼接4帧交叉溶解" : continuous ? "拼接硬切（段太短不足溶解）" : "拼接硬切"; })()} → 第{i + 1}段
                       <span className="h-px flex-1 bg-[var(--cyan)]/40" aria-hidden />
                     </p>
                   )}
@@ -11229,14 +11261,15 @@ function StitchExportSection({
                       style={{ minHeight: 52 }}
                     >
                       {state === "ready" && segment.mediaUrl ? (
-                        <SmoothVideo
-                          thumb
+                        <video
                           src={segment.mediaUrl}
-                          title={segment.title || "视频段"}
-                          wrapperClassName="block"
+                          muted
+                          playsInline
+                          preload="metadata"
                           className="h-[52px] w-[52px] object-contain"
-                          onLoadedMetadata={(video) =>
-                            recordProbe(segment, video)
+                          aria-hidden
+                          onLoadedMetadata={(e) =>
+                            recordProbe(segment, e.currentTarget)
                           }
                         />
                       ) : (
@@ -11284,18 +11317,16 @@ function StitchExportSection({
                       </p>
                     </div>
                     {state === "ready" && segment.mediaUrl && (
-                      <MediaDownloadButton
-                        url={segment.mediaUrl}
-                        fileName={segmentDownloadName(segment)}
-                        contentType={segment.contentType}
-                        ariaLabel={`下载第${i + 1}段「${segment.title || "未命名视频段"}」原文件`}
+                      <a
+                        href={segment.mediaUrl}
+                        download={segmentDownloadName(segment)}
+                        aria-label={`下载第${i + 1}段「${segment.title || "未命名视频段"}」原文件`}
                         title="下载本段当前版原文件"
-                        onNotice={onNotice}
                         className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--dim)]"
                         style={{ minHeight: 32 }}
                       >
                         <Download size={12} /> 本段
-                      </MediaDownloadButton>
+                      </a>
                     )}
                   </div>
                 </li>
@@ -11330,19 +11361,17 @@ function StitchExportSection({
               </p>
               <div className="mt-2 flex gap-2">
                 {outputNode.mediaUrl && (
-                  <MediaDownloadButton
-                    url={outputNode.mediaUrl}
-                    fileName={
+                  <a
+                    href={outputNode.mediaUrl}
+                    download={
                       outputNode.meta.stitchFileName ??
                       segmentDownloadName(outputNode)
                     }
-                    contentType={outputNode.contentType}
-                    ariaLabel={`下载已有成片「${outputNode.title || "拼接成片"}」MP4`}
-                    onNotice={onNotice}
+                    aria-label={`下载已有成片「${outputNode.title || "拼接成片"}」MP4`}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--cyan)] px-3 py-2 text-xs font-semibold text-[var(--cyan)]"
                   >
                     <Download size={13} /> 下载已有成片
-                  </MediaDownloadButton>
+                  </a>
                 )}
                 {outputNode.id !== node.id && (
                   <button
@@ -11391,9 +11420,8 @@ function StitchExportSection({
           {exportMutation.isPending && (
             <p className="mt-2 flex items-center gap-1.5 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]">
               <Loader2 size={13} className="animate-spin" />
-              拼接中：正在统一分辨率/帧率并
-              {oneTakeSeamCount > 0 ? "按接缝溶解/硬切" : "硬切"}合并{" "}
-              {displaySegments.length} 段，好了会存成成片节点并给出下载。
+              拼接中：正在统一分辨率/帧率并按接缝合并（一镜到底接缝4帧溶解、智能切镜硬切）{displaySegments.length}{" "}
+              段，好了会存成成片节点并给出下载。
             </p>
           )}
 
@@ -11417,26 +11445,25 @@ function StitchExportSection({
                 <Check size={15} /> 拼接完成
               </p>
               <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                {result.segmentCount}段拼成 {formatClockSec(result.durationSec)}
                 {result.dissolvedSeamCount > 0
-                  ? `${result.segmentCount}段拼接（${result.dissolvedSeamCount}处一镜到底接缝4帧溶解）成`
-                  : `${result.segmentCount}段整段硬切成`}{" "}
-                {formatClockSec(result.durationSec)} ·{" "}
+                  ? `（${result.dissolvedSeamCount}处一镜到底接缝4帧交叉溶解，其余硬切）`
+                  : "（全硬切）"}{" "}
+                ·{" "}
                 {result.width}×{result.height} · {result.fps}fps · H.264/AAC。
                 {result.reusedExistingOutput
                   ? `已更新已有成片「${result.outputTitle}」为第${result.versionNumber}版（共${result.versionCount}版）。`
                   : `成片节点「${result.outputTitle}」已建在链旁（第${result.versionNumber}版），可以在画布里播放和取帧。`}
               </p>
               <div className="mt-2 flex gap-2">
-                <MediaDownloadButton
-                  url={result.mediaUrl}
-                  fileName={result.fileName}
-                  contentType="video/mp4"
-                  ariaLabel={`下载拼接成片 MP4（${result.fileName}）`}
-                  onNotice={onNotice}
+                <a
+                  href={result.mediaUrl}
+                  download={result.fileName}
+                  aria-label={`下载拼接成片 MP4（${result.fileName}）`}
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--cyan)] px-3 py-2.5 text-sm font-semibold text-[#0b2226]"
                 >
                   <Download size={15} /> 下载 MP4
-                </MediaDownloadButton>
+                </a>
                 <button
                   type="button"
                   aria-label={`查看成片节点「${result.outputTitle}」`}
@@ -11528,13 +11555,13 @@ function GenerationPreviewSection({
   const seamText =
     data?.kind !== "video"
       ? null
-      : data.seam === "one-take"
-        ? "一镜到底 · 自动尾帧承接"
-        : data.seam === "first-frame"
-          ? "首帧锁定 · 不切镜"
-          : data.seam === "shot-cut"
-            ? "镜头切换承接"
-            : "无上一段承接";
+      : data.seamLabel
+        ? `${data.seamLabel}${data.seamSource ? `（${seamSourceLabel(data.seamSource)}）` : ""}`
+        : "无上一段承接（首段开场）";
+  const outgoingSeamText =
+    data?.kind === "video" && data.outgoingSeamLabel
+      ? `${data.outgoingSeamLabel}${data.nextSegmentTitle ? ` →「${data.nextSegmentTitle}」` : ""}`
+      : null;
   const orientationText =
     data?.orientation === "portrait"
       ? "竖图 9:16"
@@ -11643,9 +11670,17 @@ function GenerationPreviewSection({
             {data.model.presetModel ? `（${data.model.presetModel}）` : ""}
             {data.model.complete ? "" : " · 配置不完整"}
             {orientationText ? ` · 画幅 ${orientationText}` : ""}
-            {seamText ? ` · 承接：${seamText}` : ""}
+            {seamText ? ` · 入接缝：${seamText}` : ""}
+            {outgoingSeamText ? ` · 出接缝：${outgoingSeamText}` : ""}
+            {data.kind === "video"
+              ? data.internalCutsRecorded
+                ? ` · ${internalCutsSummary(data.internalCuts, data.noCutIntervals)}`
+                : data.noCutIntervalsRecorded && data.noCutIntervals.length > 0
+                  ? ` · ${noCutIntervalsSummary(data.noCutIntervals)}`
+                  : " · 段内切镜未记录"
+              : ""}
             {data.kind === "video" && data.durationSec != null
-              ? ` · 约${formatSec(Math.min(data.durationSec, 10))}秒${data.durationSec > 10 ? `（设定${formatSec(data.durationSec)}秒，超过单段上限）` : ""}`
+              ? ` · 约${formatSec(Math.min(data.durationSec, SEGMENT_LIMIT_SEC))}秒${data.durationSec > SEGMENT_LIMIT_SEC ? `（设定${formatSec(data.durationSec)}秒，超过单段上限）` : ""}`
               : ""}
             {" · "}
             {data.characters.length > 0
@@ -11757,9 +11792,22 @@ function GenerationPreviewSection({
                   ))}
                   {data.kind === "video" && (
                     <li>
-                      承接方式：{seamText}
+                      入接缝承接方式：{seamText}
                       {data.prevSegmentTitle ? `（上一段「${data.prevSegmentTitle}」）` : ""}
-                      ；时长约{formatSec(Math.min(data.durationSec ?? 10, 10))}秒。
+                      {data.seamReason ? `；${data.seamReason}` : ""}
+                      {outgoingSeamText ? `；出接缝：${outgoingSeamText}` : ""}
+                      {data.cut
+                        ? `；切镜${data.cut.recorded ? (data.cut.source === "brief" ? "按原稿" : data.cut.source === "user" ? "在预览中改定" : "由模型自动选择") : "未记录、按普通镜头切换"}${data.cut.reason ? `：${data.cut.reason}` : ""}${data.cut.detail ? ` 落点：${data.cut.detail}。` : ""}`
+                        : ""}
+                      ；时长约{formatSec(Math.min(data.durationSec ?? 10, SEGMENT_LIMIT_SEC))}秒。
+                    </li>
+                  )}
+                  {data.kind === "video" && (
+                    <li>
+                      段内切镜：
+                      {!data.internalCutsRecorded
+                        ? "未记录（旧节点或机械拆段，段内切镜只靠提示词节拍描写）。"
+                        : `${internalCutsSummary(data.internalCuts, data.noCutIntervals)}${data.internalCuts.length > 0 ? `（${data.internalCuts.map((c) => `约${formatSec(c.atSec)}秒 ${c.beatLabel} · ${c.label}${c.source === "brief" ? "（按原稿）" : c.source === "user" ? "（预览中改定）" : "（模型按节拍提出）"}${c.detail ? ` · 落点：${c.detail}` : ""}${intervalContainingCut(c, data.noCutIntervals) ? " · 在无切镜区间内不注入" : ""}`).join("；")}）` : ""}。清单与无切镜区间已写进下面的最终提示词（区间内切镜除外）。`}
                     </li>
                   )}
                 </ul>
@@ -11951,15 +11999,8 @@ function GenerationQueueSection({
   const ambiguous = view.paths.length > 1 && !chosenPath;
   const [includeCompleted, setIncludeCompleted] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
-  // 一镜到底 switch: defaults from the chain's own marking (a one-take
-  // split chain starts on, an ordinary chain off); re-derived when the
-  // chosen path changes, never fighting the user's toggle otherwise.
-  const chainMarkedOneTake = displaySegments.some((n) => n.meta.oneTake === true);
-  const [oneTake, setOneTake] = useState(chainMarkedOneTake);
-  useEffect(() => {
-    setOneTake(chosenPath?.some((n) => n.meta.oneTake === true) ?? false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chosenKey]);
+  // Per-seam continuation: no whole-chain switch. Each seam's saved
+  // choice governs; selectors below change one seam at a time.
 
   const chainSegmentIds = useMemo(
     () => new Set(view.paths.flatMap((p) => p.map((n) => n.id))),
@@ -11996,13 +12037,12 @@ function GenerationQueueSection({
     [nodes, edges, queues],
   );
   const preview = useQuery({
-    queryKey: ["queuePreview", node.id, chosenKey, includeCompleted, oneTake, previewSignature],
+    queryKey: ["queuePreview", node.id, chosenKey, includeCompleted, previewSignature],
     queryFn: () =>
       api.previewGenerationQueue({
         nodeId: node.id,
         pathNodeIds: chosenPath?.map((n) => n.id),
         includeCompleted,
-        oneTake,
       }),
     enabled: !!chosenPath && !activeQueue && !view.cyclic && !view.sourceMissing,
   });
@@ -12016,7 +12056,6 @@ function GenerationQueueSection({
         nodeId: node.id,
         pathNodeIds: chosenPath?.map((n) => n.id),
         includeCompleted,
-        oneTake,
       });
     },
     onSuccess: (r) => {
@@ -12026,9 +12065,7 @@ function GenerationQueueSection({
       onNotice(
         q.status === "done" || q.status === "cancelled"
           ? `队列已结束：${queueSummaryText(q)}。${q.counts.failed > 0 ? "失败段可以在队列区只重试失败段。" : ""}`
-          : q.oneTake
-            ? `已开始一镜到底整链排队生成：${q.counts.queued + q.counts.running} 段严格按顺序生成，每段完成自动取当前版尾帧、建参考节点连到下一段图1，再启动下一段；某段失败后面的段会停在「等待上一段」，只重试失败段成功后自动继续承接。跳过 ${q.counts.skipped} 段。`
-            : `已开始整链排队生成：${q.counts.queued + q.counts.running} 段将按链顺序逐段生成${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，跳过 ${q.counts.skipped} 段。某段失败不会卡住后面的段，结束后可以只重试失败段。`,
+          : `已开始整链排队生成（按每个接缝的承接方式）：${q.counts.queued + q.counts.running} 段按链顺序逐段生成${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，跳过 ${q.counts.skipped} 段。一镜到底接缝的后段等上一段尾帧连图1再启动、上一段失败则等待；智能切镜接缝的后段不依赖尾帧、失败不阻塞。`,
       );
     },
     onError,
@@ -12056,12 +12093,20 @@ function GenerationQueueSection({
       onNotice(
         q.status === "done" || q.status === "cancelled"
           ? `重试队列已结束：${queueSummaryText(q)}。`
-          : `已只重试失败段：${q.counts.queued + q.counts.running} 段按原顺序排队${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，已成功的段不会重跑。${q.oneTake ? "一镜到底承接会继续：失败段成功后自动取尾帧，等待中的后段跟着启动。" : ""}`,
+          : `已只重试失败段：${q.counts.queued + q.counts.running} 段按原顺序排队${running ? `，当前生成第${running.position}段「${running.title}」` : ""}，已成功的段不会重跑。重试按当前每个接缝的承接方式走：一镜到底后段等尾帧，智能切镜后段直接排队（改过接缝就按新方式）。`,
       );
     },
     onError,
   });
 
+  const setSeam = useMutation({
+    mutationFn: async (args: { nodeId: number; mode: SeamChoice; cutType?: CutType }) => {
+      await flushDraft();
+      return api.setSegmentSeam(args);
+    },
+    onSuccess: (r) => { invalidate(); onNotice(r.message); },
+    onError,
+  });
   const runningItem = activeQueue?.items.find((i) => i.status === "running");
   const settledCount = activeQueue
     ? activeQueue.counts.done +
@@ -12077,7 +12122,7 @@ function GenerationQueueSection({
         <ListVideo size={15} className="shrink-0 text-[var(--cyan)]" />
         批量生成队列
         <Hint label="批量生成队列">
-          整链排队生成：按「接上一段」的顺序逐段生成，一段完成再启动下一段，提示词组装、参考图顺序和承接方式与单段生成相同，每段结果照常进版本历史。默认只排未生成和失败的段，已有结果的跳过；普通队列某段失败会记录原因并继续后面的段，结束后可以只重试失败段。打开「一镜到底」开关则段间自动尾帧承接，失败时后段等待上一段。队列状态保存在服务端，刷新或重开画布还在。开始前预检已排除有阻碍的段；排队期间改了某段的提示词或参考图，它轮到时还会再预检一次，过不了会记为失败。
+          整链排队生成：按「接上一段」的顺序逐段生成，一段完成再启动下一段，提示词组装、参考图顺序和承接方式与单段生成相同，每段结果照常进版本历史。默认只排未生成和失败的段，已有结果的跳过；普通队列某段失败会记录原因并继续后面的段，结束后可以只重试失败段。承接方式逐接缝定：一镜到底接缝的后段等上一段尾帧连图1再启动、上一段失败则等待；智能切镜接缝的后段不依赖尾帧直接排队、失败不阻塞后续切镜段。队列状态保存在服务端，刷新或重开画布还在。开始前预检已排除有阻碍的段；排队期间改了某段的提示词或参考图，它轮到时还会再预检一次，过不了会记为失败。
         </Hint>
         <span className="ml-auto shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
           {view.sourceMissing
@@ -12108,7 +12153,7 @@ function GenerationQueueSection({
           <p className="mt-2.5 rounded-xl bg-[var(--cyan)]/10 px-3 py-2.5 text-xs leading-relaxed text-[var(--cyan)]" role="status">
             {activeQueue.status === "cancelling"
               ? `队列取消中：还没开始的段已取消、不再启动${runningItem ? `；正在生成的第${runningItem.position}段「${runningItem.title}」会生成完并保存，之后队列结束` : ""}。`
-              : `队列进行中${activeQueue.oneTake ? "（一镜到底：每段完成自动取尾帧连到下一段图1再启动下一段）" : ""}：${queueSummaryText(activeQueue)}。${runningItem ? `当前生成第${runningItem.position}段「${runningItem.title}」，好了自动开始下一段。` : ""}排队中/生成中的段，单段生成按钮已禁用，避免双开。`}
+              : `队列进行中（按每个接缝的承接方式）：${queueSummaryText(activeQueue)}。${runningItem ? `当前生成第${runningItem.position}段「${runningItem.title}」，好了自动开始下一段。` : ""}排队中/生成中的段，单段生成按钮已禁用，避免双开。`}
           </p>
           <ol className="mt-2.5 space-y-1.5" aria-label="生成队列分段状态">
             {activeQueue.items.map((item) => (
@@ -12148,6 +12193,9 @@ function GenerationQueueSection({
                     {queueItemStatusText(item)}
                   </span>
                 </div>
+                {item.seamLabel && item.position > 1 && (
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">入接缝：{item.seamLabel}</p>
+                )}
                 {item.reason && (
                   <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{item.reason}</p>
                 )}
@@ -12241,7 +12289,7 @@ function GenerationQueueSection({
             <div className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
               <p className="text-xs leading-relaxed text-[var(--dim)]" role="status">
                 上次队列{latestQueue.status === "cancelled" ? "已取消" : "已结束"}
-                {latestQueue.oneTake ? "（一镜到底）" : ""}
+                {latestQueue.oneTake ? "（含一镜到底接缝）" : ""}
                 {latestQueue.mode === "retry"
                   ? "（只重试失败段）"
                   : latestQueue.mode === "all"
@@ -12276,26 +12324,9 @@ function GenerationQueueSection({
             </div>
           )}
 
-          <div className="mt-3 flex items-center gap-1 rounded-xl border border-[var(--cyan)]/50 px-3 py-2.5">
-            <label className="flex min-w-0 flex-1 items-center gap-2.5">
-              <input
-                type="checkbox"
-                role="switch"
-                checked={oneTake}
-                disabled={startQueue.isPending}
-                onChange={(e) => setOneTake(e.target.checked)}
-                aria-label="一镜到底：段间自动尾帧承接"
-                className="h-4 w-4 shrink-0 accent-[var(--cyan)]"
-              />
-              <span className="text-xs leading-relaxed">
-                <span className="font-semibold">一镜到底</span>
-                <span className="text-[var(--dim)]">（段间自动尾帧承接）</span>
-              </span>
-            </label>
-            <Hint label="一镜到底队列">
-              每段生成完成自动取当前版尾帧、建参考节点连到下一段图1首帧，再启动下一段，不切镜；每段拼词自动带景别锁定（同景别、开头3秒禁止拉远，防接缝突然缩小）和速度恒定（承接段开头同速不加速起步、非最后一段结尾不减速收束，防接缝顿挫）。某段失败，后面的段停在「等待上一段」不启动，只重试失败段成功后自动继续。开始队列时整条链会按这个开关标记或取消一镜到底；关着就是原来的队列行为。
-            </Hint>
-          </div>
+          <p className="mt-3 rounded-xl border border-[var(--cyan)]/50 px-3 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+            承接方式逐接缝定（在下面预检每段改）：一镜到底接缝等尾帧，智能切镜接缝直接排队；没有整链开关，混排正常。
+          </p>
 
           <div className="mt-3 flex items-center gap-1 rounded-xl border border-[var(--border)] px-3 py-2.5">
             <label className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -12382,6 +12413,34 @@ function GenerationQueueSection({
                           ? "上次生成失败 · 无当前结果"
                           : "未生成"}
                     </p>
+                    {segment.position > 1 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                        <span className="text-xs text-[var(--dim)]">入接缝：{segment.seamLabel}（{seamSourceLabel(segment.seamSource)}）</span>
+                        <select
+                          aria-label={`第${segment.position - 1}段到第${segment.position}段承接方式`}
+                          value={segment.seamMode === "one-take" ? "one-take" : "shot-cut"}
+                          disabled={setSeam.isPending || startQueue.isPending}
+                          onChange={(e) => setSeam.mutate({ nodeId: segment.nodeId, mode: e.target.value as SeamChoice })}
+                          className="ml-auto min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                        >
+                          <option value="one-take">一镜到底 · 尾帧承接</option>
+                          <option value="shot-cut">智能切镜</option>
+                        </select>
+                        {segment.seamMode === "shot-cut" && (
+                          <select
+                            aria-label={`第${segment.position - 1}段到第${segment.position}段切镜类型`}
+                            value={segment.cutType ?? "hard"}
+                            disabled={setSeam.isPending || startQueue.isPending}
+                            onChange={(e) => setSeam.mutate({ nodeId: segment.nodeId, mode: "shot-cut", cutType: e.target.value as CutType })}
+                            className="min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                          >
+                            {CUT_TYPE_OPTIONS.map((option) => (
+                              <option key={option.type} value={option.type}>{option.label}</option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
                     {segment.reasons.map((reason) => (
                       <p
                         key={reason}
@@ -12436,7 +12495,7 @@ function GenerationQueueSection({
               ambiguous
                 ? "先选一条路径再整链排队生成"
                 : preview.data
-                  ? `开始整链排队生成（${preview.data.queueCount}段${oneTake ? "，一镜到底" : ""}）`
+                  ? `开始整链排队生成（${preview.data.queueCount}段，按接缝承接）`
                   : "开始整链排队生成"
             }
             disabled={
@@ -12459,7 +12518,7 @@ function GenerationQueueSection({
                 ? "先选一条路径再排队"
                 : preview.data && preview.data.queueCount === 0
                   ? "没有可排队的段（见上面预检）"
-                  : `开始整链排队生成${preview.data ? `（${preview.data.queueCount}段${oneTake ? " · 一镜到底" : ""}）` : ""}`}
+                  : `开始整链排队生成${preview.data ? `（${preview.data.queueCount}段 · 按接缝承接）` : ""}`}
           </button>
         </>
       )}
@@ -12538,31 +12597,60 @@ function Inspector({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<HTMLVideoElement>(null);
+  // Actual duration of the current result file (probed from the preview
+  // element): shown next to the duration setting so a shorter-than-set
+  // result reads as what it is, never as the setting.
+  const [actualDuration, setActualDuration] = useState<{
+    url: string;
+    sec: number;
+  } | null>(null);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
-  const seamMode = seamModeFor(node, nodes, edges);
+  const seamMode = seamModeFor({ ...node, meta }, nodes, edges);
+  const cutInfo = cutInfoFromNode({ ...node, meta });
+  const prevSegmentNode = prevSegmentFor(node, nodes, edges);
+  const nextSegmentNodeForSeam = nextSegmentFor(node, nodes, edges);
+  const outgoingSeamMode = nextSegmentNodeForSeam
+    ? seamModeFor(nextSegmentNodeForSeam, nodes, edges)
+    : null;
   const tailFrameReady = nodes.some(
     (n) => n.meta.frameOf === node.id && n.meta.role === "尾帧",
   );
-  // Generation writes meta.error / meta.modelResponseText on the server
-  // while this panel is open; fold those server-only fields into the
-  // local copy (keeping any unsaved edits) so autosave cannot wipe the
-  // model-returned text or resurrect a cleared error.
+  // Server-side writes while this panel is open (generation error /
+  // model text, seam or interval changes rewriting body+meta, queue
+  // seam edits) must not be undone by autosave: adopt new server
+  // title/body when the draft still equals the previous server value,
+  // and always fold server-owned meta fields into the local copy,
+  // keeping unsaved user edits elsewhere.
+  const prevServerRef = useRef({ title: node.title, body: node.body, meta: node.meta });
   useEffect(() => {
-    setMeta((m) =>
-      m.modelResponseText === node.meta.modelResponseText &&
-      m.error === node.meta.error &&
-      m.oneTake === node.meta.oneTake
-        ? m
-        : {
-            ...m,
-            modelResponseText: node.meta.modelResponseText,
-            error: node.meta.error,
-            // Queue start marks/unmarks the whole chain server-side;
-            // fold it in so autosave cannot undo the marking.
-            oneTake: node.meta.oneTake,
-          },
-    );
-  }, [node.meta.modelResponseText, node.meta.error, node.meta.oneTake]);
+    const prev = prevServerRef.current;
+    if (prev.title === node.title && prev.body === node.body && JSON.stringify(prev.meta) === JSON.stringify(node.meta)) return;
+    setTitle((t) => (t === prev.title ? node.title : t));
+    setBody((b) => (b === prev.body ? node.body : b));
+    setMeta((m) => {
+      if (JSON.stringify(m) === JSON.stringify(prev.meta)) return node.meta;
+      return {
+        ...m,
+        modelResponseText: node.meta.modelResponseText,
+        error: node.meta.error,
+        oneTake: node.meta.oneTake,
+        seamMode: node.meta.seamMode,
+        seamSource: node.meta.seamSource,
+        seamReason: node.meta.seamReason,
+        cutType: node.meta.cutType,
+        cutLabel: node.meta.cutLabel,
+        cutReason: node.meta.cutReason,
+        cutDetail: node.meta.cutDetail,
+        cutSource: node.meta.cutSource,
+        internalCuts: node.meta.internalCuts,
+        noCutIntervals: node.meta.noCutIntervals,
+        splitScope: node.meta.splitScope,
+        openingState: node.meta.openingState,
+        endingState: node.meta.endingState,
+      };
+    });
+    prevServerRef.current = { title: node.title, body: node.body, meta: node.meta };
+  }, [node.title, node.body, node.meta]);
   const metaKey = (value: Meta) =>
     JSON.stringify(
       Object.entries(value)
@@ -12698,9 +12786,6 @@ function Inspector({
     nextSegment,
     planSmart,
   } = gen;
-  const prevSegment = incoming.find(
-    (r) => r.from.kind === "video" && !isStitchedOutput(r.from),
-  )?.from;
   const stitchedOutput = isStitchedOutput(node);
   // Links out of this node, for the panel's 断开连线 list (the mirror of
   // the incoming lists): disconnecting here is the same soft delete as
@@ -12758,7 +12843,7 @@ function Inspector({
         !ok
           ? "复制没成功，长按文本手动复制"
           : durationWarning
-            ? `完整提示词已复制。注意：${durationWarning.reasons.join("；")}，超过单段约10秒，建议先拆段再生成`
+            ? `完整提示词已复制。注意：${durationWarning.reasons.join("；")}，超过单段约30秒，建议先拆段再生成`
             : "完整提示词已复制，粘贴到对话里就能生成",
       );
     },
@@ -12786,7 +12871,6 @@ function Inspector({
           stitchHeight: undefined,
           stitchFps: undefined,
           stitchFileName: undefined,
-          stitchDissolvedSeamCount: undefined,
         },
       });
       // A copied 人物档案 keeps its hung reference pictures (same order
@@ -12819,12 +12903,31 @@ function Inspector({
   });
 
   const setMetaField = (patch: Partial<Meta>) => setMeta((m) => ({ ...m, ...patch }));
+  const setSeam = useMutation({
+    mutationFn: async (args: { nodeId: number; mode: SeamChoice; cutType?: CutType }) => {
+      await flushDraft();
+      return api.setSegmentSeam(args);
+    },
+    onSuccess: (r) => { invalidate(); onNotice(r.message); },
+    onError,
+  });
+  const [intervalStart, setIntervalStart] = useState("");
+  const [intervalEnd, setIntervalEnd] = useState("");
+  const [intervalError, setIntervalError] = useState<string | null>(null);
+  const setIntervals = useMutation({
+    mutationFn: async (intervals: NoCutInterval[]) => {
+      await flushDraft();
+      return api.setNoCutIntervals({ nodeId: node.id, intervals });
+    },
+    onSuccess: (r) => { invalidate(); onNotice(r.message); setIntervalStart(""); setIntervalEnd(""); setIntervalError(null); },
+    onError,
+  });
   // The brief is already split by hand (or the mention is historical):
-  // scope this segment to the first 10 seconds so it stops reminding and
+  // scope this segment to the first 30 seconds so it stops reminding and
   // generation only plays that slice.
-  const scopeToFirstTenSeconds = () => {
-    setMetaField({ durationSec: 10, splitScope: "完整原稿的0-10秒" });
-    onNotice("已标记：本段只演完整原稿的前10秒，不再提醒拆段");
+  const scopeToFirstSegment = () => {
+    setMetaField({ durationSec: SEGMENT_LIMIT_SEC, splitScope: "完整原稿的0-30秒" });
+    onNotice("已标记：本段只演完整原稿的前30秒，不再提醒拆段");
   };
 
   return (
@@ -12909,14 +13012,21 @@ function Inspector({
         {node.kind === "video" && node.mediaUrl && node.contentType?.startsWith("video/") && (
           <div className="mt-4">
             <div className="overflow-hidden rounded-xl bg-black/85">
-              <SmoothVideo
-                key={`${node.id}-v${node.currentVersionNumber ?? 0}`}
-                videoRef={previewRef}
+              <video
+                key={node.mediaUrl}
+                ref={previewRef}
                 src={node.mediaUrl}
-                title={node.title || "视频段"}
-                ariaLabel={`${node.title} 预览`}
-                wrapperClassName="w-full"
+                controls
+                playsInline
+                preload="metadata"
+                onLoadedMetadata={(e) => {
+                  const sec = e.currentTarget.duration;
+                  if (node.mediaUrl && Number.isFinite(sec) && sec > 0) {
+                    setActualDuration({ url: node.mediaUrl, sec });
+                  }
+                }}
                 className="max-h-56 w-full object-contain"
+                aria-label={`${node.title} 预览`}
               />
             </div>
             <div className="mt-2">
@@ -12928,6 +13038,17 @@ function Inspector({
                 onExtracted={(id) => onSelectNode(id)}
               />
             </div>
+            {actualDuration?.url === node.mediaUrl && (
+              <p className="mt-2 px-1 text-xs leading-relaxed text-[var(--dim)]">
+                当前版实际时长约
+                {formatSec(Math.round(actualDuration.sec * 10) / 10)}秒
+                {!stitchedOutput &&
+                Math.abs(actualDuration.sec - (meta.durationSec ?? 10)) > 1.5
+                  ? `，与设定约${formatSec(meta.durationSec ?? 10)}秒不一致——生成服务实际返回的就是这个长度，节点按实际时长显示，不冒充设定时长`
+                  : ""}
+                。
+              </p>
+            )}
             <p className="mt-2 flex items-center gap-0.5 px-1 text-xs text-[var(--dim)]">
               播放和取帧用当前版
               {node.versionCount > 1 && node.currentVersionNumber != null
@@ -12936,7 +13057,7 @@ function Inspector({
               <Hint label="取帧">
                 {stitchedOutput
                   ? "取出的帧会变成参考图节点放在成片右边，可以连到新的图片或视频段上用。"
-                  : "取出的帧会变成参考图节点放在视频右边。拖进度条到想要的位置再点「取当前帧」；尾帧会自动连到下一段作首帧、无切镜接续（还没有下一段的话，新建下一段时也会带上）。不取尾帧、没指定首帧时，下一段默认镜头切换承接。"}
+                  : "取出的帧会变成参考图节点放在视频右边。拖进度条到想要的位置再点「取当前帧」；尾帧会自动连到下一段作首帧；出接缝是一镜到底时它作图1尾帧承接，智能切镜时只作锚点不锁首帧。接缝方式在详情的接缝区逐个改。"}
               </Hint>
             </p>
           </div>
@@ -13109,15 +13230,20 @@ function Inspector({
         )}
 
         {node.kind === "video" && !stitchedOutput && (
-          <Field label="时长（秒，每段最长约10秒）">
+          <Field label="时长（秒，每段最长约30秒）">
             <input
               aria-label="视频段时长秒数"
               type="number"
               min={1}
-              max={60}
+              max={SEGMENT_LIMIT_SEC}
               value={meta.durationSec ?? 10}
               onChange={(e) =>
-                setMetaField({ durationSec: Math.max(1, Math.min(60, Number(e.target.value) || 10)) })
+                setMetaField({
+                  durationSec: Math.max(
+                    1,
+                    Math.min(SEGMENT_LIMIT_SEC, Number(e.target.value) || 10),
+                  ),
+                })
               }
               className={`w-24 rounded-xl border bg-[var(--surface-2)] px-3 py-2.5 text-sm outline-none focus:border-[var(--cyan)] ${
                 (meta.durationSec ?? 10) > SEGMENT_LIMIT_SEC
@@ -13146,20 +13272,20 @@ function Inspector({
           >
             <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--amber)]">
               <AlertTriangle size={15} className="shrink-0" />
-              超过10秒，建议拆段
+              超过30秒，建议拆段
               <Hint label="拆段方式">
-                一个视频节点一次只生成约10秒，不会自动拆成两段；没指定首帧的镜头切换承接是段与段之间的接法，也不能把超过10秒的内容装进一段。智能分镜按动作停顿选切点、自动改写每段独立提示词（骨架和锚点每段重复，没指定首帧时后段镜头切换承接），先预览确认才建新节点，不会直接生成视频，原节点保留不动。一镜到底拆段按连续镜头改写，生成时自动取上一段尾帧作下一段图1首帧、不切镜；有时间跳跃时预览会警告。一键拆段是机械拆法：把本段设为只演前10秒，并在旁边建好下一段承接后半（参考图和骨架都带过去）。
+                一个视频节点一次最长生成约30秒。智能分镜/一镜到底两个入口只是默认倾向：产出逐接缝承接方式（一镜到底尾帧承接或智能切镜带类型），模型按原稿判断、原稿写明优先，预览逐接缝可改；每段列段内切镜与无切镜区间，区间内混切镜警告不注入。先预览确认才建节点。一键拆段是机械拆法，新接缝默认智能切镜·普通镜头切换，不生成段内清单。
               </Hint>
             </p>
             <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-              检测到{durationWarning.reasons.join("；")}。一次只生成约10秒，
+              检测到{durationWarning.reasons.join("；")}。一次最长生成约30秒，
               硬生成容易把动作压赶，或截掉后半段。
             </p>
             {nextSegmentNode ? (
               <>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
                   已经有下一段「{nextSegmentNode.title || "下一段"}」，
-                  检查一下后半段是不是写在那里；本段只演前10秒的话，点下面标记后就不再提醒。
+                  检查一下后半段是不是写在那里；本段只演前30秒的话，点下面标记后就不再提醒。
                 </p>
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   <SmartStoryboardButton
@@ -13191,10 +13317,10 @@ function Inspector({
                   <button
                     type="button"
                     disabled={planSmart.isPending}
-                    onClick={scopeToFirstTenSeconds}
+                    onClick={scopeToFirstSegment}
                     className="rounded-full border border-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[var(--amber)] disabled:opacity-60"
                   >
-                    本段只演前10秒，不再提醒
+                    本段只演前30秒，不再提醒
                   </button>
                 </div>
               </>
@@ -13235,10 +13361,10 @@ function Inspector({
                   <button
                     type="button"
                     disabled={planSmart.isPending}
-                    onClick={scopeToFirstTenSeconds}
+                    onClick={scopeToFirstSegment}
                     className="rounded-full border border-[var(--amber)] px-3.5 py-2 text-xs font-semibold text-[var(--amber)] disabled:opacity-60"
                   >
-                    本段只演前10秒，不再提醒
+                    本段只演前30秒，不再提醒
                   </button>
                 </div>
               </>
@@ -13251,9 +13377,7 @@ function Inspector({
             <p className="flex items-center gap-0.5 text-sm font-semibold text-[var(--cyan)]">
               拆段范围：本段只生成{meta.splitScope}
               <Hint label="拆段范围">
-                {meta.splitScope.startsWith("一镜到底")
-                  ? "这一段的提示词已按连续镜头独立改写，不连原提示词节点，生成时只演本段。后段等待上一段尾帧，整链排队或单段生成时自动取尾帧连作图1首帧、不切镜。"
-                  : meta.splitScope.startsWith("智能分镜")
+                {meta.splitScope.startsWith("一镜到底") || meta.splitScope.startsWith("智能分镜")
                     ? "这一段的提示词已独立改写，不连原提示词节点，生成时只演本段，不会再拼入完整原稿。"
                     : "完整原稿保留作上下文，生成时只演这一段的范围，不会把后面的动作提前或压缩进来。"}
               </Hint>
@@ -13268,161 +13392,254 @@ function Inspector({
           </div>
         )}
 
-        {node.kind === "video" && seamMode === "one-take" && oneTakeState && (
+        {node.kind === "video" && !stitchedOutput && (prevSegmentNode || nextSegmentNodeForSeam) && (
+          <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
+            <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--cyan)]">
+              <Film size={15} className="shrink-0" />
+              接缝承接方式（逐接缝）
+              <Hint label="接缝承接方式">
+                每个接缝单独定：一镜到底尾帧承接（后段等上一段尾帧连图1、不切镜，上一段失败则等待）或智能切镜（带切镜类型，不依赖尾帧、队列直接排队，失败不阻塞）。混排正常，如第一段后10秒一镜到底接第二段、第二段智能切镜到第三段。改这里会同步前后两段提示词与无切镜区间。
+              </Hint>
+            </p>
+            {prevSegmentNode ? (
+              <div className="mt-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold">入接缝（{prevSegmentNode.title || "上一段"} → 本段）</span>
+                  <span className="rounded-full bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                    {seamLabelForMeta(meta, seamMode)} · {seamSourceLabel(meta.seamSource)}
+                  </span>
+                  <select
+                    aria-label="入接缝承接方式"
+                    value={seamMode === "one-take" ? "one-take" : "shot-cut"}
+                    disabled={setSeam.isPending || generating}
+                    onChange={(e) => setSeam.mutate({ nodeId: node.id, mode: e.target.value as SeamChoice })}
+                    className="ml-auto min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                  >
+                    <option value="one-take">一镜到底 · 尾帧承接</option>
+                    <option value="shot-cut">智能切镜</option>
+                  </select>
+                  {seamMode === "shot-cut" && (
+                    <select
+                      aria-label="入接缝切镜类型"
+                      value={cutInfo.type}
+                      disabled={setSeam.isPending || generating}
+                      onChange={(e) => setSeam.mutate({ nodeId: node.id, mode: "shot-cut", cutType: e.target.value as CutType })}
+                      className="min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                    >
+                      {CUT_TYPE_OPTIONS.map((option) => (
+                        <option key={option.type} value={option.type}>
+                          {option.type === "hard" && cutInfo.source === "brief" ? "硬切（按原稿）" : option.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                {meta.seamReason && <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{meta.seamReason}</p>}
+                {seamMode === "shot-cut" && (cutInfo.reason || cutInfo.detail) && (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                    {cutInfo.reason}{cutInfo.detail ? ` 落点：${cutInfo.detail}。` : ""}
+                  </p>
+                )}
+                {seamMode === "first-frame" && (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                    当前是首帧锁定{firstFrameRef ? `（「${firstFrameRef.title || "首帧"}」）` : ""}：在上面改成一镜到底或智能切镜后按新方式走。
+                  </p>
+                )}
+                {seamMode === "one-take" && oneTakeState && (
+                  <div className="mt-2">
+                    <p className={`text-xs font-medium leading-relaxed ${oneTakeState.stale || (oneTakeState.waiting && !oneTakeState.prevHasResult) ? "text-[var(--amber)]" : "text-[var(--dim)]"}`}>
+                      {oneTakeState.stale
+                        ? `尾帧取自上一段第${oneTakeState.tailVersionNumber}版，上一段当前第${oneTakeState.prevVersionNumber}版，已不一致。一键按当前版重新取尾帧替换。`
+                        : oneTakeState.waiting
+                          ? oneTakeState.prevHasResult
+                            ? `等待上一段尾帧：上一段已有结果，生成时自动取尾帧连图1再启动。`
+                            : `等待上一段：上一段还没有结果，没有尾帧可取。先生成上一段，或整链排队（队列按接缝自动承接）。这一段不会按智能切镜偷偷生成。`
+                          : `图1是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}尾帧，第一帧与该图完全一致，不切镜。`}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-2">
+                      {oneTakeState.stale && (
+                        <button type="button" disabled={refreshTail.isPending || generating} onClick={() => refreshTail.mutate()} className="rounded-full bg-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[#241a08] disabled:opacity-60">一键按当前版重新取尾帧</button>
+                      )}
+                      {oneTakeState.waiting && oneTakeState.prevHasResult && (
+                        <>
+                          <button type="button" disabled={generating} onClick={gen.startVideo} className="rounded-full bg-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[#0b2226] disabled:opacity-60">取上一段尾帧并生成</button>
+                          <button type="button" disabled={refreshTail.isPending || generating} onClick={() => refreshTail.mutate()} className="rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)] disabled:opacity-60">只取尾帧连入（先不生成）</button>
+                        </>
+                      )}
+                      {oneTakeState.waiting && !oneTakeState.prevHasResult && (
+                        <button type="button" onClick={() => onSelectNode(oneTakeState.prev.id)} className="rounded-full border border-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[var(--amber)]">去上一段生成</button>
+                      )}
+                      {!oneTakeState.waiting && !oneTakeState.stale && oneTakeState.tail && (
+                        <button type="button" onClick={() => oneTakeState.tail && onSelectNode(oneTakeState.tail.id)} className="rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]">查看尾帧参考图</button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">本段是首段开场，没有入接缝。</p>
+            )}
+            {nextSegmentNodeForSeam && (
+              <div className="mt-3 border-t border-[var(--border)] pt-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold">出接缝（本段 → {nextSegmentNodeForSeam.title || "下一段"}）</span>
+                  <span className="rounded-full bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                    {seamLabelForMeta(nextSegmentNodeForSeam.meta, outgoingSeamMode)} · {seamSourceLabel(nextSegmentNodeForSeam.meta.seamSource)}
+                  </span>
+                  <select
+                    aria-label="出接缝承接方式"
+                    value={outgoingSeamMode === "one-take" ? "one-take" : "shot-cut"}
+                    disabled={setSeam.isPending}
+                    onChange={(e) => setSeam.mutate({ nodeId: nextSegmentNodeForSeam.id, mode: e.target.value as SeamChoice })}
+                    className="ml-auto min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                  >
+                    <option value="one-take">一镜到底 · 尾帧承接</option>
+                    <option value="shot-cut">智能切镜</option>
+                  </select>
+                  {outgoingSeamMode === "shot-cut" && (
+                    <select
+                      aria-label="出接缝切镜类型"
+                      value={cutInfoFromNode(nextSegmentNodeForSeam).type}
+                      disabled={setSeam.isPending}
+                      onChange={(e) => setSeam.mutate({ nodeId: nextSegmentNodeForSeam.id, mode: "shot-cut", cutType: e.target.value as CutType })}
+                      className="min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+                    >
+                      {CUT_TYPE_OPTIONS.map((option) => (
+                        <option key={option.type} value={option.type}>{option.label}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                {nextSegmentNodeForSeam.meta.seamReason && (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{nextSegmentNodeForSeam.meta.seamReason}</p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {node.kind === "video" && !isStitchedOutput(node) && (
           <div
             className={`mt-4 rounded-xl border px-3.5 py-3 ${
-              oneTakeState.stale || (oneTakeState.waiting && !oneTakeState.prevHasResult)
+              violatingInternalCuts(meta.internalCuts ?? [], normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10)).length > 0 || (isLegacyWholeOneTake(meta) && (meta.internalCuts?.length ?? 0) > 0)
                 ? "border-[var(--amber)]/60 bg-[var(--amber)]/10"
-                : "border-[var(--cyan)]/50 bg-[var(--cyan)]/8"
+                : "border-[var(--border)] bg-[var(--surface-2)]"
             }`}
           >
-            <p
-              className={`flex items-center gap-1.5 text-sm font-semibold ${
-                oneTakeState.stale || (oneTakeState.waiting && !oneTakeState.prevHasResult)
-                  ? "text-[var(--amber)]"
-                  : "text-[var(--cyan)]"
-              }`}
-            >
-              <Film size={15} className="shrink-0" />
-              {oneTakeState.stale
-                ? "承接方式：一镜到底 · 尾帧与上一段当前版不一致"
-                : oneTakeState.waiting
-                  ? oneTakeState.prevHasResult
-                    ? "承接方式：一镜到底 · 等待上一段尾帧"
-                    : "承接方式：一镜到底 · 等待上一段"
-                  : "承接方式：一镜到底 · 自动尾帧承接"}
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-              {oneTakeState.stale
-                ? `已连的尾帧「${oneTakeState.tail?.title || "尾帧"}」取自上一段第${oneTakeState.tailVersionNumber}版，上一段当前是第${oneTakeState.prevVersionNumber}版（重新生成或恢复了别的版本）。一键按当前版重新取尾帧替换，之后生成才对得上；已经生成的本段结果不会被自动改动。`
-                : oneTakeState.waiting
-                  ? oneTakeState.prevHasResult
-                    ? `上一段「${oneTakeState.prev.title || "上一段"}」已有结果${oneTakeState.prevVersionNumber != null ? `（当前第${oneTakeState.prevVersionNumber}版）` : ""}，尾帧还没连入。点下面按钮会自动取尾帧连作图1首帧再生成，不切镜。`
-                    : `上一段「${oneTakeState.prev.title || "上一段"}」还没有生成结果，没有尾帧可取。先生成上一段，或用整链排队生成（一镜到底开关打开时自动承接）。这一段不会按镜头切换偷偷生成。`
-                  : `图1「${oneTakeState.tail?.title || "尾帧"}」是上一段${oneTakeState.tailVersionNumber != null ? `第${oneTakeState.tailVersionNumber}版` : "当前版"}的尾帧，本段第一帧与该图完全一致，不切镜。生成拼词自动带景别锁定（同景别、人物占画面高度不变，开头3秒禁止拉远和重新构图）和速度恒定（开头保持与上一段相同速度、不加速起步；后面还有承接段时结尾不减速收束）。`}
-            </p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {oneTakeState.stale && (
-                <button
-                  type="button"
-                  disabled={refreshTail.isPending || generating}
-                  onClick={() => refreshTail.mutate()}
-                  className="flex items-center gap-1.5 rounded-full bg-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[#241a08] disabled:opacity-60"
-                >
-                  {refreshTail.isPending ? (
-                    <Loader2 size={13} className="animate-spin" />
-                  ) : (
-                    <Film size={13} />
-                  )}
-                  一键按当前版重新取尾帧
-                </button>
-              )}
-              {oneTakeState.waiting && oneTakeState.prevHasResult && (
-                <>
-                  <button
-                    type="button"
-                    disabled={generating}
-                    onClick={gen.startVideo}
-                    className="flex items-center gap-1.5 rounded-full bg-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[#0b2226] disabled:opacity-60"
-                  >
-                    <Play size={13} /> 取上一段尾帧并生成
-                  </button>
-                  <button
-                    type="button"
-                    disabled={refreshTail.isPending || generating}
-                    onClick={() => refreshTail.mutate()}
-                    className="flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)] disabled:opacity-60"
-                  >
-                    {refreshTail.isPending ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : (
-                      <Film size={13} />
-                    )}
-                    只取尾帧连入（先不生成）
-                  </button>
-                </>
-              )}
-              {oneTakeState.waiting && !oneTakeState.prevHasResult && (
-                <button
-                  type="button"
-                  onClick={() => onSelectNode(oneTakeState.prev.id)}
-                  className="rounded-full border border-[var(--amber)] px-3.5 py-1.5 text-xs font-semibold text-[var(--amber)]"
-                >
-                  去上一段生成
-                </button>
-              )}
-              {!oneTakeState.waiting && !oneTakeState.stale && oneTakeState.tail && (
-                <button
-                  type="button"
-                  onClick={() => oneTakeState.tail && onSelectNode(oneTakeState.tail.id)}
-                  className="rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
-                >
-                  查看尾帧参考图
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setMetaField({ oneTake: undefined })}
-                className="rounded-full border border-[var(--border)] px-3.5 py-1.5 text-xs font-semibold text-[var(--dim)]"
-              >
-                取消一镜到底标记
-              </button>
-            </div>
-          </div>
-        )}
-        {node.kind === "video" && seamMode === "shot-cut" && (
-          <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
-            <p className="flex items-center gap-0.5 text-sm font-semibold text-[var(--cyan)]">
-              承接方式：镜头切换承接（默认，没指定首帧）
-              <Hint label="镜头切换承接">
-                这一段没指定首帧画面，生成时会切到新镜头、新构图继续
-                {prevSegment ? `「${prevSegment.title || "上一段"}」` : "上一段"}
-                的叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧。
-                复制完整提示词和后台生成都会按这个方式写。想无切镜接续，就回上一段取尾帧连过来作首帧，或标记为一镜到底。
+            <p className="flex items-center gap-0.5 text-sm font-semibold">
+              段内切镜：
+              {meta.internalCuts === undefined && !(meta.noCutIntervals?.length)
+                ? "未记录"
+                : internalCutsSummary(meta.internalCuts ?? [], normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10))}
+              <Hint label="段内切镜">
+                拆段时逐段列出的段内切镜清单与无切镜区间：区间外多次切镜正常，区间内不切镜（一镜到底区间，如20秒段10–20秒）。区间内混入切镜会警告且不注入；原稿写明的按原稿，动作衔接不自动选。清单与区间写进提示词（复制、预览、生成都带上）。旧节点/机械拆段无清单显示未记录，可在下面手动标无切镜区间。
               </Hint>
             </p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {prevSegment && (
-                <button
-                  type="button"
-                  onClick={() => onSelectNode(prevSegment.id)}
-                  className="rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
-                >
-                  去上一段取尾帧
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setMetaField({ oneTake: true })}
-                className="flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
-              >
-                <Film size={13} /> 标记为一镜到底（自动尾帧承接）
-              </button>
-            </div>
-          </div>
-        )}
-        {node.kind === "video" && seamMode === "first-frame" && (
-          <div className="mt-4 rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/8 px-3.5 py-3">
-            <p className="flex items-center gap-0.5 text-sm font-semibold text-[var(--cyan)]">
-              承接方式：首帧锁定 · 不切镜
-              {firstFrameRef ? `（「${firstFrameRef.title || "首帧"}」）` : ""}
-              <Hint label="首帧锁定">
-                已指定{firstFrameRef ? `「${firstFrameRef.title || "首帧"}」` : "首帧画面"}
-                作首帧，这一段开头与那一帧状态一致，从那里继续，不切镜。
-              </Hint>
-            </p>
-            {firstFrameRef && !firstFrameRef.mediaUrl && (
-              <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--amber)]">
-                注意：这张首帧图还没上传，生成前先补上。
+            {meta.internalCuts === undefined && !(meta.noCutIntervals?.length) ? (
+              <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                这一段没有段内切镜清单（旧节点或机械拆段）；段内切镜全靠提示词节拍描写。重新拆段会生成清单，也可在下面手动标无切镜区间。
               </p>
-            )}
-            <button
-              type="button"
-              onClick={() => setMetaField({ oneTake: true })}
-              className="mt-2 flex items-center gap-1.5 rounded-full border border-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cyan)]"
-            >
-              <Film size={13} /> 标记为一镜到底（以后自动用上一段尾帧）
-            </button>
+            ) : (meta.internalCuts?.length ?? 0) > 0 ? (
+              <>
+                <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[var(--dim)]">
+                  {(meta.internalCuts ?? []).map((cut, j) => (
+                    <li key={`${cut.atSec}-${j}`}>
+                      约{formatSec(cut.atSec)}秒 · {cut.beatLabel} · {cut.label}
+                      {cut.source === "brief"
+                        ? "（按原稿）"
+                        : cut.source === "user"
+                          ? "（预览中改定）"
+                          : "（模型按节拍提出）"}
+                      {cut.detail ? ` · 落点：${cut.detail}` : ""}
+                      {intervalContainingCut(cut, normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10)) ? " · 在无切镜区间内，不注入" : ""}
+                    </li>
+                  ))}
+                </ul>
+                {isLegacyWholeOneTake(meta) && (
+                  <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--amber)]">
+                    旧整段一镜到底标记：段内切镜清单只留痕、约束不注入。把入/出接缝改成逐接缝承接并标无切镜区间后，区间外切镜可正常注入。
+                  </p>
+                )}
+                {violatingInternalCuts(meta.internalCuts ?? [], normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10)).length > 0 && (
+                  <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--amber)]">
+                    有切镜落在无切镜区间内：体检会警告，这几次不注入。把切镜移到区间外，或缩短/删除区间。
+                  </p>
+                )}
+                {internalCutsTooDense(
+                  Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC),
+                  effectiveInternalCuts(meta.internalCuts ?? [], normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10)).length,
+                ) && (
+                  <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--amber)]">
+                    段内切镜太密：约
+                    {formatSec(Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC))}
+                    秒里平均每镜约
+                    {(
+                      Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC) /
+                      (effectiveInternalCuts(meta.internalCuts ?? [], normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10)).length + 1)
+                    ).toFixed(1)}
+                    秒（不足约2.5秒），动作和台词容易被挤占，模型可能漏切或合并，建议考虑拆段或减少段内切镜。
+                  </p>
+                )}
+              </>
+            ) : null}
+            <div className="mt-3 border-t border-[var(--border)] pt-2.5">
+              <p className="text-xs font-semibold">无切镜区间（一镜到底区间）</p>
+              {normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10).length === 0 ? (
+                <p className="mt-1 text-xs text-[var(--dim)]">还没标。例：20秒段前10秒多次切镜、后10秒一镜到底接下一段，就标 10–20秒。</p>
+              ) : (
+                <ul className="mt-1.5 space-y-1.5">
+                  {normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10).map((interval, i) => (
+                    <li key={`${interval.startSec}-${interval.endSec}-${i}`} className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="rounded-full bg-[var(--cyan)]/12 px-2 py-0.5 font-medium text-[var(--cyan)]">{noCutIntervalLabel(interval)}</span>
+                      <span className="text-[var(--dim)]">{seamSourceLabel(interval.source)}{interval.reason ? ` · ${interval.reason}` : ""}</span>
+                      <button
+                        type="button"
+                        aria-label={`删除无切镜区间${noCutIntervalLabel(interval)}`}
+                        disabled={setIntervals.isPending || generating}
+                        onClick={() => setIntervals.mutate(normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10).filter((_, j) => j !== i))}
+                        className="ml-auto rounded-full border border-[var(--border)] px-2.5 py-1 font-semibold text-[var(--dim)] disabled:opacity-60"
+                      >
+                        删除
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                  起
+                  <input aria-label="无切镜区间起始秒" inputMode="decimal" value={intervalStart} onChange={(e) => setIntervalStart(e.target.value)} placeholder="10" className="w-16 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs outline-none focus:border-[var(--cyan)]" />
+                  秒
+                </label>
+                <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+                  止
+                  <input aria-label="无切镜区间结束秒" inputMode="decimal" value={intervalEnd} onChange={(e) => setIntervalEnd(e.target.value)} placeholder={String(Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC))} className="w-16 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs outline-none focus:border-[var(--cyan)]" />
+                  秒
+                </label>
+                <button
+                  type="button"
+                  aria-label="添加无切镜区间"
+                  disabled={setIntervals.isPending || generating}
+                  onClick={() => {
+                    const start = Number(intervalStart);
+                    const end = Number(intervalEnd);
+                    const duration = Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC);
+                    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end > duration || end <= start) {
+                      setIntervalError(`区间要满足 0 ≤ 起 < 止 ≤ ${formatSec(duration)}秒（本段时长），改一下再添加。`);
+                      return;
+                    }
+                    setIntervals.mutate([
+                      ...normalizeNoCutIntervals(meta.noCutIntervals ?? [], duration),
+                      { startSec: start, endSec: end, source: "user" as const },
+                    ]);
+                  }}
+                  className="rounded-full bg-[var(--cyan)] px-3.5 py-1.5 text-xs font-semibold text-[#0b2226] disabled:opacity-60"
+                >
+                  添加区间
+                </button>
+              </div>
+              {intervalError && <p role="alert" className="mt-1.5 text-xs font-medium text-[var(--amber)]">{intervalError}</p>}
+            </div>
           </div>
         )}
 
@@ -13564,13 +13781,13 @@ function Inspector({
             <TextField
               label="对白"
               value={meta.dialogue ?? ""}
-              placeholder="「我们走吧。」"
+              placeholder="「哇，北方的雪好美呀～」"
               onChange={(v) => setMetaField({ dialogue: v })}
             />
             <TextField
               label="声音"
               value={meta.sound ?? ""}
-              placeholder="环境声；不要背景音乐"
+              placeholder="雪的细响；不要背景音乐"
               onChange={(v) => setMetaField({ sound: v })}
             />
             <TextField
@@ -13582,7 +13799,7 @@ function Inspector({
             <TextField
               label={
                 seamMode === "shot-cut"
-                  ? "上一段结尾与本段切入（镜头切换承接）"
+                  ? "上一段结尾与本段切入（智能切镜）"
                   : seamMode === "one-take"
                     ? "开头状态（与上一段结尾/尾帧完全一致，一镜到底）"
                     : seamMode === "first-frame"
@@ -13899,16 +14116,14 @@ function Inspector({
           )}
 
           {stitchedOutput && node.mediaUrl && (
-            <MediaDownloadButton
-              url={node.mediaUrl}
-              fileName={node.meta.stitchFileName ?? segmentDownloadName(node)}
-              contentType={node.contentType}
-              ariaLabel="下载拼接成片 MP4"
-              onNotice={onNotice}
+            <a
+              href={node.mediaUrl}
+              download={node.meta.stitchFileName ?? segmentDownloadName(node)}
+              aria-label="下载拼接成片 MP4"
               className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--cyan)] px-4 py-3 text-sm font-semibold text-[#0b2226]"
             >
               <Download size={16} /> 下载拼接成片 MP4
-            </MediaDownloadButton>
+            </a>
           )}
 
           {node.kind === "video" && !stitchedOutput && (
@@ -13945,22 +14160,18 @@ function Inspector({
                 <Plus size={16} /> 新建下一段（带骨架和参考图）
               </button>
               <p className="flex items-center gap-0.5 px-1 text-xs text-[var(--dim)]">
-                {node.meta.oneTake === true
-                  ? "一镜到底链：下一段自动用本段尾帧承接"
+                {seamMode === "one-take"
+                  ? "本段入接缝一镜到底：新建下一段默认也一镜到底尾帧承接（建好后可改该接缝）"
                   : tailFrameReady
-                    ? "已取好尾帧：下一段自动作首帧、无切镜"
-                    : "下一段默认镜头切换承接"}
+                    ? "已取好尾帧：新建下一段默认首帧锁定"
+                    : "新建下一段默认智能切镜 · 普通镜头切换（建好后可改该接缝）"}
                 <Hint label="生成这一段和新建下一段">
                   生成在后台进行，参考图按上面的顺序和分工传入；好了会自动出现在这个节点里并保存为新版本，
                   {node.mediaUrl
                     ? `旧版保留在上面的「版本历史」里，不满意可以恢复（当前是第${node.currentVersionNumber ?? 1}版）。`
                     : "之后每次重新生成都新增一版。"}
                   也可以把对话里生成好的视频上传进来，上传同样记为新版本，不覆盖旧版。
-                  {node.meta.oneTake === true
-                    ? "这一段是一镜到底链的一段：新建下一段会继承一镜到底，生成时自动取本段尾帧作下一段图1首帧。"
-                    : tailFrameReady
-                      ? "已取好这一段的尾帧：新建下一段时它会自动作首帧，无切镜接续。"
-                      : "没指定首帧时，下一段默认镜头切换承接（像长镜头拆段那样切新镜头）；想无切镜，先在上面取尾帧再新建下一段。"}
+                  承接方式逐接缝定：新建的接缝默认按上面写的，建好后在下一段面板或队列预检里可改成一镜到底/智能切镜，不影响其他接缝。
                 </Hint>
               </p>
             </>

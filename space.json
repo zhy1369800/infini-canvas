@@ -1,5 +1,5 @@
 {
-  "description": "An infinite canvas app for image and video generation work, organizing reference images with locked roles, prompts, and video segments of about 10 seconds each with continuity between segments.",
+  "description": "An infinite canvas app for image and video generation work, organizing reference images with locked roles, prompts, and video segments of up to 30 seconds each with per-seam continuity between segments.",
   "entry": "client/dist/index.html",
   "name": "图片视频无限画布",
   "platformVersion": 33,

@@ -44,7 +44,7 @@
 // - 批量生成队列： a whole 接上一段 chain can be queued for generation
 //   in chain order (generation_queues + generation_queue_items,
 //   persisted server-side). A precheck excludes segments that cannot
-//   generate yet (empty brief, over-10-second unsplit, reference without
+//   generate yet (empty brief, over-30-second unsplit, reference without
 //   a picture, reversed prompt link, declared first-frame lock without
 //   a tail-frame picture) and, by default, segments that already have a
 //   result; 全部重新生成 is an explicit opt-in. One segment generates at
@@ -63,10 +63,12 @@
 //   zero quota) flagging self-contradictions — dialogue vs 无对白，
 //   lock-face wording with no profile/lock-face picture, duplicate lock
 //   roles, 图N mentions beyond the linked pictures, timeline vs segment
-//   duration, first-frame lock vs shot-cut wording, subtitle conflicts,
-//   and 图N role mismatches — each quoting both snippets. The queue
-//   precheck carries the same health warnings as non-blocking notes.
-//   Generation itself is unchanged and never gated on the preview.
+//   duration, first-frame lock vs shot-cut wording, hard-cut vs a named
+//   transition technique, a saved cut type whose opening/ending states
+//   do not show that technique, subtitle conflicts, and 图N role
+//   mismatches — each quoting both snippets. The queue precheck carries
+//   the same health warnings as non-blocking notes. Generation itself
+//   is unchanged and never gated on the preview.
 // - 删除撤销/回收站： deleting a node, edge, single result version,
 //   reference group or preset model soft-deletes it server-side
 //   (deletion_records + deletedAt) instead of destroying it: an undo
@@ -77,53 +79,30 @@
 //   queue prechecks; media is only cleaned on 彻底删除 (purge), and
 //   nothing auto-empties the trash. Whole-canvas deletion stays
 //   immediate and irreversible, outside the trash.
-// - 一镜到底： the third split/continuation mode beside 智能分镜
-//   (shot-cut) and mechanical split. planSmartStoryboard mode
-//   "one-take" rewrites a long brief as one continuous shot cut only at
-//   continuable moments (time jumps/scene changes are warned about in
-//   the preview, never silently cut), each later segment opening on the
-//   exact state the previous one ended in. Segments carry
-//   meta.oneTake; before a later segment generates — in a one-take
-//   queue run, or manually via 取上一段尾帧并生成 — the server extracts
-//   the previous segment's current-version tail frame (host ffmpeg,
-//   privileged.ts), puts it on a visible reference node titled with its
-//   source segment and version, and links it in front （图1). A failed
-//   previous segment leaves later queue items "waiting" （等待上一段）
-//   instead of starting them shot-cut; retrying the failure carries
-//   the waiting segments along. A tail frame taken from an older
-//   version than the previous segment's current one is flagged stale
-//   and can be re-extracted in one click; already-generated later
-//   segments are never rewritten. Every no-cut continuation segment
-//   (one-take or first-frame lock) also gets the 景别锁定句 in its
-//   composed prompt automatically (SHOT_SCALE_LOCK_LINE): the tail
-//   frame is a soft reference, and without a quantified shot-scale lock
-//   the model pulls back in the opening seconds and the hard-cut seam
-//   suddenly shrinks. Beside it rides the 速度恒定句 (SPEED_LOCK_*_LINE):
-//   a continuation segment opens at the previous segment's speed with
-//   no accelerate-from-rest start-up, and every segment that a no-cut
-//   seam continues from ends without decelerating or settling (the
-//   chain's last segment may come to a natural stop) — generated
-//   segments otherwise ease out at the tail and ease in at the head,
-//   and the hard-cut seam visibly stutters. A brief that already states
-//   either half in its own words is not given a second copy.
+// - 逐接缝承接： every 接上一段 seam separately chooses 一镜到底
+//   tail-frame hand-off or 智能切镜 (with cut type), stored on the
+//   downstream segment (meta.seamMode/cut*, meta.oneTake as legacy
+//   mirror); split entries only set the default bias, brief wording
+//   per seam wins, mixed chains are normal. Segments also carry
+//   no-cut intervals （无切镜区间） so internal cuts can run early and
+//   a continuous stretch can cross a seam. Before a one-take-seam
+//   segment generates — in a queue, or manually via 取上一段尾帧并生成
+//   — the server extracts the previous segment's current-version tail
+//   frame (host ffmpeg, privileged.ts), puts it on a visible reference
+//   node titled with its source segment and version, and links it in
+//   front （图1). A failed previous segment leaves that queue item
+//   "waiting" （等待上一段） instead of starting it shot-cut, while
+//   later smart-cut items still run; retrying the failure carries the
+//   waiting segment along. A stale tail frame is flagged and can be
+//   re-extracted in one click; generated segments are never rewritten.
 // - 分段拼接导出： from any segment, the 接上一段 chain is resolved
 //   (forks/merges need an explicit path choice, cycles and missing or
 //   still-generating segments block the export), then the host ffmpeg
 //   (server/src/privileged.ts) joins each segment's current version
-//   into one H.264/AAC MP4. Seam treatment follows isNoCutSeam: a
-//   一镜到底 / 尾帧承接 seam gets a 4-frame cross-dissolve (xfade fade +
-//   acrossfade, 4 frames at the output frame rate, ~0.167s at 24fps),
-//   so the film runs about 0.17s shorter per dissolved seam; a 镜头切换
-//   seam stays a whole-segment hard cut, and a too-short neighbour
-//   falls back to a hard cut too. Seam trimming stays dropped: on fast
-//   camera moves the cut-out frames read as a visible slice jump,
-//   worse than the brief speed pause — the dissolve overlaps the two
-//   segments' own frames instead of removing time, and the 速度恒定句
-//   above still handles the stutter at generation time. Duration and
-//   file name report the probed real length. The result lands on a
-//   拼接成片 video node beside the chain — never linked into the
-//   chain — and re-exporting the same chain appends a new version
-//   there.
+//   into one H.264/AAC MP4, per seam: 一镜到底/尾帧承接 seams get a
+//   4-frame cross-dissolve （三层接缝处理第三层）, 智能切镜 seams hard-cut. The result lands on a
+//   拼接成片 video node beside the chain — never linked into the chain —
+//   and re-exporting the same chain appends a new version there.
 // - 手动一致性检查： the panel's 「检查一致性」 button — and only that
 //   click — sends the current result (the picture itself, or a video's
 //   first/middle/last frames captured by the client) plus the linked
@@ -160,11 +139,11 @@
 //   never auto-generates.
 
 import {
-  defineAction,
-  z,
-  type ActionsModule,
-  type Ctx,
-  type PrivilegedResponse,
+defineAction,
+z,
+type ActionsModule,
+type Ctx,
+type PrivilegedResponse,
 } from "@hatch/space-sdk";
 import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { privileged } from "@space/privileged";
@@ -181,25 +160,137 @@ const kindSchema = z.enum([
 ]);
 const statusSchema = z.enum(["draft", "generating", "done", "failed"]);
 
+/**
+ * Single-segment generation limit: one video node generates one segment
+ * of at most about 30 seconds (raised from ~10s on 2026-12-20 when the
+ * generation service started accepting 30s whole segments). Briefs
+ * stated at 30s or under generate whole; only over-30s briefs warn and
+ * offer splitting, and every split path （智能分镜/一镜到底/机械） sizes
+ * segments at ≤30s. Old nodes keep their stored duration (a 10s segment
+ * still generates as 10s); nothing is backfilled.
+ */
+const SEGMENT_LIMIT_SEC = 30;
+/**
+ * 段内切镜 density warning: warn when the average shot inside a segment
+ * runs under about 2.5s (the old ">3 cuts in 10s" rule, scaled by
+ * duration — a 30s segment warns once cuts push the average under 2.5s,
+ * i.e. around a dozen cuts). Warning only, never blocking.
+ */
+const MIN_PER_SHOT_SEC = 2.5;
+function internalCutsTooDense(durationSec: number, cutCount: number): boolean {
+  return cutCount > 0 && durationSec / (cutCount + 1) < MIN_PER_SHOT_SEC;
+}
+
+// 智能分镜接缝的切镜类型。动作衔接故意不在这里：那是一镜到底的尾帧
+// 承接，混进智能分镜会让两种承接互相冒充。hard 同时表示模型选的
+// 普通镜头切换、原稿明确要求的硬切、以及用户在预览里改成的硬切，
+// 由 cutSource 区分来源和显示名。
+const cutTypeSchema = z.enum(["hard", "similar", "gaze", "whip", "occlusion"]);
+type CutType = z.infer<typeof cutTypeSchema>;
+const cutSourceSchema = z.enum(["model", "brief", "user"]);
+type CutSource = z.infer<typeof cutSourceSchema>;
+
+// 段内切镜类型：与接缝切镜同一套，另加动作衔接——段内上一镜未完成
+// 动作在下一镜继续可以标注（原稿写明或用户在预览里改），但模型
+// 不得自动选它，避免和一镜到底的尾帧承接混淆。
+const internalCutTypeSchema = z.enum([
+  "hard",
+  "similar",
+  "gaze",
+  "whip",
+  "occlusion",
+  "action",
+]);
+type InternalCutType = z.infer<typeof internalCutTypeSchema>;
+
+/**
+ * One cut inside a segment （段内切镜）: when in the segment it happens
+ * (atSec is segment-local), at which beat, how it cuts, why, and the
+ * staging detail (echo point / gaze landing / whip direction /
+ * occluder / continuing action). Planned with the segment, editable in
+ * the preview, saved in meta.internalCuts. Cuts strictly inside a
+ * no-cut interval warn and are not injected; only a legacy
+ * whole-segment one-take list is record-only.
+ */
+const internalCutSchema = z.object({
+  atSec: z.number().min(0).max(SEGMENT_LIMIT_SEC),
+  beatLabel: z.string().max(200),
+  type: internalCutTypeSchema,
+  label: z.string().max(100),
+  reason: z.string().max(1000),
+  detail: z.string().max(500),
+  source: cutSourceSchema,
+});
+type InternalCut = z.infer<typeof internalCutSchema>;
+
+/**
+ * Per-seam continuation choice, stored on the segment the seam cuts
+ * INTO: "one-take" waits for / auto-links the previous segment's tail
+ * frame as 图1; "shot-cut" is 智能切镜 with meta.cut* naming the cut
+ * type. Absent on old nodes, which derive from meta.oneTake / cutType /
+ * a linked first frame exactly as before.
+ */
+const seamChoiceSchema = z.enum(["one-take", "shot-cut"]);
+type SeamChoice = z.infer<typeof seamChoiceSchema>;
+
+/**
+ * A segment-local no-cut interval （无切镜区间）: inside startSec–endSec
+ * the segment is one continuous shot. Internal cuts strictly inside
+ * warn and are not injected; cuts at the boundary are the entry/exit
+ * cut and stay legal. This is what lets a 20s segment cut several
+ * times in its first 10s and then run 一镜到底 into the next segment.
+ */
+const noCutIntervalSchema = z.object({
+  startSec: z.number().min(0).max(SEGMENT_LIMIT_SEC),
+  endSec: z.number().min(0).max(SEGMENT_LIMIT_SEC),
+  reason: z.string().max(1000).optional(),
+  source: cutSourceSchema.optional(),
+});
+type NoCutInterval = z.infer<typeof noCutIntervalSchema>;
+
 // Free-form per-kind fields kept as JSON in nodes.meta.
 const metaSchema = z
   .object({
     role: z.string().max(40).optional(), // reference lock role: 锁脸/锁服装/锁背景/首帧/自由参考
     orientation: z.enum(["square", "landscape", "portrait"]).optional(),
-    // Segment brief length (≤~10s per generation); on a 拼接成片 node this
+    // Segment brief length (≤~30s per generation); on a 拼接成片 node this
     // is the stitched film's probed total, which can run past a minute.
     durationSec: z.number().min(0.1).max(3600).optional(),
     dialogue: z.string().max(2000).optional(),
     sound: z.string().max(2000).optional(),
     negative: z.string().max(2000).optional(),
     // 本段开头状态：指定了首帧/上段尾帧时与那一帧一致（不切镜）；
-    // 没指定首帧时默认镜头切换承接，这里写上段结尾与本段切入的锚点。
+    // 智能切镜接缝这里写上段结尾与本段切入的锚点；一镜到底与尾帧一致。
     openingState: z.string().max(2000).optional(),
     endingState: z.string().max(2000).optional(), // 本段结尾状态（供下一段承接）
-    // 拆段范围：完整原稿超过10秒、已拆段时，本段只演其中哪一段
-    // （如「完整原稿的0-10秒」）。有它时不再对原稿总时长重复提醒拆段，
+    // 拆段范围：完整原稿超过30秒、已拆段时，本段只演其中哪一段
+    // （如「完整原稿的0-30秒」）。有它时不再对原稿总时长重复提醒拆段，
     // 生成提示词也会明确只演本段范围。
     splitScope: z.string().max(200).optional(),
+    // 智能分镜切镜类型（视频段）：记的是「进入本段的接缝」怎么切，
+    // 上一段结尾的切镜准备写在上一段正文里。旧节点没有这些字段，
+    // 显示和拼词都按普通镜头切换处理，不补写旧数据。
+    cutType: cutTypeSchema.optional(),
+    cutLabel: z.string().max(100).optional(),
+    cutReason: z.string().max(1000).optional(),
+    cutDetail: z.string().max(500).optional(),
+    cutSource: cutSourceSchema.optional(),
+    // 逐接缝承接方式（视频段）：记的是「进入本段的接缝」是一镜到底尾帧
+    // 承接还是智能切镜，与 cut* 同存下游段。旧节点没有这个字段，按
+    // oneTake/cutType/首帧连线推导，不补写。oneTake 保留为镜像字段，
+    // 供旧链推导和旧表面读取；显式 seamMode 永远优先。
+    seamMode: seamChoiceSchema.optional(),
+    seamSource: cutSourceSchema.optional(),
+    seamReason: z.string().max(1000).optional(),
+    // 段内切镜清单（视频段）：拆段规划时逐段列出，预览可改类型，
+    // 确认后随段保存；区间外约束注入提示词，落在无切镜区间内的
+    // 只警告不注入。空数组 = 规划确认无段内切镜；
+    // 旧节点和机械拆段没有这个字段，显示为未记录、不补写。
+    internalCuts: z.array(internalCutSchema).max(30).optional(),
+    // 段内无切镜区间（视频段，段内秒数）：区间内一镜到底、不切镜，
+    // 区间外段内多次切镜正常。空数组 = 明确没有无切镜区间；
+    // 缺失 = 旧节点/未记录。体检检查区间内混入的段内切镜。
+    noCutIntervals: z.array(noCutIntervalSchema).max(12).optional(),
     // 生图模型选择（仅图片节点）：缺省/null = 自带模型（默认，现有流程）；
     // 有值 = 用这个预设配置调用户自己的接口生成。
     imageModelPresetId: z.number().int().nullable().optional(),
@@ -213,9 +304,10 @@ const metaSchema = z
     // 一镜到底自动取的尾帧参考图：重取时原地更新这一张（换图、换标题
     // 里的版本号），不堆新节点；手动取的尾帧没有这个标记，永不被覆盖。
     autoTailFrame: z.boolean().optional(),
-    // 一镜到底链标记（视频段）：后段生成前自动用上一段当前版的尾帧
-    // 作图1首帧、不切镜连续；没有尾帧时是「等待上一段尾帧」状态，
-    // 绝不偷偷按镜头切换生成。拆段建链或队列开关开启时写入整条链。
+    // 一镜到底镜像/旧链标记（视频段）：显式 seamMode="one-take" 时
+    // 同步为 true，智能切镜时清除。旧链只有它时，入接缝按一镜到底
+    // 推导（整段无切镜的旧语义保留）；新链以 seamMode 为准，逐接缝
+    // 独立，不再整链一刀切。
     oneTake: z.boolean().optional(),
     // 预设模型生成时伴随图片返回的纯文字（如「这是为您生成的图片：」）：
     // 只作展示，绝不覆盖节点自己的提示词正文。
@@ -234,6 +326,13 @@ const metaSchema = z
           title: z.string().max(200),
           versionNumber: z.number().int().nullable(),
           durationSec: z.number().min(0).max(3600).optional(),
+          /** Seam into this segment at export time (absent on old exports). */
+          seamMode: z
+            .enum(["one-take", "shot-cut", "first-frame", "opening"])
+            .optional(),
+          seamLabel: z.string().max(200).optional(),
+          /** Seam into this segment actually dissolved at export time. */
+          dissolvedFromPrev: z.boolean().optional(),
         }),
       )
       .max(50)
@@ -242,11 +341,6 @@ const metaSchema = z
     stitchHeight: z.number().int().min(2).max(8192).optional(),
     stitchFps: z.number().min(1).max(120).optional(),
     stitchFileName: z.string().max(300).optional(),
-    // How many seams of the current film were joined with the 4-frame
-    // cross-dissolve （一镜到底 / 尾帧承接 seams; 镜头切换 seams hard-cut).
-    // Absent on films exported before the dissolve existed — those are
-    // all hard-cut, which is exactly how the chip reads them.
-    stitchDissolvedSeamCount: z.number().int().min(0).max(49).optional(),
     // 人物档案 (character profile): body holds 人物特征 （脸型/发型/年龄感）,
     // these two hold the fixed outfit and the prohibitions. Linked into
     // an image/video node, all three texts plus the profile's hung
@@ -287,7 +381,6 @@ function stripStitchIdentity(meta: Meta): Meta {
     stitchHeight: undefined,
     stitchFps: undefined,
     stitchFileName: undefined,
-    stitchDissolvedSeamCount: undefined,
   };
 }
 
@@ -454,6 +547,8 @@ const generationParamsStored = z.object({
       prevNodeId: z.number(),
       prevTitle: z.string(),
       edgeLabel: z.string(),
+      source: cutSourceSchema.optional(),
+      reason: z.string().optional(),
     })
     .nullable(),
   ownBodyIncluded: z.boolean(),
@@ -500,6 +595,10 @@ const generationParamsOut = z.object({
   }),
   orientation: z.enum(["square", "landscape", "portrait"]).nullable(),
   durationSec: z.number().nullable(),
+  /** 段内切镜清单 as recorded at generation (empty for old versions). */
+  internalCuts: z.array(internalCutSchema),
+  /** 段内无切镜区间 as recorded at generation (empty for old versions). */
+  noCutIntervals: z.array(noCutIntervalSchema),
   seam: z
     .object({
       mode: z.enum(["one-take", "first-frame", "shot-cut"]),
@@ -508,6 +607,8 @@ const generationParamsOut = z.object({
       prevTitle: z.string(),
       prevExists: z.boolean(),
       prevDeleted: z.boolean(),
+      source: cutSourceSchema.nullable(),
+      reason: z.string().nullable(),
     })
     .nullable(),
   ownBodyIncluded: z.boolean(),
@@ -1925,100 +2026,1201 @@ async function createReferenceGroupRow(
  * shot-cut continuation （镜头切换承接， as in the hologram split) — a new
  * shot/composition carrying narrative, character, scene anchors, light,
  * style and sound across the cut, not a pretend-continuous frame.
- * A segment marked 一镜到底 (meta.oneTake) is its own seam: its first
- * frame must be the previous segment's tail frame （图1), taken
- * automatically from the previous segment's current version before
- * generation; until that frame is linked it is 等待上一段尾帧 and must
- * never quietly generate as a shot-cut instead.
+ * Continuation lives on each seam, stored on the downstream segment
+ * (meta.seamMode): a 一镜到底 seam's first frame must be the previous
+ * segment's tail frame （图1), taken automatically from the previous
+ * segment's current version before generation; until that frame is
+ * linked it is 等待上一段尾帧 and must never quietly generate as a
+ * shot-cut instead. A 智能切镜 seam cuts to a new shot with meta.cut*
+ * naming how. Mixed chains are normal: seam 1 can be 一镜到底 while
+ * seam 2 is 智能切镜（遮挡）. Old nodes without seamMode derive from
+ * meta.oneTake / cutType / a linked first frame, unchanged.
  */
 type SeamMode = "one-take" | "first-frame" | "shot-cut";
 
-/**
- * 景别锁定句，自动带进每段首尾帧承接（一镜到底 / 首帧锁定）的拼词。
- * The tail frame is only a soft reference: without a quantified lock the
- * video model may pull back and recompose in the opening seconds, so the
- * hard-cut seam suddenly shrinks even though the first frame matched.
- * This wording (same shot scale / focal length / camera height / subject
- * height as the first frame, no pull-back or recomposition in the first
- * 3 seconds, other references lock only their labelled job and never
- * lend their composition) is what fixed that seam in practice; it is
- * injected by composePrompt for every no-cut continuation segment —
- * single generation, queue runs, copy-prompt and preview all read that
- * one assembly — and written into 一镜到底拆段 segment prompts, so no
- * segment relies on the user remembering to hand-write it. Shot-cut
- * segments never get it (a new composition is the point there), and a
- * brief that already states a 景别锁定 is not given a second copy. The
- * one escape hatch is deliberate: a segment prompt that explicitly asks
- * for a continuous push-in / pull-back still gets it, but only as a slow
- * continuous move from the first frame's scale, never a jump.
- */
-const SHOT_SCALE_LOCK_LINE =
-  "景别锁定：全程保持与首帧（上一段尾帧）同一景别、同一焦段、同一机位高度和同一距镜头距离，人物占画面高度与首帧一致；开头3秒禁止拉远、变焦缩小和重新构图，不得突然缩小或跳变到更宽的构图。除非本段提示词明确写了连续推近或拉远，否则景别不变化；即使明确写了，也只能从首帧景别靠连续镜头运动缓慢过渡，不得跳变。其他参考图只锁各自标注的职责（脸、服装、背景等），不采用它们的构图和景别。";
-
-/**
- * 速度恒定句，紧跟景别锁定注入一镜到底 / 首帧锁定承接段的拼词。
- * Generated segments ease in at the head (the first frame is a still,
- * then motion accelerates up to speed) and ease out at the tail, so a
- * hard-cut seam reads as decelerate → pause → accelerate even when the
- * frames match. Two halves, injected independently by composePrompt:
- * the opening half on every no-cut continuation segment (open at the
- * previous segment's speed, never accelerate from rest), and the
- * ending half on every segment a no-cut seam continues from (end at
- * full speed, never decelerate or settle — the chain's last segment
- * gets no ending half and may come to a natural stop; the first
- * segment gets only the ending half). Together with the 4-frame
- * cross-dissolve stitch export applies at these seams, this line is
- * the seam stutter defence (seam trimming read as a slice jump and
- * stays dropped), so the generated motion itself must not ease at the
- * edges. A brief that already
- * states a half in similar words
- * （手写「保持与上一段相同速度」「结尾不减速」之类） is not given a
- * second copy of that half.
- */
-const SPEED_LOCK_OPENING_LINE =
-  "速度恒定（开头）：本段第一帧起就保持与上一段结尾相同的镜头运动速度、主体运动速度和运动方向，直接以那个速度继续运动；禁止从静止或慢速加速起步，禁止开头停顿、迟疑或重新起步，开头几帧的速度不得低于上一段结尾的速度。";
-const SPEED_LOCK_ENDING_LINE =
-  "速度恒定（结尾）：本段结尾保持当前镜头运动速度和主体运动速度匀速延续到最后一帧，禁止减速、停顿和收束停住，不要为了收尾把速度降下来；最后一帧仍在以同样的速度运动，为下一段承接留出连续速度。";
-
-/** Hand-written equivalents of the opening half, in the user's words. */
-function speedOpeningAlreadyStated(text: string): boolean {
-  return (
-    /速度恒定（开头）|速度恒定(?![（(]结尾[）)])[^。；\n]{0,24}(开头|起步|加速)|速度恒定(?![（(](开头|结尾)[）)])|速度保持不变|全程匀速|全程保持[^。；\n]{0,16}速度/.test(
-      text,
-    ) ||
-    /(保持|维持)[^。；\n]{0,12}相同(的)?(运动)?速度/.test(text) ||
-    /(保持|维持|延续)[^。；\n]{0,20}(与上一段|和上一段|上一段结尾|同上一段)[^。；\n]{0,16}速度/.test(
-      text,
-    ) ||
-    /(与上一段|和上一段)[^。；\n]{0,16}(相同|一致|一样)[^。；\n]{0,8}速度/.test(text) ||
-    /(不|不要|禁止|不得|别)[^。；\n]{0,6}加速起步|不从静止[^。；\n]{0,10}(加速|起步)|开头[^。；\n]{0,16}(不加速|不要加速|禁止加速|不重新起步|不停顿)/.test(
-      text,
-    )
-  );
-}
-
-/** Hand-written equivalents of the ending half, in the user's words. */
-function speedEndingAlreadyStated(text: string): boolean {
-  return (
-    /速度恒定（结尾）|速度恒定(?![（(]开头[）)])[^。；\n]{0,24}(结尾|减速|收束)|速度恒定(?![（(](开头|结尾)[）)])|速度保持不变|全程匀速|全程保持[^。；\n]{0,16}速度/.test(
-      text,
-    ) ||
-    /(结尾|最后)[^。；\n]{0,20}(不减速|不要减速|禁止减速|不得减速|不收束|不要收束|不停顿|匀速)/.test(
-      text,
-    ) ||
-    /(不|不要|禁止|不得|别)[^。；\n]{0,6}(减速收束|减速停|收束停住)/.test(text) ||
-    /匀速[^。；\n]{0,16}(到最后一帧|延续到结尾|延续至结尾|保持到结尾)/.test(text)
-  );
+/** Explicit or legacy-derived seam choice on a segment, if recorded. */
+function seamChoiceOfMeta(meta: Meta): SeamChoice | null {
+  if (meta.seamMode) return meta.seamMode;
+  if (meta.oneTake === true) return "one-take";
+  if (meta.cutType) return "shot-cut";
+  return null;
 }
 
 function seamModeOf(node: NodeRow, refs: IncomingRef[]): SeamMode | null {
   if (!refs.some((r) => r.node.kind === "video")) return null;
-  if (parseMeta(node.meta).oneTake === true) return "one-take";
+  const choice = seamChoiceOfMeta(parseMeta(node.meta));
+  if (choice) return choice;
   return refs.some(isFirstFrameRef) ? "first-frame" : "shot-cut";
 }
 
 function isOneTakeSegment(node: NodeRow): boolean {
-  return node.kind === "video" && parseMeta(node.meta).oneTake === true;
+  return node.kind === "video" && seamChoiceOfMeta(parseMeta(node.meta)) === "one-take";
+}
+
+/**
+ * Pre-per-seam one-take marking: meta.oneTake with no explicit seam
+ * choice and no no-cut intervals meant the WHOLE segment was one
+ * continuous shot and its internal-cut list was record-only. New
+ * explicit one-take seams are governed by their no-cut intervals
+ * instead, so internal cuts outside the interval stay legal.
+ */
+function isLegacyWholeOneTake(meta: Meta): boolean {
+  return (
+    meta.oneTake === true &&
+    !meta.seamMode &&
+    !(meta.noCutIntervals && meta.noCutIntervals.length > 0)
+  );
+}
+
+/** Human label for the seam into a segment (card/detail/queue/stitch). */
+function seamLabelForMeta(meta: Meta, seam: SeamMode | "opening" | null): string {
+  if (seam === "one-take") return "一镜到底 · 尾帧承接";
+  if (seam === "first-frame") return "首帧锁定 · 不切镜";
+  if (seam === "shot-cut") {
+    const cut = cutInfoFromMeta(meta) ?? ordinaryCutInfo();
+    return `智能切镜 · ${cut.label}`;
+  }
+  return "首段开场";
+}
+
+// ── 智能分镜切镜类型 ─────────────────────────────────────────────────────
+//
+// A smart-storyboard seam is still shot-cut continuation; the cut type
+// only decides how the two sides of that cut are staged. The planning
+// model chooses per seam from the brief (gaze landing → 视觉衔接，
+// matching silhouette/composition/colour → 相似衔接， a door/pillar/body
+// that can fill the frame → 遮挡转场， fast chase/fight → 甩镜转场，
+// otherwise ordinary), unless the brief itself names the cut — an
+// explicit 硬切/直接切/不要转场效果 or a named technique always wins
+// over the model. The chosen type is stored on the segment it cuts
+// into (meta.cut*), its staging constraint is written into both
+// neighbouring prompts, and stitch export stays a hard cut at every
+// such seam (whip/occlusion hide the cut in blur/full occlusion, they
+// never gain a dissolve). 动作衔接 is deliberately not a smart cut
+// type: continuing an unfinished action across the seam is 一镜到底
+// tail-frame territory.
+
+interface CutInfo {
+  type: CutType;
+  label: string;
+  reason: string;
+  detail: string;
+  source: CutSource;
+}
+
+const CUT_TYPE_LABEL: Record<CutType, string> = {
+  hard: "普通镜头切换",
+  similar: "相似衔接",
+  gaze: "视觉衔接（视线引导）",
+  whip: "甩镜转场",
+  occlusion: "遮挡转场",
+};
+
+function cutTypeLabel(type: CutType, source: CutSource): string {
+  if (type !== "hard") return CUT_TYPE_LABEL[type];
+  return source === "brief"
+    ? "硬切（按原稿）"
+    : source === "user"
+      ? "硬切"
+      : "普通镜头切换";
+}
+
+function defaultCutDetail(type: CutType): string {
+  switch (type) {
+    case "similar":
+      return "主体轮廓、构图或主色";
+    case "gaze":
+      return "下一段的视线落点";
+    case "whip":
+      return "向右";
+    case "occlusion":
+      return "前景遮挡物";
+    case "hard":
+      return "";
+  }
+}
+
+function makeCutInfo(input: {
+  type: CutType;
+  source: CutSource;
+  reason?: string;
+  detail?: string;
+  label?: string;
+}): CutInfo {
+  const label = input.label?.trim() || cutTypeLabel(input.type, input.source);
+  return {
+    type: input.type,
+    label,
+    reason:
+      input.reason?.trim() ||
+      (input.source === "brief"
+        ? `原稿明确要求${label}，按原稿执行。`
+        : input.source === "user"
+          ? `预览中手动改为${label}。`
+          : "原稿没有更合适的切镜落点，按普通镜头切换承接。"),
+    detail:
+      input.type === "hard"
+        ? ""
+        : input.detail?.trim() || defaultCutDetail(input.type),
+    source: input.source,
+  };
+}
+
+function ordinaryCutInfo(source: CutSource = "model"): CutInfo {
+  return makeCutInfo({
+    type: "hard",
+    source,
+    reason:
+      source === "user"
+        ? "手动改定这个接缝为智能切镜，默认普通镜头切换。"
+        : "旧节点未记录切镜类型，按普通镜头切换显示。",
+  });
+}
+
+/** Saved cut info, or null when the node predates cut types. */
+function cutInfoFromMeta(meta: Meta): CutInfo | null {
+  if (!meta.cutType) return null;
+  return makeCutInfo({
+    type: meta.cutType,
+    source: meta.cutSource ?? "model",
+    reason: meta.cutReason,
+    detail: meta.cutDetail,
+    label: meta.cutLabel,
+  });
+}
+
+/** Seam chip / split-scope wording for a smart cut. */
+function cutSeamLabel(info: CutInfo): string {
+  return `智能切镜 · ${info.label}`;
+}
+
+interface CutDirective {
+  type: CutType;
+  matched: string;
+  label: string;
+  snippet: string;
+  global: boolean;
+  /** The wording places this cut inside a segment （段内/节拍点/景别切换）, not at a seam. */
+  internal: boolean;
+  sourceIndex: number;
+  index: number;
+}
+
+interface InternalCutMention {
+  label: string;
+  snippet: string;
+  matched: string;
+  /** Stated count （切镜4次/多次切镜）, null when uncounted. */
+  count: number | null;
+}
+
+interface CutDirectiveScan {
+  directives: CutDirective[];
+  /** Explicit cut types named in the brief, first-seen order. */
+  types: CutType[];
+  /** Types the planning model must place on at least one seam. */
+  requiredTypes: CutType[];
+  /** Types named for inside a segment; must land in some segment's internalCuts. */
+  internalTypes: CutType[];
+  internalRequiredTypes: CutType[];
+  /** One type demanded for every seam （全程/所有接缝/不要任何转场…). */
+  globalType: CutType | null;
+  contradictions: { hard: CutDirective; specific: CutDirective }[];
+  /** Seam-scoped 动作衔接 (one-take territory in a smart plan). */
+  actionHits: { label: string; snippet: string; matched: string }[];
+  /** Segment-internal 动作衔接： annotatable, never auto-chosen. */
+  internalActionHits: { label: string; snippet: string; matched: string }[];
+  /** Generic segment-internal cut wording （多次切镜/切到近景/换镜…). */
+  internalMentions: InternalCutMention[];
+  warnings: string[];
+}
+
+const CUT_DIRECTIVE_PATTERNS: Record<CutType, RegExp> = {
+  hard: /(硬切|直接切(?:到|至|入|向)?|不要(?:任何)?转场(?:效果)?|不用(?:任何)?转场(?:效果)?|无转场效果|没有转场效果|禁止转场(?:效果)?)/g,
+  similar:
+    /(相似衔接|相似转场|匹配转场|匹配剪辑|match\s*cut|轮廓匹配(?:转场|切)?|构图匹配(?:转场|切)?|色彩匹配(?:转场|切)?|相似构图(?:切|转场)|相似轮廓(?:切|转场))/gi,
+  gaze: /(视觉衔接|视线衔接|视线引导(?:切|转场)?|眼神引导(?:切|转场)?|目光引导(?:切|转场)?|顺着视线切|跟随视线切|视线匹配(?:切|转场)?)/g,
+  whip: /(甩镜转场|甩镜切|甩镜头转场|甩镜头切|whip\s*pan|甩镜)/gi,
+  occlusion:
+    /(遮挡转场|遮挡切|借遮挡(?:物)?(?:切|转场)?|遮满画面(?:后)?(?:切|换镜|转场)?|遮挡物占满画面(?:后)?(?:切|换镜)?|物体遮挡转场)/g,
+};
+
+function cutMaskQuoted(text: string): string {
+  return text.replace(/「[^」]*」|“[^”]*”|"[^"\n]*"/g, (m) =>
+    " ".repeat(m.length),
+  );
+}
+
+/**
+ * Blank out constraint lines a previous plan injected （承接方式：/
+ * 结尾切镜准备/段内切镜：): they record a choice already made, they
+ * are not the user writing a new cut instruction, and an internal-cut
+ * line legitimately names several types in one segment.
+ */
+function cutMaskInjectedLines(text: string): string {
+  return text
+    .split("\n")
+    .map((line) =>
+      /^\s*(承接方式：|结尾切镜准备|结尾一镜到底准备|段内切镜：|无切镜区间：|切镜类型：|景别锁定：|速度恒定（开头）：|速度恒定（结尾）：)/.test(line)
+        ? " ".repeat(line.length)
+        : line,
+    )
+    .join("\n");
+}
+
+function cutSnippet(text: string, index: number, length: number): string {
+  const start = Math.max(0, index - 16);
+  const end = Math.min(text.length, index + length + 16);
+  const core = text.slice(start, end).replace(/\s+/g, " ").trim();
+  return `${start > 0 ? "…" : ""}${core}${end < text.length ? "…" : ""}`;
+}
+
+/**
+ * Does the clause around a cut instruction place it inside a segment?
+ * Explicit seam wording （下一段/接缝/段与段之间） wins; otherwise
+ * 段内 wording, a timed beat, or a shot-scale switch （切到近景/特写）
+ * marks it internal. A bare named technique with no placement stays a
+ * seam instruction, as before this layer existed.
+ */
+function cutDirectiveIsInternal(
+  masked: string,
+  index: number,
+  matched: string,
+): boolean {
+  const clauseStart =
+    Math.max(
+      masked.lastIndexOf("。", index),
+      masked.lastIndexOf("；", index),
+      masked.lastIndexOf(";", index),
+      masked.lastIndexOf("\n", index),
+    ) + 1;
+  const ends = ["。", "；", ";", "\n"]
+    .map((d) => masked.indexOf(d, index + matched.length))
+    .filter((i) => i >= 0);
+  const clauseEnd = ends.length ? Math.min(...ends) : masked.length;
+  const clause = masked.slice(clauseStart, clauseEnd);
+  if (/(下一段|上一段|上段|下段|段与段|两段之间|各段之间|段间|接缝)/.test(clause)) {
+    return false;
+  }
+  if (/(段内|内部切|镜头内|一段内|本段内|段中|段里)/.test(clause)) return true;
+  if (
+    /\d+(?:\.\d+)?\s*[-–—~～至到]\s*\d+(?:\.\d+)?\s*秒/.test(clause) ||
+    /(?:约|第)?\d+(?:\.\d+)?\s*秒(?:时|处|后)?/.test(clause)
+  ) {
+    return true;
+  }
+  if (
+    /(近景|特写|全景|中景|远景|俯拍|仰拍|主观镜头|过肩镜头|反打镜头)/.test(clause) &&
+    /(切|换镜|转场|衔接)/.test(clause)
+  ) {
+    return true;
+  }
+  return /(切镜|换镜|切换镜头)/.test(clause);
+}
+
+const CN_COUNT: Record<string, number> = {
+  一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+
+/**
+ * Deterministic scan for cut instructions the user wrote themselves.
+ * Quoted dialogue never counts, injected constraint lines never count,
+ * and a negated technique （不要甩镜，硬切 / 不要硬切，用遮挡转场）
+ * does not count as demanding it — the hard-cut phrases that are
+ * themselves negations （不要转场效果） are the demand. A directive is
+ * global only when its wording says so （全程/所有接缝/每次/不要任何
+ * 转场）; a localised seam one （甩镜切到街道） is left for the
+ * planning model to place on the seam it describes, and a segment-
+ * internal one （3秒时硬切到近景） must land in that segment's
+ * internalCuts list — validation requires every named type to land
+ * in its own scope. Generic internal wording （多次切镜/切到特写/
+ * 换镜） is collected separately so one-take planning and 体检 can
+ * warn about internal cuts even when no technique is named.
+ */
+function scanCutDirectives(
+  texts: { label: string; text: string }[],
+): CutDirectiveScan {
+  const directives: CutDirective[] = [];
+  const actionHits: CutDirectiveScan["actionHits"] = [];
+  const internalActionHits: CutDirectiveScan["internalActionHits"] = [];
+  const internalMentions: InternalCutMention[] = [];
+  texts.forEach(({ label, text }, sourceIndex) => {
+    if (!text.trim()) return;
+    const masked = cutMaskInjectedLines(cutMaskQuoted(text));
+    const negated = (index: number, matched: string) => {
+      if (/^(不要|不用|禁止|无|没有)/.test(matched)) return false;
+      const before = masked.slice(Math.max(0, index - 8), index);
+      return /(不要|不用|不做|不采用|禁止|避免|别|不是|非)\s*$/.test(before);
+    };
+    (Object.keys(CUT_DIRECTIVE_PATTERNS) as CutType[]).forEach((type) => {
+      const pattern = new RegExp(CUT_DIRECTIVE_PATTERNS[type].source, "gi");
+      for (const m of masked.matchAll(pattern)) {
+        const index = m.index ?? 0;
+        const matched = m[0];
+        if (negated(index, matched)) continue;
+        const context = masked.slice(
+          Math.max(0, index - 20),
+          index + matched.length + 20,
+        );
+        const global =
+          /(全程|全部|所有|每次|每段之间|段与段之间|各段之间|统一|一律|不要任何转场|不用任何转场)/.test(
+            context,
+          );
+        directives.push({
+          type,
+          matched,
+          label,
+          snippet: cutSnippet(text, index, matched.length),
+          global,
+          internal:
+            cutDirectiveIsInternal(masked, index, matched) ||
+            (global && type === "hard"),
+          sourceIndex,
+          index,
+        });
+      }
+    });
+    for (const m of masked.matchAll(/(动作衔接|动作匹配(?:切|转场)?|match\s*on\s*action)/gi)) {
+      const index = m.index ?? 0;
+      if (negated(index, m[0])) continue;
+      const hit = {
+        label,
+        snippet: cutSnippet(text, index, m[0].length),
+        matched: m[0],
+      };
+      if (cutDirectiveIsInternal(masked, index, m[0])) {
+        internalActionHits.push(hit);
+      } else {
+        actionHits.push(hit);
+      }
+    }
+    // Generic internal-cut wording. 镜头切换承接 is the seam default,
+    // not an internal cut; 不切镜/中间不切镜 is the opposite demand.
+    const mentionPattern =
+      /(多次切镜|段内切镜|内部切镜|切镜\s*([一二两三四五六七八九十\d]+)\s*次|切\s*([一二两三四五六七八九十\d]+)\s*次镜|换镜|切换镜头|镜头切换到|切到(?:近景|特写|全景|中景|远景)|切(?:近景|特写|全景|中景|远景)|切镜到|切镜(?![类型手法]))/g;
+    for (const m of masked.matchAll(mentionPattern)) {
+      const index = m.index ?? 0;
+      const matched = m[0];
+      const before = masked.slice(Math.max(0, index - 6), index);
+      if (/(不|不要|无|没有|禁止|避免|中间不|全程不)\s*$/.test(before)) continue;
+      if (matched === "切换镜头" && masked.startsWith("承接", index + matched.length)) {
+        continue;
+      }
+      const countToken = m[2] ?? m[3];
+      const count = countToken
+        ? /^\d+$/.test(countToken)
+          ? Number(countToken)
+          : (CN_COUNT[countToken] ?? null)
+        : null;
+      internalMentions.push({
+        label,
+        snippet: cutSnippet(text, index, matched.length),
+        matched,
+        count,
+      });
+    }
+  });
+  directives.sort(
+    (a, b) => a.sourceIndex - b.sourceIndex || a.index - b.index,
+  );
+  const types = [...new Set(directives.map((d) => d.type))];
+  const internalTypes = [
+    ...new Set(directives.filter((d) => d.internal).map((d) => d.type)),
+  ];
+  const globalTypes = [
+    ...new Set(directives.filter((d) => d.global).map((d) => d.type)),
+  ];
+  const contradictions: CutDirectiveScan["contradictions"] = [];
+  for (const hard of directives.filter((d) => d.type === "hard")) {
+    for (const specific of directives.filter((d) => d.type !== "hard")) {
+      if (hard.sourceIndex !== specific.sourceIndex) continue;
+      // Different scopes do not contradict: 段间硬切 with a 段内甩镜
+      // is a coherent brief. A global hard cut contradicts a named
+      // technique anywhere; a global technique contradicts a local
+      // hard cut in its own scope.
+      const sameScope = hard.internal === specific.internal;
+      if (!sameScope && !(hard.global && specific.internal)) continue;
+      const [first, second] =
+        hard.index < specific.index ? [hard, specific] : [specific, hard];
+      const between = texts[first.sourceIndex]?.text.slice(
+        first.index + first.matched.length,
+        second.index,
+      ) ?? "";
+      const sameClause =
+        Math.abs(hard.index - specific.index) <= 90 &&
+        !/[。；;\n]/.test(between);
+      if (hard.global || specific.global || sameClause) {
+        if (
+          !contradictions.some(
+            (c) => c.hard === hard && c.specific.type === specific.type,
+          )
+        ) {
+          contradictions.push({ hard, specific });
+        }
+      }
+    }
+  }
+  const contradictedSpecific = new Set(
+    contradictions.map((c) => c.specific.type),
+  );
+  const requiredTypes = [
+    ...new Set(
+      directives
+        .filter((d) => !d.internal || d.global)
+        .map((d) => d.type),
+    ),
+  ].filter((t) => t === "hard" || !contradictedSpecific.has(t));
+  const internalRequiredTypes = internalTypes.filter(
+    (t) => t === "hard" || !contradictedSpecific.has(t),
+  );
+  const warnings: string[] = [];
+  for (const c of contradictions) {
+    const scope = c.specific.internal ? "段内" : "接缝";
+    warnings.push(
+      `原稿切镜要求自相矛盾：${c.hard.label}写「${c.hard.snippet}」（硬切），${c.specific.label}又写「${c.specific.snippet}」（${CUT_TYPE_LABEL[c.specific.type]}）。同一处${scope}切镜只能选一种，智能分镜会优先按硬切处理、不注入转场约束；想用${CUT_TYPE_LABEL[c.specific.type]}就删掉硬切的写法，或在预览里逐处改。`,
+    );
+  }
+  if (actionHits.length > 0) {
+    const hit = actionHits[0];
+    if (hit) {
+      warnings.push(
+        `原稿写了「${hit.snippet}」（动作衔接）：上一镜未完成动作在下一镜继续，那是一镜到底的尾帧承接，智能分镜不自动采用动作衔接、也不会偷偷变成尾帧承接。想连续动作把这个接缝改成一镜到底；继续智能切镜则这一处按所选切镜类型切。`,
+      );
+    }
+  }
+  return {
+    directives,
+    types,
+    requiredTypes,
+    internalTypes,
+    internalRequiredTypes,
+    globalType: globalTypes.length === 1 ? (globalTypes[0] ?? null) : null,
+    contradictions,
+    actionHits,
+    internalActionHits,
+    internalMentions,
+    warnings,
+  };
+}
+
+/** Remove seam/internal-cut lines a previous cut choice (or the model) wrote. */
+function stripCutConstraintLines(prompt: string): string {
+  return prompt
+    .split("\n")
+    .filter(
+      (line) =>
+        !/^\s*(承接方式：|结尾切镜准备|结尾一镜到底准备|切镜类型：|段内切镜：|无切镜区间：|景别锁定：|速度恒定（开头）：|速度恒定（结尾）：)/.test(line),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function cutIncomingLine(info: CutInfo): string {
+  switch (info.type) {
+    case "hard":
+      return info.source === "brief"
+        ? "承接方式：智能切镜 · 硬切（按原稿）。直接切到新镜头、新构图继续叙事，不加模糊、遮挡或构图呼应类转场约束；靠人物、场景锚点、光线、风格和声音承接。"
+        : `承接方式：智能切镜 · ${info.label}。切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图。`;
+    case "similar":
+      return `承接方式：智能切镜 · 切镜类型：相似衔接。开头以与上一段结尾相呼应的轮廓、构图或主色落点进入（呼应点：${info.detail}），让切点两侧形成匹配；只对齐呼应点，不要复刻上一段整幅画面。`;
+    case "gaze":
+      return `承接方式：智能切镜 · 切镜类型：视觉衔接（视线引导）。开头切到上一段主体视线所指的落点（${info.detail}），落点在画面中的位置与上一段视线方向对应，先让观众看清落点再继续本段动作。`;
+    case "whip":
+      return `承接方式：智能切镜 · 切镜类型：甩镜转场。开头延续上一段结尾的快速甩镜（${info.detail}），第一帧带明显运动模糊，随后迅速稳住进入本段画面；切点落在模糊帧上，不要先停稳再切。`;
+    case "occlusion":
+      return `承接方式：智能切镜 · 切镜类型：遮挡转场。开头先由与上一段结尾同一遮挡物占满画面（${info.detail}），随即移开露出本段画面；遮挡物移开前不要提前露出新场景。`;
+  }
+}
+
+function cutOutgoingLine(info: CutInfo): string {
+  switch (info.type) {
+    case "hard":
+      return info.source === "brief"
+        ? "结尾切镜准备（硬切，按原稿）：结尾停在动作停顿处，下一段直接切入，不做转场效果。"
+        : "结尾切镜准备（普通镜头切换）：结尾停在动作停顿处，下一段切到新镜头继续。";
+    case "similar":
+      return `结尾切镜准备（相似衔接）：结尾让${info.detail}形成明确呼应点并停住，下一段开头以相近的轮廓、构图或色彩落点承接。`;
+    case "gaze":
+      return `结尾切镜准备（视觉衔接）：结尾让主体视线明确指向${info.detail}并短暂停住，下一段顺着视线切到该落点。`;
+    case "whip":
+      return `结尾切镜准备（甩镜转场）：结尾${info.detail}快速甩镜，最后数帧形成明显运动模糊，下一段以同方向、同速度的模糊帧开头。`;
+    case "occlusion":
+      return `结尾切镜准备（遮挡转场）：结尾让${info.detail}贴近镜头并占满整个画面，最后停在完全遮挡状态，下一段开头由同一遮挡物移开露出新画面。`;
+  }
+}
+
+/** One seam as prompt staging: mode plus cut info for smart seams. */
+interface SeamDescriptor {
+  mode: SeamMode | "opening";
+  cut: CutInfo | null;
+}
+
+function oneTakeIncomingLine(firstFrameIndex?: number): string {
+  return firstFrameIndex != null && firstFrameIndex >= 0
+    ? `承接方式：一镜到底，图${firstFrameIndex + 1}是首帧，画面从这一帧开始，不切镜，镜头运动连续；后段自动用本段尾帧承接。`
+    : "承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。";
+}
+
+function oneTakeOutgoingLine(): string {
+  return "结尾一镜到底准备：结尾保持同一连续镜头、不切镜，人物位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度、道具状态和光线停在可冻结延续的状态；下一段第一帧与本段尾帧完全一致，从这一刻继续。";
+}
+
+// ── 一镜到底三层接缝处理（景别锁定 / 速度恒定 / 拼接溶解）──────────────
+//
+// 无拼接感靠三层叠加，缺一不可。第一层景别锁定：首帧锁定本身只锁住
+// 第一帧，生成模型仍可能在开头几秒拉远、换焦段、重新构图，人物突然
+// 变小——所以一镜到底/首帧锁定承接段的拼词自动注入景别锁定句。第二层
+// 速度恒定两半独立注入：接缝两侧最容易出现「一顿一冲」（上一段结尾
+// 减速收束、下一段从静止加速起步），开头半给每个一镜到底/首帧锁定
+// 承接段，结尾半给每个被一镜到底接缝承接的段（整链最后一段不注入、
+// 可自然收尾；第一段只注入结尾半）。第三层在拼接导出：见
+// privileged stitchVideos 的 4 帧交叉溶解。逐接缝承接下只对一镜到底/
+// 首帧锁定接缝注入，智能切镜接缝一律不注入。用户在正文/提示词节点里
+// 手写了等价说法时不重复注入同一句（系统注入行本身先剥离再按接缝
+// 重新注入，所以粘贴回正文的注入行不会叠两份）。
+const SHOT_SCALE_LOCK_LINE =
+  "景别锁定：全程保持与首帧同一景别、同一焦段、同一机位高度和同一距镜头距离，人物占画面高度与首帧一致；开头3秒禁止拉远、变焦缩小和重新构图。原稿写了连续推近/拉远时，也只能从首帧景别缓慢连续过渡，不得跳变；其他参考图只锁各自职责，不采用它们的构图和景别。";
+const CONSTANT_SPEED_OPENING_LINE =
+  "速度恒定（开头）：本段第一帧起就保持与上一段结尾相同的镜头运动速度、主体运动速度和运动方向，直接以那个速度继续运动；禁止从静止或慢速加速起步，禁止开头停顿、迟疑或重新起步，开头几帧的速度不得低于上一段结尾的速度。";
+const CONSTANT_SPEED_ENDING_LINE =
+  "速度恒定（结尾）：本段结尾保持当前镜头运动速度和主体运动速度匀速延续到最后一帧，禁止减速、停顿和收束停住，不要为了收尾把速度降下来；最后一帧仍在以同样的速度运动，为下一段承接留出连续速度。";
+
+/** User prose with system-injected constraint lines removed (for dedupe). */
+function proseWithoutInjectedLines(text: string): string {
+  return cutMaskQuoted(
+    text
+      .split("\n")
+      .filter(
+        (line) =>
+          !/^\s*(承接方式：|结尾切镜准备|结尾一镜到底准备|切镜类型：|段内切镜：|无切镜区间：|景别锁定：|速度恒定（开头）：|速度恒定（结尾）：)/.test(
+            line,
+          ),
+      )
+      .join("\n"),
+  );
+}
+
+function hasShotScaleLockWording(prose: string): boolean {
+  return /景别锁定|同一景别|保持[^。；\n]{0,10}景别|景别[^。；\n]{0,10}(一致|不变|保持)|占画面高度[^。；\n]{0,8}(一致|不变)/.test(
+    prose,
+  );
+}
+
+function hasConstantSpeedOpeningWording(prose: string): boolean {
+  return /速度恒定（开头）|第一帧起[^。；\n]{0,40}速度|开头[^。；\n]{0,30}(上一段|上段)结尾[^。；\n]{0,20}速度|(禁止|不要|不得)[^。；\n]{0,20}(加速起步|静止起步|慢速起步|开头停顿|开头迟疑|重新起步)|以[^。；\n]{0,12}速度继续运动|速度不得低于[^。；\n]{0,12}结尾/.test(
+    prose,
+  );
+}
+
+function hasConstantSpeedEndingWording(prose: string): boolean {
+  return /速度恒定（结尾）|结尾[^。；\n]{0,30}(匀速|保持[^。；\n]{0,12}速度)|(禁止|不要|不得)[^。；\n]{0,20}(减速|停顿收束|收束停住|把速度降下来)|匀速延续到最后一帧|最后一帧仍在[^。；\n]{0,16}速度/.test(
+    prose,
+  );
+}
+
+/**
+ * The 景别锁定 / 速度恒定 lines for one segment, split head/tail so
+ * callers place the ending half at the prompt's end. incomingContinuous:
+ * the seam into this segment is 一镜到底/首帧锁定 with a previous
+ * segment （景别锁定 + 速度恒定开头半）. openingContinuous: no previous
+ * segment but a locked first frame / one-take opening （景别锁定 only —
+ * there is no previous ending speed to continue). outgoingContinuous:
+ * the next segment continues from this tail frame （速度恒定结尾半）;
+ * the chain's last segment passes false and may settle naturally.
+ */
+function threeLayerSeamLines(args: {
+  incomingContinuous: boolean;
+  openingContinuous: boolean;
+  outgoingContinuous: boolean;
+  userText: string;
+}): { head: string[]; tail: string[] } {
+  const prose = proseWithoutInjectedLines(args.userText);
+  const head: string[] = [];
+  if (
+    (args.incomingContinuous || args.openingContinuous) &&
+    !hasShotScaleLockWording(prose)
+  ) {
+    head.push(SHOT_SCALE_LOCK_LINE);
+  }
+  if (args.incomingContinuous && !hasConstantSpeedOpeningWording(prose)) {
+    head.push(CONSTANT_SPEED_OPENING_LINE);
+  }
+  const tail: string[] = [];
+  if (args.outgoingContinuous && !hasConstantSpeedEndingWording(prose)) {
+    tail.push(CONSTANT_SPEED_ENDING_LINE);
+  }
+  return { head, tail };
+}
+
+function seamIncomingLine(
+  seam: SeamDescriptor | null,
+  opts?: { firstFrameIndex?: number; openingOneTake?: boolean },
+): string | null {
+  if (!seam) return null;
+  if (seam.mode === "one-take") {
+    if (opts?.openingOneTake) {
+      return opts.firstFrameIndex != null && opts.firstFrameIndex >= 0
+        ? oneTakeIncomingLine(opts.firstFrameIndex)
+        : "承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。";
+    }
+    return oneTakeIncomingLine();
+  }
+  if (seam.mode === "shot-cut") {
+    return cutIncomingLine(seam.cut ?? ordinaryCutInfo());
+  }
+  if (seam.mode === "first-frame") {
+    return "承接方式：首帧锁定、不切镜。开头与指定首帧/上一段尾帧的状态一致，从那里继续。";
+  }
+  return null;
+}
+
+function seamOutgoingLine(seam: SeamDescriptor | null): string | null {
+  if (!seam) return null;
+  if (seam.mode === "one-take") return oneTakeOutgoingLine();
+  if (seam.mode === "shot-cut") {
+    return cutOutgoingLine(seam.cut ?? ordinaryCutInfo());
+  }
+  return null;
+}
+
+/**
+ * Write per-seam staging into a segment prompt: incoming seam line on
+ * top, the combined internal-cut / no-cut-interval line, then the
+ * outgoing seam preparation at the end, replacing whatever a previous
+ * choice wrote. Changing one seam therefore updates only its two
+ * neighbouring prompts.
+ */
+function applySegmentConstraints(
+  prompt: string,
+  args: {
+    incoming: SeamDescriptor | null;
+    outgoing: SeamDescriptor | null;
+    internalCuts?: InternalCut[] | null;
+    noCutIntervals?: NoCutInterval[] | null;
+    /** Legacy whole-segment one-take: list is record-only, never injected. */
+    legacyWholeOneTake?: boolean;
+    firstFrameIndex?: number;
+    openingOneTake?: boolean;
+    /** False only for a chain-opening segment (no previous segment). */
+    hasPrevSegment?: boolean;
+  },
+): string {
+  const body = stripCutConstraintLines(prompt);
+  const incomingLine = seamIncomingLine(args.incoming, {
+    firstFrameIndex: args.firstFrameIndex,
+    openingOneTake: args.openingOneTake,
+  });
+  const outgoingLine = seamOutgoingLine(args.outgoing);
+  // 三层接缝前两层随接缝 staging 一起写进正文（拼词组装时剥离后按
+  // 保存的接缝重新注入，正文与实际发送永远一致）。
+  const incomingContinuous =
+    (args.incoming?.mode === "one-take" ||
+      args.incoming?.mode === "first-frame") &&
+    !args.openingOneTake &&
+    args.hasPrevSegment !== false;
+  const threeLayer = threeLayerSeamLines({
+    incomingContinuous,
+    openingContinuous:
+      !incomingContinuous &&
+      (args.openingOneTake === true ||
+        args.incoming?.mode === "one-take" ||
+        args.incoming?.mode === "first-frame"),
+    outgoingContinuous:
+      args.outgoing?.mode === "one-take" ||
+      args.outgoing?.mode === "first-frame",
+    userText: prompt,
+  });
+  const preservedInternalLine =
+    !args.internalCuts && !args.noCutIntervals && !args.legacyWholeOneTake
+      ? (prompt
+          .split("\n")
+          .find((line) => /^\s*段内切镜：/.test(line))
+          ?.trim() ?? null)
+      : null;
+  const internalLine =
+    args.internalCuts || args.noCutIntervals
+      ? args.legacyWholeOneTake
+        ? null
+        : internalCutsLine(args.internalCuts ?? [], args.noCutIntervals ?? [])
+      : preservedInternalLine;
+  return [
+    ...(incomingLine ? [incomingLine] : []),
+    ...threeLayer.head,
+    ...(internalLine ? [internalLine] : []),
+    body,
+    ...(outgoingLine ? [outgoingLine] : []),
+    ...threeLayer.tail,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function stripCutStateNote(state: string): string {
+  return state
+    .replace(/（(?:切镜状态|一镜到底状态)：[^）]*）\s*$/, "")
+    .trim();
+}
+
+/** Opening/ending state note for any seam mode. */
+function withSeamStateNote(
+  state: string,
+  seam: SeamDescriptor | null,
+  side: "incoming" | "outgoing",
+): string {
+  const base = stripCutStateNote(state);
+  if (!seam) return base;
+  if (seam.mode === "one-take") {
+    const note =
+      side === "incoming"
+        ? "开头与上一段尾帧完全一致，不切镜，人物位置、朝向、距镜头距离、镜头高度与道具状态从尾帧继续"
+        : "结尾保持同一连续镜头到尾帧，不切镜，人物位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度停在可冻结延续的状态";
+    return `${base}（一镜到底状态：${note}）`.slice(0, 2000);
+  }
+  if (seam.mode === "shot-cut") return withCutStateNote(base, seam.cut, side);
+  return base;
+}
+
+/**
+ * Opening/ending states carry the cut staging too, so the panel fields,
+ * the composed prompt and 提示词体检 all judge the same seam state.
+ */
+function withCutStateNote(
+  state: string,
+  info: CutInfo | null,
+  side: "incoming" | "outgoing",
+): string {
+  const base = stripCutStateNote(state);
+  if (!info || info.type === "hard") return base;
+  const note =
+    info.type === "similar"
+      ? side === "incoming"
+        ? `开头以呼应上一段结尾的轮廓/构图/主色落点进入（${info.detail}）`
+        : `结尾停在与下一段开头呼应的轮廓/构图/主色落点（${info.detail}）`
+      : info.type === "gaze"
+        ? side === "incoming"
+          ? `开头切到上一段视线所指落点（${info.detail}）`
+          : `结尾视线明确指向${info.detail}并停住`
+        : info.type === "whip"
+          ? side === "incoming"
+            ? `开头延续同方向快速甩镜与运动模糊（${info.detail}）后稳住`
+            : `结尾${info.detail}快速甩镜，最后数帧运动模糊`
+          : side === "incoming"
+            ? `开头由同一遮挡物占满画面后移开露出新画面（${info.detail}）`
+            : `结尾由${info.detail}占满整个画面、完全遮挡`;
+  return `${base}（切镜状态：${note}）`.slice(0, 2000);
+}
+
+// ── 段内切镜 ─────────────────────────────────────────────────────────────
+//
+// A segment can cut several times inside its own up-to-30 seconds. The plan
+// lists every internal cut per segment (beat point, type, reason,
+// detail, source) under the same brief-first rule as seams: a cut the
+// brief names （段内硬切/3秒时甩镜切到近景） is executed as written,
+// the model only fills in unnamed ones from the beats and must not
+// invent plot or elements to justify a cut. 动作衔接 may be annotated
+// inside a segment when the brief writes it or the user picks it in
+// the preview, but the model never auto-chooses it. Smart segments
+// carry the list as an injected 段内切镜： line in the prompt (so
+// copy/preview/generation all send it). A segment may also carry
+// no-cut intervals （无切镜区间）: cuts strictly inside an interval warn
+// and are excluded from the injected line, cuts outside stay normal —
+// so one segment can cut several times early and then run 一镜到底
+// across its outgoing seam. Only a legacy whole-segment one-take node
+// (meta.oneTake, no explicit seam/intervals) keeps the old record-only
+// behaviour. Internal cuts dense enough
+// to push the average shot under ~2.5s warn (action/dialogue get
+// squeezed) but never block.
+
+const INTERNAL_CUT_TYPE_LABEL: Record<InternalCutType, string> = {
+  hard: "普通镜头切换",
+  similar: "相似衔接",
+  gaze: "视觉衔接（视线引导）",
+  whip: "甩镜转场",
+  occlusion: "遮挡转场",
+  action: "动作衔接",
+};
+
+function internalCutLabel(type: InternalCutType, source: CutSource): string {
+  if (type !== "hard") return INTERNAL_CUT_TYPE_LABEL[type];
+  return source === "brief"
+    ? "硬切（按原稿）"
+    : source === "user"
+      ? "硬切"
+      : "普通镜头切换";
+}
+
+function defaultInternalCutDetail(type: InternalCutType): string {
+  switch (type) {
+    case "similar":
+      return "主体轮廓、构图或主色";
+    case "gaze":
+      return "视线所指的落点";
+    case "whip":
+      return "向右";
+    case "occlusion":
+      return "前景遮挡物";
+    case "action":
+      return "未完成的动作";
+    case "hard":
+      return "";
+  }
+}
+
+interface RawInternalCut {
+  atSec: number;
+  beatLabel?: string;
+  type: InternalCutType;
+  label?: string;
+  reason?: string;
+  detail?: string;
+  source?: CutSource;
+}
+
+function makeInternalCut(input: RawInternalCut): InternalCut {
+  const source = input.source ?? "model";
+  const label = input.label?.trim() || internalCutLabel(input.type, source);
+  const atSec = Math.round(Math.min(SEGMENT_LIMIT_SEC, Math.max(0, input.atSec)) * 10) / 10;
+  return {
+    atSec,
+    beatLabel:
+      input.beatLabel?.trim().slice(0, 200) || `约${fmtSec(atSec)}秒处`,
+    type: input.type,
+    label,
+    reason:
+      input.reason?.trim().slice(0, 1000) ||
+      (source === "brief"
+        ? `原稿明确要求段内${label}，按原稿执行。`
+        : source === "user"
+          ? `预览中手动改为${label}。`
+          : "按段内节拍在此切镜。"),
+    detail:
+      input.type === "hard"
+        ? ""
+        : input.detail?.trim().slice(0, 500) ||
+          defaultInternalCutDetail(input.type),
+    source,
+  };
+}
+
+function fmtSec(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
+/** Sorted, deduped, capped internal-cut list for one segment. */
+function normalizeInternalCuts(
+  raw: RawInternalCut[] | undefined,
+): InternalCut[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  return raw
+    .map(makeInternalCut)
+    .sort((a, b) => a.atSec - b.atSec)
+    .filter((cut) => {
+      const key = `${cut.atSec}|${cut.type}|${cut.beatLabel}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 30);
+}
+
+function internalCutConstraint(cut: InternalCut): string {
+  switch (cut.type) {
+    case "hard":
+      return cut.source === "brief"
+        ? "直接硬切到新景别/新构图，不加模糊、遮挡或构图呼应类转场效果"
+        : "普通镜头切换到新景别/新构图，靠人物、场景锚点、光线和声音承接";
+    case "similar":
+      return `切点两侧以${cut.detail}呼应（轮廓/构图/主色匹配），只对齐呼应点，不要复刻上一镜整幅画面`;
+    case "gaze":
+      return `切前让主体视线明确指向${cut.detail}，随即顺着视线切到该落点，落点位置与视线方向对应`;
+    case "whip":
+      return `切前${cut.detail}快速甩镜形成明显运动模糊，切点落在模糊帧上，下一镜以同方向模糊帧进入后迅速稳住`;
+    case "occlusion":
+      return `切前让${cut.detail}贴近镜头占满整个画面，在完全遮挡时切，下一镜由同一遮挡物移开露出新画面，移开前不要提前露出`;
+    case "action":
+      return `上一镜未完成的动作（${cut.detail}）在下一镜继续，动作方向、速度和人物位置与切前一致，不要重置姿势`;
+  }
+}
+
+const CIRCLED = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳"];
+
+/** Sorted, merged, valid no-cut intervals (invalid spans dropped). */
+function normalizeNoCutIntervals(
+  raw: NoCutInterval[] | undefined | null,
+  durationSec?: number,
+): NoCutInterval[] {
+  if (!raw) return [];
+  const cap = durationSec != null ? Math.min(durationSec, SEGMENT_LIMIT_SEC) : SEGMENT_LIMIT_SEC;
+  const cleaned = raw
+    .map((interval) => ({
+      startSec: Math.round(Math.min(cap, Math.max(0, interval.startSec)) * 10) / 10,
+      endSec: Math.round(Math.min(cap, Math.max(0, interval.endSec)) * 10) / 10,
+      reason: interval.reason?.trim().slice(0, 1000) || undefined,
+      source: interval.source,
+    }))
+    .filter((interval) => interval.endSec > interval.startSec)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  const merged: NoCutInterval[] = [];
+  for (const interval of cleaned) {
+    const last = merged[merged.length - 1];
+    if (last && interval.startSec <= last.endSec + 0.05) {
+      last.endSec = Math.max(last.endSec, interval.endSec);
+      if (!last.reason && interval.reason) last.reason = interval.reason;
+      if (!last.source && interval.source) last.source = interval.source;
+    } else {
+      merged.push({ ...interval });
+    }
+  }
+  return merged.slice(0, 12);
+}
+
+function noCutIntervalLabel(interval: NoCutInterval): string {
+  return `${fmtSec(interval.startSec)}–${fmtSec(interval.endSec)}秒无切镜`;
+}
+
+function noCutIntervalsSummary(intervals: NoCutInterval[]): string {
+  if (intervals.length === 0) return "无无切镜区间";
+  return `无切镜区间${intervals.map(noCutIntervalLabel).join("、")}`;
+}
+
+/** The interval a cut falls strictly inside, if any (boundary = legal). */
+function intervalContainingCut(
+  cut: InternalCut,
+  intervals: NoCutInterval[],
+): NoCutInterval | null {
+  return (
+    intervals.find(
+      (interval) => cut.atSec > interval.startSec && cut.atSec < interval.endSec,
+    ) ?? null
+  );
+}
+
+function effectiveInternalCuts(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[],
+): InternalCut[] {
+  return cuts.filter((cut) => !intervalContainingCut(cut, intervals));
+}
+
+function violatingInternalCuts(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[],
+): { cut: InternalCut; interval: NoCutInterval }[] {
+  return cuts.flatMap((cut) => {
+    const interval = intervalContainingCut(cut, intervals);
+    return interval ? [{ cut, interval }] : [];
+  });
+}
+
+/**
+ * Guarantee a boundary no-cut interval for a 一镜到底 seam: incoming
+ * covers from 0 to the first internal cut (or the whole segment),
+ * outgoing covers from the last internal cut to the segment end. An
+ * interval the brief/model/user already placed at that boundary (e.g.
+ * 10–20s on a 20s segment) is kept as written.
+ */
+function ensureBoundaryNoCutInterval(
+  intervals: NoCutInterval[],
+  durationSec: number,
+  side: "incoming" | "outgoing",
+  cuts: InternalCut[],
+  source: CutSource = "model",
+): NoCutInterval[] {
+  const duration = Math.min(durationSec, SEGMENT_LIMIT_SEC);
+  const normalized = normalizeNoCutIntervals(intervals, duration);
+  const covers =
+    side === "incoming"
+      ? normalized.some((i) => i.startSec <= 0.05)
+      : normalized.some((i) => i.endSec >= duration - 0.05);
+  if (covers) return normalized;
+  const sorted = [...cuts].sort((a, b) => a.atSec - b.atSec);
+  const added: NoCutInterval =
+    side === "incoming"
+      ? {
+          startSec: 0,
+          endSec: sorted.find((c) => c.atSec > 0)?.atSec ?? duration,
+          reason: "一镜到底入接缝：开头与上一段尾帧连续，区间内不切镜。",
+          source,
+        }
+      : {
+          startSec: sorted.filter((c) => c.atSec < duration).at(-1)?.atSec ?? 0,
+          endSec: duration,
+          reason: "一镜到底出接缝：结尾与下一段首帧连续，区间内不切镜。",
+          source,
+        };
+  return normalizeNoCutIntervals([...normalized, added], duration);
+}
+
+/**
+ * The injected prompt line listing a segment's internal cuts and
+ * no-cut intervals. Cuts strictly inside an interval are excluded
+ * (they contradict the interval; 体检/preview warn) — the prompt only
+ * ever instructs cuts that can actually happen.
+ */
+function internalCutsLine(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[] = [],
+): string {
+  const normalized = normalizeNoCutIntervals(intervals);
+  const effective = effectiveInternalCuts(cuts, normalized);
+  const intervalText =
+    normalized.length > 0
+      ? `无切镜区间：${normalized
+          .map(
+            (i) =>
+              `${fmtSec(i.startSec)}–${fmtSec(i.endSec)}秒一镜到底，区间内不切镜，只用镜头运动（推近/拉远/摇摄/跟拍）改变景别`,
+          )
+          .join("；")}。`
+      : "";
+  if (effective.length === 0) {
+    return normalized.length > 0
+      ? `段内切镜：无有效切镜。${intervalText}区间外也不要切镜，本段按连续镜头生成。`
+      : "段内切镜：无。本段一个镜头连续拍完，段内不切镜，只用镜头运动（推近/拉远/摇摄/跟拍）改变景别。";
+  }
+  const parts = effective.map(
+    (cut, i) =>
+      `${CIRCLED[i] ?? `${i + 1}.`}约${fmtSec(cut.atSec)}秒（${cut.beatLabel}）${cut.label}：${internalCutConstraint(cut)}`,
+  );
+  return `段内切镜：共${effective.length}次。${parts.join("；")}。${intervalText}除这${effective.length}次外段内不要再切镜。`;
+}
+
+/** Remove only the injected internal-cut / interval lines, keeping seam lines. */
+function stripInternalCutLines(prompt: string): string {
+  return prompt
+    .split("\n")
+    .filter((line) => !/^\s*(段内切镜：|无切镜区间：)/.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Remove incoming seam + internal lines, keeping outgoing preparation. */
+function stripIncomingConstraintLines(prompt: string): string {
+  return prompt
+    .split("\n")
+    .filter(
+      (line) =>
+        !/^\s*(承接方式：|切镜类型：|段内切镜：|无切镜区间：)/.test(line),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function internalCutsSummary(
+  cuts: InternalCut[],
+  intervals: NoCutInterval[] = [],
+): string {
+  const normalized = normalizeNoCutIntervals(intervals);
+  const effective = effectiveInternalCuts(cuts, normalized);
+  const violating = cuts.length - effective.length;
+  const base =
+    effective.length === 0
+      ? "无段内切镜"
+      : `段内切镜${effective.length}次（${effective
+          .map((c) => `约${fmtSec(c.atSec)}秒${c.label}`)
+          .join("、")}）`;
+  return [
+    base,
+    ...(normalized.length ? [noCutIntervalsSummary(normalized)] : []),
+    ...(violating > 0 ? [`${violating}次落在无切镜区间内不注入`] : []),
+  ].join(" · ");
+}
+
+/**
+ * Warnings for one planned/saved segment's internal cuts: cuts inside
+ * a no-cut interval, legacy whole-segment one-take contradiction,
+ * effective cuts too dense for the duration, a 一镜到底 boundary with
+ * no covering interval, and the last effective internal cut leaving
+ * the outgoing smart seam's staging （遮挡/甩镜/相似/视觉） nothing to
+ * land on. Warning only — planning, applying and generation never
+ * block on these; the user confirms in the preview.
+ */
+function internalCutWarningsForSegment(args: {
+  segmentIndex: number;
+  durationSec: number;
+  cuts: InternalCut[];
+  mode: "smart" | "one-take";
+  outgoingCut: CutInfo | null;
+  endingState: string;
+  prompt: string;
+  noCutIntervals?: NoCutInterval[];
+  incomingSeamMode?: SeamMode | "opening" | null;
+  outgoingSeamMode?: SeamMode | "opening" | null;
+  legacyWholeOneTake?: boolean;
+}): string[] {
+  const { segmentIndex, durationSec, cuts, mode, outgoingCut } = args;
+  const label = `第${segmentIndex + 1}段`;
+  const warnings: string[] = [];
+  const intervals = normalizeNoCutIntervals(args.noCutIntervals ?? [], durationSec);
+  const violating = violatingInternalCuts(cuts, intervals);
+  const effective = effectiveInternalCuts(cuts, intervals);
+  const legacy =
+    args.legacyWholeOneTake === true ||
+    (mode === "one-take" && intervals.length === 0 && !args.incomingSeamMode && !args.outgoingSeamMode);
+  if (violating.length > 0) {
+    warnings.push(
+      `${label}有${violating.length}次段内切镜落在无切镜区间内（${violating
+        .map(({ cut, interval }) => `约${fmtSec(cut.atSec)}秒${cut.label}在${noCutIntervalLabel(interval)}内`)
+        .join("、")}），与一镜到底区间矛盾：区间内不切镜，这几次切镜约束不注入，生成按连续镜头走。把切镜移到区间外，或缩短/删除无切镜区间；只警告，不拦截。`,
+    );
+  }
+  if (legacy && cuts.length > 0 && violating.length === 0) {
+    warnings.push(
+      `${label}段内有${cuts.length}次切镜（${cuts.map((c) => `约${fmtSec(c.atSec)}秒${c.label}`).join("、")}），与一镜到底矛盾：一镜到底全程不切镜、靠尾帧承接，段内切镜会断掉连续性。建议改用智能分镜，或删掉原稿里的段内切镜写法；仍确认一镜到底也可以——清单只留痕警告，段内切镜约束不注入，本段按无切镜的连续镜头生成。`,
+    );
+  }
+  if (args.incomingSeamMode === "one-take" && !intervals.some((i) => i.startSec <= 0.05)) {
+    warnings.push(
+      `${label}入接缝是一镜到底，但没有从0秒开始的无切镜区间：开头应与上一段尾帧连续、不切镜。补一个从0秒开始的无切镜区间，或把这个接缝改成智能切镜；只警告，不拦截。`,
+    );
+  }
+  if (
+    args.outgoingSeamMode === "one-take" &&
+    !intervals.some((i) => i.endSec >= Math.min(durationSec, SEGMENT_LIMIT_SEC) - 0.05)
+  ) {
+    warnings.push(
+      `${label}出接缝是一镜到底，但没有覆盖到段尾的无切镜区间：结尾应保持连续镜头到尾帧。补一个到${fmtSec(Math.min(durationSec, SEGMENT_LIMIT_SEC))}秒的无切镜区间（如后10秒无切镜），或把这个接缝改成智能切镜；只警告，不拦截。`,
+    );
+  }
+  if (internalCutsTooDense(durationSec, effective.length)) {
+    const perShot = durationSec / (effective.length + 1);
+    warnings.push(
+      `${label}段内切镜${effective.length}次，太密：约${fmtSec(durationSec)}秒里平均每镜约${perShot.toFixed(1)}秒（不足约2.5秒），动作和台词容易被挤占，生成模型还可能漏切或合并镜头。建议考虑拆段，或减少段内切镜；只警告，不拦截。`,
+    );
+  }
+  const last = effective[effective.length - 1];
+  const outgoingSmart =
+    args.outgoingSeamMode == null
+      ? mode === "smart"
+      : args.outgoingSeamMode === "shot-cut";
+  if (outgoingSmart && last && outgoingCut && outgoingCut.type !== "hard") {
+    const tailText = stripCutConstraintLines(args.prompt).slice(-360);
+    const endingBase = stripCutStateNote(args.endingState);
+    const cue =
+      outgoingCut.type === "occlusion"
+        ? /(遮挡|占满画面|遮满|贴近镜头|完全遮挡)/
+        : outgoingCut.type === "whip"
+          ? /(甩镜|运动模糊|动态模糊|拖影)/
+          : outgoingCut.type === "similar"
+            ? /(呼应|相似|轮廓|构图|主色|色彩|剪影)/
+            : /(视线|目光|眼神|看向|望向|落点)/;
+    const detailWord = outgoingCut.detail.replace(/[，。、\s]/g, "").slice(0, 6);
+    const hasCue =
+      cue.test(tailText) ||
+      cue.test(endingBase) ||
+      (detailWord.length >= 2 &&
+        (tailText.includes(detailWord) || endingBase.includes(detailWord)));
+    const tooLate = last.atSec >= durationSec - 1;
+    if (!hasCue || tooLate) {
+      warnings.push(
+        `${label}段内最后一次切镜（约${fmtSec(last.atSec)}秒，${last.beatLabel}，${last.label}）可能让接缝的${outgoingCut.label}落空：${tooLate ? "末镜只剩约1秒，接缝需要的首尾状态来不及建立" : `本段结尾状态「${endingBase.slice(0, 60)}」和提示词结尾都没有写出${outgoingCut.label}需要的落点（${outgoingCut.detail}）`}。把段内末镜状态改到能配合接缝（遮挡物/甩动/呼应点/视线落点保留到段尾），或在预览里改接缝切镜类型；只警告，不自动改。`,
+      );
+    }
+  }
+  return warnings;
 }
 
 /** The 接上一段 predecessor among incoming refs, if any. */
@@ -2038,58 +3240,6 @@ function linkedTailRefs(refs: IncomingRef[], prevSegmentId: number): IncomingRef
     const m = parseMeta(r.node.meta);
     return m.frameOf === prevSegmentId && (m.role === "尾帧" || r.edge.label === "首帧");
   });
-}
-
-/**
- * Is the seam prev → next a no-cut continuation （一镜到底 / 尾帧承接）?
- * True when the next segment is marked 一镜到底 (its first frame must
- * be the previous segment's tail frame, auto-extracted at generation)
- * or already carries the previous segment's tail frame linked in as
- * its first frame. A hand-specified first frame from elsewhere is
- * 首帧锁定 for prompt purposes, but the seam against this previous
- * segment is still a cut, so it does not count here. This definition
- * drives the ending half of the 速度恒定句 (only a segment continued
- * this way must not decelerate into its tail) and stitch export's
- * seam treatment: a no-cut seam is joined with a 4-frame
- * cross-dissolve, every other seam hard-cuts whole (no seam is ever
- * trimmed).
- */
-async function isNoCutSeam(
-  ctx: Ctx,
-  prevSegment: NodeRow,
-  nextSegment: NodeRow,
-): Promise<boolean> {
-  if (parseMeta(nextSegment.meta).oneTake === true) return true;
-  const refs = await incomingRefs(ctx, nextSegment.id);
-  return linkedTailRefs(refs, prevSegment.id).length > 0;
-}
-
-/**
- * Does some next segment continue from this one without a cut? Reads
- * the outgoing 接上一段 edges (a fork counts when any branch continues
- * no-cut). The chain's last segment returns false, so it gets no
- * ending speed lock and may come to a natural stop.
- */
-async function hasNoCutNextSegment(
-  ctx: Ctx,
-  node: NodeRow,
-): Promise<boolean> {
-  const db = ctx.db<typeof schema>();
-  const outgoing = await db
-    .select()
-    .from(schema.edges)
-    .where(
-      and(eq(schema.edges.fromId, node.id), isNull(schema.edges.deletedAt)),
-    )
-    .orderBy(asc(schema.edges.id));
-  for (const edge of outgoing) {
-    if (edge.label !== "接上一段") continue;
-    const next = await getNodeIncludingDeleted(ctx, edge.toId);
-    if (!next || next.deletedAt) continue;
-    if (next.kind !== "video" || isStitchedOutputNode(next)) continue;
-    if (await isNoCutSeam(ctx, node, next)) return true;
-  }
-  return false;
 }
 
 interface TailFrameState {
@@ -2175,7 +3325,7 @@ async function ensureOneTakeTailFrame(
   const prevResult = await currentVideoResult(ctx, prevSegment);
   if (!prevResult.blobKey || !prevResult.contentType?.startsWith("video/")) {
     throw new Error(
-      `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底要等它生成完、自动取它的尾帧作本段首帧，不能先按镜头切换生成。先生成上一段，或整链排队生成。`,
+      `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底要等它生成完、自动取它的尾帧作本段首帧，不能先按智能切镜生成。先生成上一段，或整链排队生成（队列按接缝走）。`,
     );
   }
   const versionText =
@@ -2338,6 +3488,271 @@ async function ensureOneTakeTailFrame(
   };
 }
 
+function cutInfoForChoice(
+  meta: Meta,
+  cutType: CutType | undefined,
+  source: CutSource,
+): CutInfo {
+  const existing = cutInfoFromMeta(meta);
+  if (!cutType) return existing ?? ordinaryCutInfo(source);
+  if (existing && existing.type === cutType) return existing;
+  return {
+    type: cutType,
+    label:
+      cutType === "hard" && source === "brief"
+        ? "硬切（按原稿）"
+        : CUT_TYPE_LABEL[cutType],
+    reason:
+      source === "user"
+        ? "手动改定这个接缝的切镜类型。"
+        : "按原稿判断这个接缝的切镜类型。",
+    detail: defaultCutDetail(cutType),
+    source,
+  };
+}
+
+/** The 接上一段 successor of a segment, if any. */
+async function nextSegmentOf(
+  ctx: Ctx,
+  nodeId: number,
+): Promise<NodeRow | null> {
+  const db = ctx.db<typeof schema>();
+  const outgoing = await db
+    .select()
+    .from(schema.edges)
+    .where(and(eq(schema.edges.fromId, nodeId), isNull(schema.edges.deletedAt)));
+  for (const edge of outgoing) {
+    if (edge.label !== "接上一段") continue;
+    const target = await getNodeIncludingDeleted(ctx, edge.toId);
+    if (target && !target.deletedAt && target.kind === "video" && !isStitchedOutputNode(target)) {
+      return target;
+    }
+  }
+  return null;
+}
+
+async function incomingSeamDescriptor(
+  ctx: Ctx,
+  node: NodeRow,
+): Promise<SeamDescriptor | null> {
+  const refs = await incomingRefs(ctx, node.id);
+  const seam = seamModeOf(node, refs);
+  if (!seam) return null;
+  return {
+    mode: seam,
+    cut:
+      seam === "shot-cut"
+        ? (cutInfoFromMeta(parseMeta(node.meta)) ?? ordinaryCutInfo())
+        : null,
+  };
+}
+
+async function outgoingSeamDescriptor(
+  ctx: Ctx,
+  node: NodeRow,
+): Promise<SeamDescriptor | null> {
+  const next = await nextSegmentOf(ctx, node.id);
+  if (!next) return null;
+  return incomingSeamDescriptor(ctx, next);
+}
+
+function rewriteSegmentBody(
+  node: NodeRow,
+  meta: Meta,
+  incoming: SeamDescriptor | null,
+  outgoing: SeamDescriptor | null,
+): string {
+  return applySegmentConstraints(node.body, {
+    incoming,
+    outgoing,
+    internalCuts: meta.internalCuts,
+    noCutIntervals: meta.noCutIntervals,
+    legacyWholeOneTake: isLegacyWholeOneTake(meta),
+  });
+}
+
+/**
+ * Set one seam's continuation choice (stored on the downstream
+ * segment): 一镜到底 tail-frame hand-off or 智能切镜 with a cut type.
+ * Rewrites both neighbouring prompts' seam staging, guarantees the
+ * boundary no-cut intervals for a one-take seam, and disconnects a
+ * linked previous tail frame when switching to smart cut (the frame
+ * node stays on the canvas). Other seams are untouched — mixed chains
+ * are the point.
+ */
+async function setSegmentSeamInternal(
+  ctx: Ctx,
+  args: {
+    nodeId: number;
+    mode: SeamChoice;
+    cutType?: CutType;
+    source?: CutSource;
+    reason?: string;
+  },
+): Promise<{
+  nodeId: number;
+  prevNodeId: number;
+  seamMode: SeamChoice;
+  seamLabel: string;
+  cut: CutInfo | null;
+  disconnectedTailCount: number;
+  message: string;
+}> {
+  const db = ctx.db<typeof schema>();
+  const node = await getNode(ctx, args.nodeId);
+  if (node.kind !== "video" || isStitchedOutputNode(node)) {
+    throw new Error("只有视频段有入接缝承接方式");
+  }
+  if (node.status === "generating") {
+    throw new Error("这一段正在生成，等它完成后再改接缝承接方式");
+  }
+  const refs = await incomingRefs(ctx, node.id);
+  const prev = prevSegmentRef(refs)?.node;
+  if (!prev) {
+    throw new Error("这一段没有上一段（没有「接上一段」连线），没有入接缝可改；先连上一段再设置承接方式");
+  }
+  const source = args.source ?? "user";
+  const meta = parseMeta(node.meta);
+  const prevMeta = parseMeta(prev.meta);
+  const cut =
+    args.mode === "shot-cut"
+      ? cutInfoForChoice(meta, args.cutType, source)
+      : null;
+  const descriptor: SeamDescriptor = { mode: args.mode, cut };
+  const label = seamLabelForMeta(
+    cut
+      ? { ...meta, cutType: cut.type, cutLabel: cut.label, cutSource: cut.source }
+      : meta,
+    args.mode,
+  );
+  const duration = Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC);
+  const prevDuration = Math.min(prevMeta.durationSec ?? 10, SEGMENT_LIMIT_SEC);
+
+  let intervals = normalizeNoCutIntervals(meta.noCutIntervals ?? [], duration);
+  let prevIntervals = normalizeNoCutIntervals(
+    prevMeta.noCutIntervals ?? [],
+    prevDuration,
+  );
+  if (args.mode === "one-take") {
+    intervals = ensureBoundaryNoCutInterval(
+      intervals,
+      duration,
+      "incoming",
+      meta.internalCuts ?? [],
+      source,
+    );
+    prevIntervals = ensureBoundaryNoCutInterval(
+      prevIntervals,
+      prevDuration,
+      "outgoing",
+      prevMeta.internalCuts ?? [],
+      source,
+    );
+  } else {
+    // Drop only auto-added boundary intervals from a previous one-take
+    // choice; brief/user intervals (e.g. 后10秒无切镜） stay as written.
+    intervals = intervals.filter(
+      (i) =>
+        !(
+          i.startSec <= 0.05 &&
+          i.source !== "brief" &&
+          (i.reason ?? "").startsWith("一镜到底入接缝")
+        ),
+    );
+    prevIntervals = prevIntervals.filter(
+      (i) =>
+        !(
+          i.endSec >= prevDuration - 0.05 &&
+          i.source !== "brief" &&
+          (i.reason ?? "").startsWith("一镜到底出接缝")
+        ),
+    );
+  }
+
+  const nextMeta: Meta = {
+    ...meta,
+    seamMode: args.mode,
+    seamSource: source,
+    seamReason:
+      args.reason?.trim().slice(0, 1000) ||
+      (source === "user"
+        ? `手动把这个接缝改成${label}。`
+        : `按原稿把这个接缝定为${label}。`),
+    oneTake: args.mode === "one-take" ? true : undefined,
+    ...(cut
+      ? {
+          cutType: cut.type,
+          cutLabel: cut.label,
+          cutReason: cut.reason,
+          cutDetail: cut.detail,
+          cutSource: cut.source,
+        }
+      : {}),
+    noCutIntervals: intervals,
+    splitScope: meta.splitScope
+      ? meta.splitScope.replace(/，[^，）]*）$/, `，${label}）`)
+      : meta.splitScope,
+  };
+  const openingBase =
+    stripCutStateNote(meta.openingState ?? "").replace(
+      /^(?:镜头切换承接|智能切镜)(?: · [^：]+)?：/,
+      "",
+    ) || stripCutStateNote(prevMeta.endingState ?? "");
+  if (openingBase) {
+    nextMeta.openingState = withSeamStateNote(openingBase, descriptor, "incoming");
+  }
+  const nextPrevMeta: Meta = {
+    ...prevMeta,
+    noCutIntervals: prevIntervals,
+    endingState: prevMeta.endingState
+      ? withSeamStateNote(prevMeta.endingState, descriptor, "outgoing")
+      : prevMeta.endingState,
+  };
+
+  const prevIncoming = await incomingSeamDescriptor(ctx, prev);
+  const nodeOutgoing = await outgoingSeamDescriptor(ctx, node);
+  const prevBody = rewriteSegmentBody(prev, nextPrevMeta, prevIncoming, descriptor);
+  const nodeBody = rewriteSegmentBody(node, nextMeta, descriptor, nodeOutgoing);
+
+  let disconnectedTailCount = 0;
+  if (args.mode === "shot-cut") {
+    for (const tailRef of linkedTailRefs(refs, prev.id)) {
+      await db.delete(schema.edges).where(eq(schema.edges.id, tailRef.edge.id));
+      disconnectedTailCount += 1;
+    }
+  }
+  await db
+    .update(schema.nodes)
+    .set({
+      body: prevBody,
+      meta: JSON.stringify(nextPrevMeta),
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.nodes.id, prev.id));
+  await db
+    .update(schema.nodes)
+    .set({
+      body: nodeBody,
+      meta: JSON.stringify(nextMeta),
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.nodes.id, node.id));
+  await touchCanvas(ctx, node.canvasId);
+  ctx.invalidateQueries();
+  return {
+    nodeId: node.id,
+    prevNodeId: prev.id,
+    seamMode: args.mode,
+    seamLabel: label,
+    cut,
+    disconnectedTailCount,
+    message:
+      args.mode === "one-take"
+        ? `这个接缝已改成一镜到底 · 尾帧承接：本段等上一段完成、自动取尾帧连图1再生成，两边提示词与无切镜区间已同步；其它接缝不变。`
+        : `这个接缝已改成${label}：本段不依赖上一段尾帧、按顺序直接排队，上一段失败也不阻塞本段${disconnectedTailCount > 0 ? `；已断开上一段尾帧连线（尾帧节点保留在画布上）` : ""}；其它接缝不变。`,
+  };
+}
+
 /** Prompt nodes linked into a node supply its generation brief, in link order. */
 function linkedPromptRefs(refs: IncomingRef[]): IncomingRef[] {
   return refs.filter((r) => r.node.kind === "prompt" && r.node.body.trim());
@@ -2476,6 +3891,15 @@ async function composePrompt(
       lines.push(
         `图${i + 1}（${name}）是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。`,
       );
+    } else if (
+      seam === "shot-cut" &&
+      prevSegment &&
+      parseMeta(r.node.meta).frameOf === prevSegment.node.id &&
+      (role === "尾帧" || r.edge.label === "首帧")
+    ) {
+      lines.push(
+        `图${i + 1}（${name}）是上一段尾帧，只作人物/场景锚点参考；本段入接缝是智能切镜，切到新镜头、新构图，不要与该图逐帧一致，也不要把它当首帧锁定。`,
+      );
     } else if (role === "首帧" || (role !== "尾帧" && r.edge.label === "首帧")) {
       lines.push(
         `图${i + 1}（${name}）是首帧，画面从这一帧开始，不切镜，不要把后面的状态提前带进来。`,
@@ -2490,73 +3914,103 @@ async function composePrompt(
       lines.push(`图${i + 1}（${name}）只锁${role.replace(/^锁/, "")}，不要把图${i + 1}里其余内容带进来。`);
     }
   });
-  // Smart-storyboard / one-take segments carry their seam line at the
-  // top of their own rewritten prompt; don't state it twice.
-  const bodyStatesSeam = node.body.trim().startsWith("承接方式：");
-  if (prevSegment && seam === "one-take" && !bodyStatesSeam) {
+  // Saved per-seam choice is authoritative: compose always states the
+  // incoming seam itself and strips the body's own incoming/internal
+  // lines below, so an edited-away or stale line can never contradict
+  // the saved seam, cut type, internal cuts or no-cut intervals. The
+  // The outgoing seam's preparation line is likewise injected from
+  // the next segment's saved choice below, so a stale body line can
+  // never contradict it either.
+  const cutInfo =
+    seam === "shot-cut" ? (cutInfoFromMeta(meta) ?? ordinaryCutInfo()) : null;
+  const outgoingDescriptor =
+    node.kind === "video" ? await outgoingSeamDescriptor(ctx, node) : null;
+  // 三层接缝前两层（景别锁定/速度恒定）按保存的逐接缝承接注入拼词：
+  // 一镜到底/首帧锁定入接缝得景别锁定+速度恒定开头半，被一镜到底接缝
+  // 承接的段得速度恒定结尾半（最后一段不得），智能切镜接缝不注入。
+  // 正文里已有的系统注入行下面会被剥离、这里重新注入；用户手写的
+  // 等价说法则不重复注入。
+  const incomingContinuous =
+    !!prevSegment && (seam === "one-take" || seam === "first-frame");
+  const openingContinuous =
+    node.kind === "video" &&
+    !prevSegment &&
+    (seamChoiceOfMeta(meta) === "one-take" ||
+      mediaRefs.some(
+        (r) => refRole(r) === "首帧" || r.edge.label === "首帧",
+      ));
+  const outgoingContinuous =
+    outgoingDescriptor?.mode === "one-take" ||
+    outgoingDescriptor?.mode === "first-frame";
+  const threeLayer =
+    node.kind === "video"
+      ? threeLayerSeamLines({
+          incomingContinuous,
+          openingContinuous,
+          outgoingContinuous,
+          userText: [
+            node.body,
+            ...linkedPromptRefs(refs).map((r) => r.node.body),
+            meta.openingState ?? "",
+            meta.endingState ?? "",
+          ].join("\n"),
+        })
+      : { head: [] as string[], tail: [] as string[] };
+  if (prevSegment && seam === "one-take") {
     const tailLinked = linkedTailRefs(refs, prevSegment.node.id).some(
       (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
     );
     lines.push(
       tailLinked
         ? `承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。紧接上一段「${prevSegment.node.title || "上一段"}」，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续；参考图顺序与分工、提示词骨架（风格、视角、声音、禁止项）本段照样重复。`
-        : `承接方式：一镜到底（等待上一段尾帧）。紧接上一段「${prevSegment.node.title || "上一段"}」，生成前会自动取上一段当前版的尾帧连作图1首帧，本段第一帧与该图完全一致，不切镜，镜头运动连续；尾帧还没连入前，不要把这一段理解成镜头切换承接。`,
+        : `承接方式：一镜到底（等待上一段尾帧）。紧接上一段「${prevSegment.node.title || "上一段"}」，生成前会自动取上一段当前版的尾帧连作图1首帧，本段第一帧与该图完全一致，不切镜，镜头运动连续；尾帧还没连入前，不要把这一段理解成智能切镜。`,
     );
-  } else if (prevSegment && seam === "first-frame" && !bodyStatesSeam) {
+  } else if (prevSegment && seam === "first-frame") {
     lines.push(
       `承接方式：首帧锁定。紧接上一段「${prevSegment.node.title || "上一段"}」，已指定首帧画面，本段不切镜，开头与首帧/上一段尾帧的状态一致，从那里继续。参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。`,
     );
-  } else if (prevSegment && seam === "shot-cut" && !bodyStatesSeam) {
+  } else if (prevSegment && seam === "shot-cut" && cutInfo) {
     lines.push(
-      `承接方式：镜头切换承接（默认，未指定首帧画面）。紧接上一段「${prevSegment.node.title || "上一段"}」的叙事，但本段切到一个新镜头、新构图继续，不要假装与上一段是同一连续画面，也不要复刻上一段最后一帧的构图。靠人物、场景视觉锚点、光线、风格和声音承接过去；参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。切点落在上一段动作的停顿处。`,
+      `${cutIncomingLine(cutInfo)}紧接上一段「${prevSegment.node.title || "上一段"}」的叙事，不要假装与上一段是同一连续画面；参考图顺序与分工与上一段完全相同，提示词骨架（风格、视角、声音、禁止项）本段照样重复。`,
     );
   }
-  // 景别锁定 rides along on every no-cut continuation (one-take or
-  // first-frame), even when the body already states its seam line —
-  // that is exactly the segment whose opening the model would otherwise
-  // pull back from. Only a brief that already carries a 景别锁定 (the
-  // user's own wording, or a one-take split segment's built-in line)
-  // suppresses the injected copy, so it is never stated twice.
-  // 速度恒定 rides in the same spot, in two independent halves: the
-  // opening half on the same no-cut continuation segments （开头保持与
-  // 上一段相同速度、不加速起步）, and the ending half on every segment
-  // a no-cut seam continues from （结尾不减速收束） — which includes
-  // the chain's first segment (no 景别锁定 there, nothing to lock to
-  // yet) and excludes the last segment, which may stop naturally.
-  // Each half is suppressed only by a brief that already states that
-  // half in similar words, so hand-written wording is never doubled
-  // and a brief covering one half still gets the other.
-  if (node.kind === "video") {
-    const briefText = [
-      node.body,
-      ...linkedPromptRefs(refs).map((r) => r.node.body),
-      meta.openingState ?? "",
-      meta.endingState ?? "",
-      meta.negative ?? "",
-    ].join("\n");
-    if (prevSegment && (seam === "one-take" || seam === "first-frame")) {
-      if (!briefText.includes("景别锁定")) lines.push(SHOT_SCALE_LOCK_LINE);
-      if (!speedOpeningAlreadyStated(briefText))
-        lines.push(SPEED_LOCK_OPENING_LINE);
-    }
-    if (
-      (await hasNoCutNextSegment(ctx, node)) &&
-      !speedEndingAlreadyStated(briefText)
-    ) {
-      lines.push(SPEED_LOCK_ENDING_LINE);
-    }
+  lines.push(...threeLayer.head);
+  const recordedInternalCuts =
+    node.kind === "video" ? meta.internalCuts : undefined;
+  const recordedIntervals =
+    node.kind === "video" ? meta.noCutIntervals : undefined;
+  const legacyWholeOneTake = node.kind === "video" && isLegacyWholeOneTake(meta);
+  if (
+    (recordedInternalCuts || recordedIntervals) &&
+    !legacyWholeOneTake
+  ) {
+    lines.push(
+      internalCutsLine(recordedInternalCuts ?? [], recordedIntervals ?? []),
+    );
   }
-  // The auto-written shot-cut opening note is stale once a first frame is
-  // specified; never let it contradict first-frame lock in the prompt.
+  const ownBodyText =
+    prevSegment ||
+    outgoingDescriptor ||
+    recordedInternalCuts ||
+    recordedIntervals ||
+    legacyWholeOneTake ||
+    incomingContinuous ||
+    openingContinuous ||
+    outgoingContinuous
+      ? stripCutConstraintLines(node.body)
+      : node.body.trim();
   const openingState =
     (seam === "first-frame" || seam === "one-take") &&
-    meta.openingState?.startsWith("镜头切换承接")
+    /^(镜头切换承接|智能切镜)/.test(meta.openingState ?? "")
       ? ""
-      : (meta.openingState ?? "").replace(/^镜头切换承接：/, "");
+      : (meta.openingState ?? "").replace(
+          /^(?:镜头切换承接|智能切镜)(?: · [^：]+)?：/,
+          "",
+        );
   if (openingState) {
     lines.push(
       seam === "shot-cut"
-        ? `上一段结尾与本段切入（镜头切换承接，保留锚点即可，不必与上一段最后一帧逐帧一致）：${openingState}`
+        ? `上一段结尾与本段切入（智能切镜 · ${cutInfo?.label ?? "普通镜头切换"}，保留锚点即可，不必与上一段最后一帧逐帧一致）：${openingState}`
         : seam === "one-take"
           ? `开头状态（与上一段结尾/尾帧完全一致，不切镜）：${openingState}`
           : seam === "first-frame"
@@ -2583,10 +4037,12 @@ async function composePrompt(
         `拆段范围：本段只生成${meta.splitScope}。完整原稿或提示词中超出本段范围的动作不要在本段提前演，也不要压缩进本段。`,
       );
     }
-    lines.push(`生成一段约${Math.min(meta.durationSec ?? 10, 10)}秒的视频。`);
-    if ((meta.durationSec ?? 10) > 10) {
+    lines.push(
+      `生成一段约${Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC)}秒的视频（单段最长约30秒，按这个时长完整生成，不要自行缩短）。`,
+    );
+    if ((meta.durationSec ?? 10) > SEGMENT_LIMIT_SEC) {
       lines.push(
-        `注意：原设定${meta.durationSec}秒超过单段约10秒的上限，本次只生成约10秒的一段，不要把全部内容压缩进这一段；其余部分应拆到下一段。`,
+        `注意：原设定${meta.durationSec}秒超过单段约30秒的上限，本次只生成约30秒的一段，不要把全部内容压缩进这一段；其余部分应拆到下一段。`,
       );
     }
   }
@@ -2608,17 +4064,20 @@ async function composePrompt(
     if (promptMeta.sound) lines.push(`声音：${promptMeta.sound}`);
     if (promptMeta.negative) lines.push(`不要：${promptMeta.negative}`);
   }
-  if (node.body.trim() && !seenBriefs.has(node.body.trim())) {
+  if (ownBodyText && !seenBriefs.has(ownBodyText)) {
     lines.push(
       promptRefs.length
-        ? `这一段自己的补充（与上面的提示词一起遵守）：\n${node.body.trim()}`
-        : node.body.trim(),
+        ? `这一段自己的补充（与上面的提示词一起遵守）：\n${ownBodyText}`
+        : ownBodyText,
     );
   }
   if (meta.dialogue) lines.push(`对白：${meta.dialogue}`);
   if (meta.sound) lines.push(`声音：${meta.sound}`);
   if (meta.negative) lines.push(`不要：${meta.negative}`);
   if (meta.endingState) lines.push(`结尾停在：${meta.endingState}`);
+  const outgoingLine = seamOutgoingLine(outgoingDescriptor);
+  if (outgoingLine) lines.push(outgoingLine);
+  lines.push(...threeLayer.tail);
   return lines.join("\n");
 }
 
@@ -2644,13 +4103,16 @@ async function builtInTextPrompt(ctx: Ctx, node: NodeRow): Promise<string> {
 // recorded with its reason and the queue moves on; it never stalls the
 // rest. Cancelling cancels every not-yet-started item; the segment
 // already generating cannot truly be cancelled, so the queue sits in
-// "cancelling" until it returns, then settles as cancelled. The one
-// exception is a 一镜到底 queue: before a later segment starts, the
-// previous segment's current-version tail frame is extracted and
-// linked in as 图1; if the previous segment failed (or has no result),
-// later segments settle as "waiting" （等待上一段） instead of starting
-// shot-cut, and 只重试失败段 re-queues failed + waiting together so a
-// successful retry automatically continues the tail-frame hand-off.
+// "cancelling" until it returns, then settles as cancelled. Execution
+// follows each seam separately (snapshotted on the queue item): before
+// a segment whose incoming seam is 一镜到底 starts, the previous
+// segment's current-version tail frame is extracted and linked in as
+// 图1; if the previous segment failed (or has no result), that segment
+// settles as "waiting" （等待上一段） instead of starting shot-cut,
+// while a later 智能切镜 segment still queues and runs — one failure
+// blocks only the one-take seams behind it. 只重试失败段 re-queues
+// failed + waiting together, re-deriving seam choices, so a successful
+// retry automatically continues the tail-frame hand-off.
 //
 // Every chain segment gets an item, including precheck-excluded and
 // default-skipped ones (status "skipped" + reason), so the panel can
@@ -2676,6 +4138,11 @@ const queueItemOut = z.object({
   ]),
   reason: z.string(),
   versionNumber: z.number().nullable(),
+  /** Incoming seam snapshot for this item (null on pre-per-seam queues). */
+  seamMode: z
+    .enum(["one-take", "shot-cut", "first-frame", "opening"])
+    .nullable(),
+  seamLabel: z.string().nullable(),
   updatedAt: z.string(),
 });
 
@@ -2696,7 +4163,7 @@ const queueOut = z.object({
   chainKey: z.string(),
   mode: z.enum(["missing", "all", "retry"]),
   status: z.enum(["running", "cancelling", "done", "cancelled"]),
-  /** 一镜到底 run: auto tail-frame hand-off between segments. */
+  /** Derived summary: at least one seam in this run is 一镜到底. */
   oneTake: z.boolean(),
   items: z.array(queueItemOut),
   counts: queueCountsOut,
@@ -2751,6 +4218,8 @@ async function toQueueOut(ctx: Ctx, queue: QueueRow): Promise<QueueOut> {
       status: item.status,
       reason: item.reason,
       versionNumber: item.versionNumber,
+      seamMode: item.seamMode,
+      seamLabel: item.seamLabel,
       updatedAt: item.updatedAt.toISOString(),
     })),
     counts: queueCounts(items),
@@ -2843,12 +4312,13 @@ function withQueueLock<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-// Over-10-second detection for the queue precheck. The panel has the
+// Over-30-second detection for the queue precheck. The panel has the
 // full scanner (client detectDurationWarning); the server re-checks the
 // same headline cases so a queue can never be talked into generating an
 // unsplit long brief segment by segment: duration setting, stated
-// durations (20秒 / 二十秒 / 1分钟), timed-beat ranges ending past 10s
-// (0-20秒 / 10-20秒) and beat stamps (0:15：). A split-scoped segment
+// durations (60秒 / 六十秒 / 1分钟), timed-beat ranges ending past 30s
+// (0-60秒 / 30-60秒) and beat stamps (0:45：). A brief stated at 30s or
+// under is fine whole. A split-scoped segment
 // keeps the full original text for context and is not re-flagged for
 // it; quoted dialogue and negated mentions （不要20秒） do not count.
 const QUEUE_CN_DIGITS: Record<string, number> = {
@@ -2883,8 +4353,8 @@ function queueOverlongReason(
   const meta = parseMeta(segment.meta);
   const formatSec = (n: number) =>
     Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
-  if ((meta.durationSec ?? 10) > 10) {
-    return `超过10秒未拆：时长设置是${formatSec(meta.durationSec ?? 0)}秒，一段一次只生成约10秒，先拆段或把时长改到10秒内`;
+  if ((meta.durationSec ?? 10) > SEGMENT_LIMIT_SEC) {
+    return `超过30秒未拆：时长设置是${formatSec(meta.durationSec ?? 0)}秒，一段一次最长生成约30秒，先拆段或把时长改到30秒内`;
   }
   if (meta.splitScope) return null;
   const texts: { label: string; text: string }[] = [
@@ -2898,7 +4368,7 @@ function queueOverlongReason(
   let worst = 0;
   let worstLabel = "";
   const consider = (sec: number, label: string) => {
-    if (sec > 10 && sec > worst) {
+    if (sec > SEGMENT_LIMIT_SEC && sec > worst) {
       worst = sec;
       worstLabel = label;
     }
@@ -2940,7 +4410,7 @@ function queueOverlongReason(
     }
   }
   return worst > 0
-    ? `超过10秒未拆：${worstLabel}写了约${formatSec(worst)}秒，一段一次只生成约10秒，先拆段（智能分镜或一键拆段）${purpose === "queue" ? "再排队" : "再生成"}`
+    ? `超过30秒未拆：${worstLabel}写了约${formatSec(worst)}秒，一段一次最长生成约30秒，先拆段（智能分镜或一键拆段）${purpose === "queue" ? "再排队" : "再生成"}`
     : null;
 }
 
@@ -2977,7 +4447,7 @@ function declaresFirstFrameLock(meta: Meta, body: string): boolean {
 // auto-edited. Rules are deliberately narrow （宁缺毋滥）: quoted dialogue
 // is masked out of prohibition searches, negated mentions （不要锁脸 /
 // 不是首帧锁定 / 不要出现字幕） do not count, a split-scoped segment's
-// full-original timeline is not re-judged, and the over-10-second
+// full-original timeline is not re-judged, and the over-30-second
 // warning already reported by queueOverlongReason is never repeated.
 
 interface PromptHealthWarning {
@@ -3050,6 +4520,8 @@ function promptHealthWarnings(args: {
   effective: EffectiveRefs;
   seam: SeamMode | null;
   prevSegment: NodeRow | null;
+  /** Outgoing 接上一段 segment, for last-internal-cut vs seam checks. */
+  nextSegment?: NodeRow | null;
   /** queueOverlongReason already reported this node — don't repeat it. */
   overlongReported: boolean;
 }): PromptHealthWarning[] {
@@ -3252,7 +4724,7 @@ function promptHealthWarnings(args: {
     });
   }
 
-  // ⑤ 分段时间轴合计/与段时长设置矛盾（超10秒已报过的不重复报）.
+  // ⑤ 分段时间轴合计/与段时长设置矛盾（超30秒已报过的不重复报）。
   if (isVideo && !meta.splitScope && !args.overlongReported) {
     const durationSec = meta.durationSec ?? 10;
     const formatSec = (n: number) =>
@@ -3271,7 +4743,7 @@ function promptHealthWarnings(args: {
       )) {
         const start = Number(m[1]);
         const end = Number(m[2]);
-        if (!(end > start) || end > 60) continue;
+        if (!(end > start) || end > 3600) continue;
         const key = `${start}-${end}`;
         if (!beats.has(key)) {
           beats.set(key, {
@@ -3305,21 +4777,21 @@ function promptHealthWarnings(args: {
       null,
     );
     const beatSum = beatList.reduce((sum, b) => sum + (b.end - b.start), 0);
-    if (maxBeat && maxBeat.end > 10) {
+    if (maxBeat && maxBeat.end > SEGMENT_LIMIT_SEC) {
       warnings.push({
-        code: "health-timeline-over-10s",
-        message: `体检：时间轴写到 ${formatSec(maxBeat.end)} 秒——${maxBeat.label}「${maxBeat.snippet}」，超过单段约10秒上限。拆段，或把时间轴改到10秒内。`,
+        code: "health-timeline-over-30s",
+        message: `体检：时间轴写到 ${formatSec(maxBeat.end)} 秒——${maxBeat.label}「${maxBeat.snippet}」，超过单段约30秒上限。拆段，或把时间轴改到30秒内。`,
       });
     } else if (maxBeat && maxBeat.end > durationSec + 0.5) {
       warnings.push({
         code: "health-timeline-duration-mismatch",
         message: `体检：时间轴和段时长对不上——${maxBeat.label}写到 ${formatSec(maxBeat.end)} 秒「${maxBeat.snippet}」，但这一段时长设置是 ${formatSec(durationSec)} 秒，后面的动作会被截掉或压缩。改时长设置，或把时间轴收进 ${formatSec(durationSec)} 秒内。`,
       });
-    } else if (beatList.length > 1 && beatSum > 10.5) {
+    } else if (beatList.length > 1 && beatSum > SEGMENT_LIMIT_SEC + 0.5) {
       const first = beatList[0];
       warnings.push({
-        code: "health-timeline-sum-over-10s",
-        message: `体检：分段时间轴合计约 ${formatSec(beatSum)} 秒，超过单段约10秒——${beatList.map((b) => `${formatSec(b.start)}-${formatSec(b.end)}秒`).join("、")}${first ? `（${first.label}「${first.snippet}」起）` : ""}。拆段，或压缩每段时间。`,
+        code: "health-timeline-sum-over-30s",
+        message: `体检：分段时间轴合计约 ${formatSec(beatSum)} 秒，超过单段约30秒——${beatList.map((b) => `${formatSec(b.start)}-${formatSec(b.end)}秒`).join("、")}${first ? `（${first.label}「${first.snippet}」起）` : ""}。拆段，或压缩每段时间。`,
       });
     } else {
       const totalHit = (() => {
@@ -3358,19 +4830,19 @@ function promptHealthWarnings(args: {
       (s) =>
         !(
           s.label === "开头状态" &&
-          s.text.trimStart().startsWith("镜头切换承接") &&
+          /^(镜头切换承接|智能切镜)/.test(s.text.trimStart()) &&
           seam !== "shot-cut"
         ),
     );
     const shotCutHit = healthFind(
       shotSources,
-      /(镜头切换承接|镜头切换|切到新镜头|切新镜头|新镜头构图|切到新构图)/,
+      /(镜头切换承接|镜头切换(?!到)|切到新镜头|切新镜头|新镜头构图|切到新构图)/,
       { maskQuotes: true, negationGuard: true },
     );
     if (firstFrameHit && shotCutHit) {
       warnings.push({
         code: "health-seam-conflict",
-        message: `体检：承接方式自相矛盾——${firstFrameHit.label}写「${firstFrameHit.snippet}」（首帧锁定、不切镜），${shotCutHit.label}又写「${shotCutHit.snippet}」（镜头切换）。两种承接只能选一种，删掉不要的那处。`,
+        message: `体检：承接方式自相矛盾——${firstFrameHit.label}写「${firstFrameHit.snippet}」（首帧锁定、不切镜），${shotCutHit.label}又写「${shotCutHit.snippet}」（智能切镜）。两种承接只能选一种，删掉不要的那处。`,
       });
     } else if (
       shotCutHit &&
@@ -3378,12 +4850,259 @@ function promptHealthWarnings(args: {
     ) {
       warnings.push({
         code: "health-seam-conflict",
-        message: `体检：承接方式自相矛盾——${shotCutHit.label}写「${shotCutHit.snippet}」（镜头切换），但这一段实际是${seam === "one-take" ? "一镜到底（图1上一段尾帧、不切镜）" : "首帧锁定（已连首帧/尾帧图、不切镜）"}。删掉镜头切换的写法，或断开首帧图改走镜头切换。`,
+        message: `体检：承接方式自相矛盾——${shotCutHit.label}写「${shotCutHit.snippet}」（智能切镜），但这一段实际是${seam === "one-take" ? "一镜到底（图1上一段尾帧、不切镜）" : "首帧锁定（已连首帧/尾帧图、不切镜）"}。删掉智能切镜的写法，或把这个接缝改成智能切镜。`,
       });
     }
   }
 
-  // ⑦ 无字幕 vs 要求显示字幕.
+  // ⑦ 切镜要求自相矛盾 / 已保存切镜类型与首尾状态对不上.
+  if (isVideo) {
+    const cutScan = scanCutDirectives(
+      sources
+        .filter((s) => s.kind === "brief" || s.kind === "negative")
+        .map((s) => ({ label: s.label, text: s.text })),
+    );
+    for (const c of cutScan.contradictions) {
+      // Segment-internal contradictions get their own wording in ⑩.
+      if (c.specific.internal) continue;
+      warnings.push({
+        code: "health-cut-conflict",
+        message: `体检：切镜要求自相矛盾——${c.hard.label}写「${c.hard.snippet}」（硬切），${c.specific.label}又写「${c.specific.snippet}」（${CUT_TYPE_LABEL[c.specific.type]}）。同一处接缝只能选一种，删掉不要的那处；智能分镜规划时会优先按硬切处理。`,
+      });
+    }
+    if (
+      seam === "shot-cut" && cutScan.actionHits.length > 0
+    ) {
+      const hit = cutScan.actionHits[0];
+      if (hit) {
+        warnings.push({
+          code: "health-cut-action-in-smart",
+          message: `体检：${hit.label}写「${hit.snippet}」（动作衔接），但这一段入接缝是智能切镜。动作衔接靠上一段尾帧继续未完成动作，是一镜到底的接法；要连续动作把这个接缝改成一镜到底尾帧承接，或删掉动作衔接的写法。`,
+        });
+      }
+    }
+    const savedCut = cutInfoFromMeta(meta);
+    if (seam === "shot-cut" && savedCut && prevSegment) {
+      const prevMeta = parseMeta(prevSegment.meta);
+      const incomingText = `${meta.openingState ?? ""}\n${node.body.slice(0, 260)}`;
+      const prevEndingText = `${prevMeta.endingState ?? ""}\n${prevSegment.body.slice(-360)}`;
+      const different = scanCutDirectives([
+        { label: "本段开头", text: incomingText },
+        { label: "上一段结尾", text: prevEndingText },
+      ]).directives.find((d) => d.type !== savedCut.type);
+      if (different) {
+        warnings.push({
+          code: "health-cut-state-mismatch",
+          message: `体检：切镜类型与首尾状态对不上——这一段保存的切镜类型是「${savedCut.label}」，但${different.label}写「${different.snippet}」（${CUT_TYPE_LABEL[different.type]}）。生成拼词会按保存的「${savedCut.label}」写，改正文/首尾状态，或重新智能分镜在预览里改切镜类型。`,
+        });
+      } else if (savedCut.type !== "hard") {
+        const cue =
+          savedCut.type === "similar"
+            ? /(呼应|相似|轮廓|构图|主色|色彩|颜色|剪影|圆形|方形|同色)/
+            : savedCut.type === "gaze"
+              ? /(视线|目光|眼神|看向|望向|落点)/
+              : savedCut.type === "whip"
+                ? /(甩镜|运动模糊|动态模糊|拖影)/
+                : /(遮挡|占满画面|遮满|移开露出|完全遮挡)/;
+        const stateText = `${prevMeta.endingState ?? ""}\n${meta.openingState ?? ""}`;
+        if (!cue.test(stateText)) {
+          warnings.push({
+            code: "health-cut-state-mismatch",
+            message: `体检：切镜类型与首尾状态对不上——这一段保存的是「${savedCut.label}」，但上一段结尾状态「${(prevMeta.endingState ?? "（空）").slice(0, 60)}」和本段开头状态「${(meta.openingState ?? "（空）").slice(0, 60)}」都没有写出这种切法需要的首尾状态。把切点两边的画面状态补进结尾/开头状态，或重新智能分镜改切镜类型。`,
+          });
+        } else if (savedCut.type === "whip") {
+          const directionOf = (text: string) =>
+            text.match(/(向左|往左|左甩|向右|往右|右甩|向上|往上|上甩|向下|往下|下甩)/)?.[1] ?? null;
+          const prevDirection = directionOf(prevEndingText);
+          const incomingDirection = directionOf(incomingText);
+          const opposite: Record<string, string[]> = {
+            向左: ["向右", "往右", "右甩"],
+            往左: ["向右", "往右", "右甩"],
+            左甩: ["向右", "往右", "右甩"],
+            向右: ["向左", "往左", "左甩"],
+            往右: ["向左", "往左", "左甩"],
+            右甩: ["向左", "往左", "左甩"],
+            向上: ["向下", "往下", "下甩"],
+            往上: ["向下", "往下", "下甩"],
+            上甩: ["向下", "往下", "下甩"],
+            向下: ["向上", "往上", "上甩"],
+            往下: ["向上", "往上", "上甩"],
+            下甩: ["向上", "往上", "上甩"],
+          };
+          if (
+            prevDirection &&
+            incomingDirection &&
+            opposite[prevDirection]?.includes(incomingDirection)
+          ) {
+            warnings.push({
+              code: "health-cut-state-mismatch",
+              message: `体检：甩镜方向对不上——上一段结尾写「${prevDirection}」，本段开头写「${incomingDirection}」。甩镜转场两边要同方向、同速度，改成一致再生成。`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // ⑩ 段内切镜： vs 一镜到底 / 硬切与具体转场矛盾 / 切镜过多 /
+  // 段内末镜与接缝切法配合 / 保存清单与正文不一致. Local rules over
+  // the saved meta.internalCuts list plus the same directive scan;
+  // injected 段内切镜： lines are masked out of the scan so a recorded
+  // list never counts as the user writing a new instruction.
+  if (isVideo) {
+    const savedInternal = meta.internalCuts;
+    const internalScan = scanCutDirectives(
+      sources
+        .filter((s) => s.kind === "brief" || s.kind === "negative")
+        .map((s) => ({ label: s.label, text: s.text })),
+    );
+    const savedIntervals = normalizeNoCutIntervals(
+      meta.noCutIntervals ?? [],
+      Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC),
+    );
+    const legacyWholeOneTake = isLegacyWholeOneTake(meta);
+    const effectiveInternal = effectiveInternalCuts(
+      savedInternal ?? [],
+      savedIntervals,
+    );
+    const violating = violatingInternalCuts(savedInternal ?? [], savedIntervals);
+    if (violating.length > 0) {
+      warnings.push({
+        code: "health-internal-cut-in-no-cut-interval",
+        message: `体检：段内切镜落在无切镜区间内——${violating
+          .map(
+            ({ cut, interval }) =>
+              `约${fmtSec(cut.atSec)}秒${cut.label}在${noCutIntervalLabel(interval)}内`,
+          )
+          .join("、")}。区间内一镜到底、不切镜，这几次切镜约束不注入、生成按连续镜头走；把切镜移到区间外，或缩短/删除无切镜区间。只警告，不拦截。`,
+      });
+    }
+    if (
+      legacyWholeOneTake &&
+      ((savedInternal?.length ?? 0) > 0 ||
+        internalScan.internalMentions.length > 0 ||
+        internalScan.internalTypes.length > 0 ||
+        internalScan.internalActionHits.length > 0)
+    ) {
+      const savedText =
+        savedInternal && savedInternal.length > 0
+          ? `保存的段内切镜清单有${savedInternal.length}次（${savedInternal.map((c) => `约${fmtSec(c.atSec)}秒${c.label}`).join("、")}）`
+          : null;
+      const mention =
+        internalScan.internalMentions[0] ??
+        internalScan.internalActionHits[0] ??
+        internalScan.directives.find((d) => d.internal);
+      warnings.push({
+        code: "health-internal-cut-one-take",
+        message: `体检：段内切镜与一镜到底矛盾——这一段是旧整段一镜到底标记（全程不切镜、尾帧承接），但${savedText ?? (mention ? `${mention.label}写了「${mention.snippet}」` : "原稿写了段内切镜")}。段内切镜约束不会注入、生成按无切镜连续镜头走，清单只留痕；想真的切镜把入接缝改成智能切镜并给一镜到底部分标无切镜区间，或删掉段内切镜写法。`,
+      });
+    }
+    // Boundary intervals for one-take seams on either side.
+    const internalDurationSec = Math.min(
+      meta.durationSec ?? 10,
+      SEGMENT_LIMIT_SEC,
+    );
+    const nextMetaForSeam = args.nextSegment
+      ? parseMeta(args.nextSegment.meta)
+      : null;
+    const outgoingSeam = nextMetaForSeam
+      ? seamChoiceOfMeta(nextMetaForSeam)
+      : null;
+    if (
+      seam === "one-take" &&
+      !legacyWholeOneTake &&
+      !savedIntervals.some((i) => i.startSec <= 0.05)
+    ) {
+      warnings.push({
+        code: "health-no-cut-interval-missing-opening",
+        message:
+          "体检：入接缝是一镜到底，但本段没有从0秒开始的无切镜区间——开头应与上一段尾帧连续、不切镜。补一个从0秒开始的无切镜区间，或把这个接缝改成智能切镜；只警告，不拦截。",
+      });
+    }
+    if (
+      outgoingSeam === "one-take" &&
+      !legacyWholeOneTake &&
+      !savedIntervals.some((i) => i.endSec >= internalDurationSec - 0.05)
+    ) {
+      warnings.push({
+        code: "health-no-cut-interval-missing-tail",
+        message: `体检：出接缝是一镜到底，但本段没有覆盖到段尾的无切镜区间——结尾应保持连续镜头到尾帧（如后10秒无切镜）。补一个到${fmtSec(internalDurationSec)}秒的无切镜区间，或把这个接缝改成智能切镜；只警告，不拦截。`,
+      });
+    }
+    for (const c of internalScan.contradictions) {
+      if (!c.specific.internal) continue;
+      warnings.push({
+        code: "health-internal-cut-conflict",
+        message: `体检：段内切镜要求自相矛盾——${c.hard.label}写「${c.hard.snippet}」（硬切），${c.specific.label}又写「${c.specific.snippet}」（${CUT_TYPE_LABEL[c.specific.type]}）。同一处段内切镜只能选一种，删掉不要的那处；智能分镜规划时会优先按硬切处理、不注入转场约束。`,
+      });
+    }
+    const statedCount = internalScan.internalMentions.reduce(
+      (max, m) => Math.max(max, m.count ?? 0),
+      0,
+    );
+    const internalCount = Math.max(
+      savedInternal ? effectiveInternal.length : 0,
+      statedCount,
+    );
+    if (internalCutsTooDense(internalDurationSec, internalCount)) {
+      warnings.push({
+        code: "health-internal-cut-too-many",
+        message: `体检：段内切镜${internalCount}次，太密——约${fmtSec(internalDurationSec)}秒里平均每镜约${(internalDurationSec / (internalCount + 1)).toFixed(1)}秒（不足约2.5秒），动作和台词容易被挤占，模型还可能漏切或合并镜头。建议考虑拆段，或减少段内切镜；只提醒，不拦生成。`,
+      });
+    }
+    if (savedInternal?.some((c) => c.type === "action" && c.source === "model")) {
+      warnings.push({
+        code: "health-internal-cut-action-auto",
+        message:
+          "体检：段内切镜清单里有模型自动选的「动作衔接」——动作衔接段内只能按原稿标注或由你改定，模型不应自动选。重新智能分镜，或在预览里把这一处改成普通镜头切换。",
+      });
+    }
+    // Saved list/intervals vs the body's own internal-cut line.
+    const bodyInternalLine = node.body
+      .split("\n")
+      .find((line) => /^\s*段内切镜：/.test(line));
+    if ((savedInternal || meta.noCutIntervals) && bodyInternalLine && !legacyWholeOneTake) {
+      const expected = internalCutsLine(savedInternal ?? [], savedIntervals);
+      if (bodyInternalLine.trim() !== expected) {
+        warnings.push({
+          code: "health-internal-cut-mismatch",
+          message: `体检：段内切镜清单与正文不一致——保存的是「${internalCutsSummary(savedInternal ?? [], savedIntervals)}」，正文里写的是「${bodyInternalLine.trim().slice(0, 80)}」。生成拼词会按保存的清单与无切镜区间写；改正文那一行，或重新智能分镜在预览里改。`,
+        });
+      }
+    }
+    // Last effective internal cut vs the outgoing smart seam's staging.
+    const outgoingCut =
+      outgoingSeam === "shot-cut" && nextMetaForSeam
+        ? cutInfoFromMeta(nextMetaForSeam)
+        : null;
+    if (
+      savedInternal &&
+      effectiveInternal.length > 0 &&
+      outgoingCut &&
+      outgoingCut.type !== "hard"
+    ) {
+      for (const message of internalCutWarningsForSegment({
+        segmentIndex: 0,
+        durationSec: internalDurationSec,
+        cuts: savedInternal,
+        mode: "smart",
+        outgoingCut,
+        endingState: meta.endingState ?? "",
+        prompt: node.body,
+        noCutIntervals: savedIntervals,
+        incomingSeamMode: seam,
+        outgoingSeamMode: "shot-cut",
+      })) {
+        if (!message.includes("落空")) continue;
+        warnings.push({
+          code: "health-internal-cut-seam-mismatch",
+          message: `体检：${message.replace(/^第1段/, "这一段")}`,
+        });
+      }
+    }
+  }
+
+  // ⑧ 无字幕 vs 要求显示字幕.
   const subtitleSources = sources.filter(
     (s) =>
       s.kind === "negative" ||
@@ -3408,7 +5127,7 @@ function promptHealthWarnings(args: {
     });
   }
 
-  // ⑧ 正文说图N锁某职责，实际图N是别的职责（能可靠判断才报）.
+  // ⑨ 正文说图N锁某职责，实际图N是别的职责（能可靠判断才报）.
   const roleConflictSeen = new Set<string>();
   for (const s of briefSources) {
     const masked = healthMaskQuoted(s.text);
@@ -3468,6 +5187,7 @@ interface QueuePrecheckEntry {
   segment: NodeRow;
   position: number;
   prevSegment: NodeRow | null;
+  nextSegment?: NodeRow | null;
 }
 
 interface QueuePrecheckResult {
@@ -3482,21 +5202,27 @@ interface QueuePrecheckResult {
   notes: string[];
   /** 提示词体检 warnings (local rules): shown, never blocking. */
   healthWarnings: string[];
+  /** Incoming seam this segment will run with (per-seam continuation). */
+  seamMode: SeamMode | "opening";
+  seamLabel: string;
+  cutType: CutType | null;
+  seamSource: CutSource | null;
 }
 
 /**
  * Precheck one segment for queueing. Blockers exclude the segment from
  * the run (recorded as skipped with the reason) instead of surfacing
- * one by one mid-queue: empty brief, reversed prompt link, over-10s
+ * one by one mid-queue: empty brief, reversed prompt link, over-30s
  * unsplit, a linked reference without a picture, a declared
  * first-frame lock with no tail-frame picture to lock to, already
  * generating standalone, or already holding a place in another queue.
  * In default mode a segment that already has a result is skipped, not
  * blocked — its blockers do not matter because it will not run.
- * In a 一镜到底 run a missing tail frame is not a blocker (it is taken
- * automatically from the previous segment's current version right
- * before this segment starts); the blocker is a previous segment that
- * will not generate and has no result to take a frame from.
+ * For a 一镜到底 incoming seam a missing tail frame is not a blocker
+ * (it is taken automatically from the previous segment's current
+ * version right before this segment starts); the blocker is a previous
+ * segment that will not generate and has no result to take a frame
+ * from. A 智能切镜 seam never waits for a tail frame.
  */
 async function precheckQueueSegment(
   ctx: Ctx,
@@ -3505,6 +5231,7 @@ async function precheckQueueSegment(
     includeCompleted: boolean;
     prevWillQueue: boolean;
     excludeItemId?: number;
+    /** Legacy whole-chain override from old callers; omit = per-seam. */
     oneTake?: boolean;
     /** Previous segment was precheck-blocked and has no result. */
     prevBlockedNoResult?: boolean;
@@ -3517,6 +5244,27 @@ async function precheckQueueSegment(
   const versions = await versionsOf(ctx, segment.id);
   const currentVersionNumber =
     versions.find((v) => v.id === segment.currentVersionId)?.versionNumber ?? null;
+  // 提示词体检 (local rules, zero model calls) rides along on every
+  // precheck result — queued, skipped or blocked — as warnings only;
+  // it never changes the disposition. The seam is this segment's own
+  // incoming seam (per-seam continuation); only a legacy caller that
+  // still passes the old whole-chain oneTake flag overrides it.
+  const refs = await incomingRefs(ctx, segment.id);
+  const linkedPrompts = refs.filter((r) => r.node.kind === "prompt").map((r) => r.node);
+  const effective = await effectiveRefs(ctx, segment.id, refs);
+  const overlong = queueOverlongReason(segment, linkedPrompts);
+  const seam: SeamMode | "opening" =
+    !prevSegment && position <= 1
+      ? "opening"
+      : opts.oneTake != null
+      ? opts.oneTake
+        ? "one-take"
+        : effective.refs.some(isFirstFrameRef) &&
+            seamChoiceOfMeta(meta) !== "shot-cut"
+          ? "first-frame"
+          : "shot-cut"
+      : (seamModeOf(segment, [...refs, ...effective.refs]) ?? "shot-cut");
+  const healthSeam: SeamMode | null = seam === "opening" ? null : seam;
   const base = {
     nodeId: segment.id,
     title: segment.title || "未命名视频段",
@@ -3524,32 +5272,21 @@ async function precheckQueueSegment(
     hasResult,
     currentVersionNumber,
     nodeStatus: segment.status,
+    seamMode: seam,
+    seamLabel: seamLabelForMeta(meta, seam),
+    cutType:
+      seam === "shot-cut"
+        ? (cutInfoFromMeta(meta) ?? ordinaryCutInfo()).type
+        : null,
+    seamSource: meta.seamSource ?? null,
   };
-
-  // 提示词体检 (local rules, zero model calls) rides along on every
-  // precheck result — queued, skipped or blocked — as warnings only;
-  // it never changes the disposition. The seam follows the queue's
-  // one-take switch when one is given, since starting the queue writes
-  // that marking onto the chain.
-  const refs = await incomingRefs(ctx, segment.id);
-  const linkedPrompts = refs.filter((r) => r.node.kind === "prompt").map((r) => r.node);
-  const effective = await effectiveRefs(ctx, segment.id, refs);
-  const overlong = queueOverlongReason(segment, linkedPrompts);
-  const healthSeam: SeamMode | null = !prevSegment
-    ? null
-    : opts.oneTake != null
-      ? opts.oneTake
-        ? "one-take"
-        : effective.refs.some(isFirstFrameRef)
-          ? "first-frame"
-          : "shot-cut"
-      : seamModeOf(segment, [...refs, ...effective.refs]);
   const healthWarnings = promptHealthWarnings({
     node: segment,
     linkedPrompts,
     effective,
     seam: healthSeam,
     prevSegment,
+    nextSegment: entry.nextSegment ?? null,
     overlongReported: overlong != null,
   }).map((w) => w.message);
 
@@ -3637,7 +5374,7 @@ async function precheckQueueSegment(
     }
     reasons.push(
       isFirstFrameRef(r)
-        ? opts.oneTake
+        ? seam === "one-take"
           ? `首帧参考图「${r.node.title || "参考图"}」还没有图：一镜到底启动前会自动取上一段尾帧作图1，但这张空参考图还连着会占图号、让编号对不上；先删掉它的连线（或给它上传图片）再排队`
           : `首帧参考图「${r.node.title || "参考图"}」还没有图：先去上一段取尾帧（或给这张参考图上传图片）再排队，这一段的首帧锁定没有图可锁`
         : `连入的参考图「${r.node.title || "参考图"}」（${role}）还没有图，先给它上传图片再排队，不然生成时带不上`,
@@ -3656,26 +5393,26 @@ async function precheckQueueSegment(
   const frameWithImage = frameRefs.some(
     (r) => !!r.node.blobKey && !!r.node.contentType?.startsWith("image/"),
   );
-  if (opts.oneTake && position > 1) {
+  if (seam === "one-take" && position > 1) {
     if (!prevSegment) {
       reasons.push(
-        "等待上一段：一镜到底需要上一段的尾帧作首帧，但上一段节点已删除或不在画布上，本段已排除；恢复上一段或取消一镜到底后再排队",
+        "等待上一段：一镜到底需要上一段的尾帧作首帧，但上一段节点已删除或不在画布上，本段已排除；恢复上一段，或把这个接缝改成智能切镜后再排队",
       );
     } else if (opts.prevBlockedNoResult) {
       reasons.push(
-        `等待上一段：上一段「${prevSegment.title || "上一段"}」预检未通过被排除、还没有生成结果，一镜到底没有尾帧可取，本段已排除、不会按镜头切换偷偷生成；修好上一段后整链重新排队`,
+        `等待上一段：上一段「${prevSegment.title || "上一段"}」预检未通过被排除、还没有生成结果，一镜到底没有尾帧可取，本段已排除、不会按智能切镜偷偷生成；修好上一段后重新排队这一段`,
       );
     } else if (opts.prevWillQueue) {
       notes.push(
-        "一镜到底：上一段生成完成后，自动取它当前版的尾帧建参考图、连到本段作图1首帧，再启动本段；现在没有尾帧不用先取，上一段失败时本段会停在「等待上一段」不启动",
+        "入接缝一镜到底：上一段生成完成后，自动取它当前版的尾帧建参考图、连到本段作图1首帧，再启动本段；现在没有尾帧不用先取，上一段失败时本段会停在「等待上一段」不启动（后面的智能切镜段不受影响）",
       );
     } else {
       const prevHasResult =
         !!prevSegment.blobKey && !!prevSegment.contentType?.startsWith("video/");
       notes.push(
         prevHasResult
-          ? "一镜到底：启动本段前自动取上一段当前版的尾帧连作图1首帧（已有尾帧若来自旧版，会按当前版更新；其余参考图顺延编号）"
-          : "一镜到底：等待上一段生成结果，好了自动取尾帧连作图1首帧再启动本段；上一段没结果前本段不启动",
+          ? "入接缝一镜到底：启动本段前自动取上一段当前版的尾帧连作图1首帧（已有尾帧若来自旧版，会按当前版更新；其余参考图顺延编号）"
+          : "入接缝一镜到底：等待上一段生成结果，好了自动取尾帧连作图1首帧再启动本段；上一段没结果前本段不启动",
       );
     }
   } else if (position > 1 && prevSegment) {
@@ -3699,23 +5436,31 @@ async function precheckQueueSegment(
         );
       })
       .at(-1);
-    if (declaredLock && !frameWithImage && frameRefs.length === 0) {
+    if (
+      declaredLock &&
+      seamChoiceOfMeta(meta) !== "shot-cut" &&
+      !frameWithImage &&
+      frameRefs.length === 0
+    ) {
       reasons.push(
         unlinkedTail
           ? `这一段写明首帧锁定，上一段的尾帧「${unlinkedTail.title || "尾帧"}」已经取好但还没连到本段：先把尾帧连过来作首帧再排队`
-          : `这一段写明首帧锁定，但还没有上一段的尾帧参考图：先去上一段「${prevSegment.title || "上一段"}」取尾帧并连到本段作首帧，或把承接改成镜头切换，再排队。队列不会假装能自动承接尾帧`,
+          : `这一段写明首帧锁定，但还没有上一段的尾帧参考图：先去上一段「${prevSegment.title || "上一段"}」取尾帧并连到本段作首帧，或把这个接缝改成智能切镜，再排队。队列不会假装能自动承接尾帧`,
       );
     } else if (frameWithImage) {
       notes.push(
-        opts.prevWillQueue
-          ? "首帧/尾帧参考图已有图，按首帧锁定生成；注意首帧图是现有的参考图，本轮上一段生成新版后不会自动换成新尾帧，要用新尾帧需重新取帧后再排这一段"
-          : "首帧/尾帧参考图已有图，按首帧锁定、不切镜生成",
+        seam === "shot-cut"
+          ? `入接缝智能切镜 · ${(cutInfoFromMeta(meta) ?? ordinaryCutInfo()).label}：已连的上一段尾帧只作人物/场景锚点参考，不作首帧锁定，本段切到新镜头、新构图，不等上一段尾帧`
+          : opts.prevWillQueue
+            ? "首帧/尾帧参考图已有图，按首帧锁定生成；注意首帧图是现有的参考图，本轮上一段生成新版后不会自动换成新尾帧，要用新尾帧需重新取帧后再排这一段"
+            : "首帧/尾帧参考图已有图，按首帧锁定、不切镜生成",
       );
     } else if (frameRefs.length === 0) {
+      const cut = cutInfoFromMeta(meta) ?? ordinaryCutInfo();
       notes.push(
         unlinkedTail
-          ? `没指定首帧，默认镜头切换承接；已有的上一段尾帧「${unlinkedTail.title || "尾帧"}」还没连入本段，想首帧锁定先把尾帧连过来`
-          : "没指定首帧，默认镜头切换承接（切新镜头，靠锚点、光线、风格和声音承接）",
+          ? `入接缝智能切镜 · ${cut.label}，不依赖尾帧、按顺序直接排队；已有的上一段尾帧「${unlinkedTail.title || "尾帧"}」还没连入本段，想首帧锁定先把尾帧连过来`
+          : `入接缝智能切镜 · ${cut.label}，不依赖尾帧、按顺序直接排队，上一段失败也不阻塞本段（切新镜头，靠锚点、光线、风格和声音承接${cut.type === "hard" ? "" : "，切点两边按该切镜类型的首尾状态对齐"}）`,
       );
     }
   }
@@ -3733,7 +5478,8 @@ async function precheckQueueEntries(
   ctx: Ctx,
   entries: QueuePrecheckEntry[],
   includeCompleted: boolean,
-  oneTake = false,
+  /** Legacy whole-chain override; omit for per-seam derivation. */
+  oneTake?: boolean,
 ): Promise<QueuePrecheckResult[]> {
   const results: QueuePrecheckResult[] = [];
   let prev: { entry: QueuePrecheckEntry; result: QueuePrecheckResult } | null =
@@ -3762,6 +5508,7 @@ function chainEntries(segments: NodeRow[]): QueuePrecheckEntry[] {
     segment,
     position: i + 1,
     prevSegment: i > 0 ? (segments[i - 1] ?? null) : null,
+    nextSegment: segments[i + 1] ?? null,
   }));
 }
 
@@ -3777,7 +5524,7 @@ function chainEntries(segments: NodeRow[]): QueuePrecheckEntry[] {
 async function backgroundGenerationPayload(
   ctx: Ctx,
   node: NodeRow,
-  opts?: { queuePosition: number; queueTotal: number; oneTake?: boolean },
+  opts?: { queuePosition: number; queueTotal: number; seamMode?: SeamMode | "opening" },
 ): Promise<{
   prompt: string;
   mediaRefs: IncomingRef[];
@@ -3806,7 +5553,12 @@ async function backgroundGenerationPayload(
       parseMeta(r.node.meta).frameOf === prevSegment.node.id &&
       (role === "尾帧" || r.edge.label === "首帧")
         ? "是上一段的尾帧（一镜到底），本段第一帧与该图完全一致，不切镜，镜头运动连续"
-        : role === "尾帧"
+        : seam === "shot-cut" &&
+            prevSegment &&
+            parseMeta(r.node.meta).frameOf === prevSegment.node.id &&
+            (role === "尾帧" || r.edge.label === "首帧")
+          ? "是上一段的尾帧，只作人物/场景锚点参考；本段入接缝是智能切镜，切到新镜头、新构图，不要与该图逐帧一致"
+          : role === "尾帧"
           ? "是上一段的尾帧，本段以它为首帧、不切镜接续"
         : role === "首帧" || r.edge.label === "首帧"
           ? "是首帧，画面从这一帧开始、不切镜"
@@ -3817,10 +5569,15 @@ async function backgroundGenerationPayload(
   });
   const isVideo = node.kind === "video";
   const message = [
-    `为「图片视频无限画布」空间（slug: ${ctx.slug}）的节点 #${node.id}「${node.title || (isVideo ? "视频段" : "图片")}」生成${isVideo ? `一段约${Math.min(meta.durationSec ?? 10, 10)}秒的视频` : "一张图片"}。`,
+    `为「图片视频无限画布」空间（slug: ${ctx.slug}）的节点 #${node.id}「${node.title || (isVideo ? "视频段" : "图片")}」生成${isVideo ? `一段约${Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC)}秒的视频` : "一张图片"}。`,
+    ...(isVideo
+      ? [
+          `目标时长约${Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC)}秒，这是节点上如实设定的时长（单段上限约30秒）：把这个时长传给视频生成工具、按它完整生成，不要自行缩短到约10秒；如果生成服务实际只能返回更短的视频，就如实回传实际生成的文件，不要把短视频说成已生成设定时长——节点会按实际文件时长显示。`,
+        ]
+      : []),
     ...(opts
       ? [
-          `这是批量生成队列中的第${opts.queuePosition}/${opts.queueTotal}段${opts.oneTake ? "（一镜到底整链：段与段之间自动用上一段尾帧承接）" : ""}：只生成这一段，完成后按下面方式回传，队列会自动${opts.oneTake ? "取本段尾帧连到下一段作首帧、再" : ""}启动下一段，不要自己生成其他段，也不要自己取帧或改连线。`,
+          `这是批量生成队列中的第${opts.queuePosition}/${opts.queueTotal}段（本段入接缝：${seamLabelForMeta(meta, opts.seamMode ?? seam ?? "opening")}；承接方式逐接缝独立，下一段按它自己的接缝启动）：只生成这一段，完成后按下面方式回传，队列会按下一段的接缝承接方式启动它（需要尾帧时队列自动取，不要自己取帧），不要自己生成其他段，也不要自己改连线。`,
         ]
       : []),
     "",
@@ -3832,34 +5589,22 @@ async function backgroundGenerationPayload(
       : []),
     ...(seam === "one-take"
       ? [
-          "注意承接方式：一镜到底。图1是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续，不要切到新构图。",
-          SHOT_SCALE_LOCK_LINE,
-          SPEED_LOCK_OPENING_LINE,
+          "注意承接方式：一镜到底。图1是上一段的尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续，人物位置、朝向、距镜头距离、镜头高度和道具状态都从尾帧那一刻继续，不要切到新构图。提示词里的景别锁定与速度恒定句原样执行：全程同一景别/焦段/机位高度，开头不拉远、不从静止加速起步，结尾不减速收束。",
           "",
         ]
       : seam === "shot-cut"
         ? [
-            "注意承接方式：这一段没有指定首帧画面，默认镜头切换承接——切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不要把它生成成与上一段同一连续画面。",
+            `注意承接方式：本段入接缝是智能切镜 · ${(cutInfoFromMeta(meta) ?? ordinaryCutInfo()).label}——切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不要把它生成成与上一段同一连续画面；已连的上一段尾帧只作锚点参考、不作首帧锁定；提示词里的切镜首尾约束原样执行。`,
             "",
           ]
         : seam === "first-frame"
         ? [
-            "注意承接方式：这一段已指定首帧/上一段尾帧，首帧锁定、不切镜，开头与那一帧状态一致。",
-            SHOT_SCALE_LOCK_LINE,
-            SPEED_LOCK_OPENING_LINE,
+            "注意承接方式：这一段已指定首帧/上一段尾帧，首帧锁定、不切镜，开头与那一帧状态一致。提示词里的景别锁定与速度恒定句原样执行：全程同一景别/焦段/机位高度，开头不拉远、不从静止加速起步。",
             "",
           ]
         : []),
-    // Ending half of the speed lock, restated for the generation task
-    // like the shot-scale lock above: in a one-take queue every segment
-    // but the last is continued no-cut; outside a queue composePrompt
-    // already injected it into the prompt when a no-cut next segment
-    // exists, and the prompt is sent verbatim either way.
-    ...(opts?.oneTake && opts.queuePosition < opts.queueTotal
-      ? [SPEED_LOCK_ENDING_LINE, ""]
-      : []),
     isVideo
-      ? "用视频生成工具生成这一段（每段最长约10秒，不要试图生成更长）。"
+      ? `用视频生成工具生成这一段，目标时长约${Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC)}秒（每段最长约30秒，不要试图生成更长，也不要自行缩短）。`
       : "用图片生成工具生成，带上上面的参考图并严格按锁定分工使用。",
     `生成完成后，把结果文件通过本空间的 completeGeneration 动作回传：nodeId=${node.id}，media 字段传 {"$file": "<生成文件的本地路径>"}，mimeType 传文件的真实类型。`,
     "如果生成失败，也调用 completeGeneration，nodeId 同上，error 字段写明失败原因，不要传 media。",
@@ -3879,7 +5624,7 @@ async function backgroundGenerationPayload(
 async function startBackgroundGeneration(
   ctx: Ctx,
   node: NodeRow,
-  opts?: { queuePosition: number; queueTotal: number; oneTake?: boolean },
+  opts?: { queuePosition: number; queueTotal: number; seamMode?: SeamMode | "opening" },
 ): Promise<{ ok: boolean; error: string | null }> {
   const meta = parseMeta(node.meta);
   const briefError = await generationBriefError(ctx, node);
@@ -3888,7 +5633,7 @@ async function startBackgroundGeneration(
   // 生成参数快照 captured from the exact payload being sent and parked
   // on the node until completeGeneration saves the result version:
   // edits during generation cannot rewrite what was sent. Queue and
-  // 一镜到底 segments arrive here per segment at launch (tail frame
+  // 一镜到底-seam segments arrive here per segment at launch (tail frame
   // already linked), so each segment's snapshot is its own launch state.
   const generationParams = await buildGenerationParams(ctx, {
     node,
@@ -3965,12 +5710,14 @@ async function touchQueue(ctx: Ctx, queueId: number) {
  * segment that fails its launch-time re-precheck (the canvas changed
  * while it waited) or whose background task cannot start is marked
  * failed with the reason and the queue moves to the following segment
- * in the same pass — one failure never stalls the rest. In a 一镜到底
- * queue the hand-off happens here, before launch: the previous
- * segment's current-version tail frame is extracted and linked as 图1;
- * when the previous segment failed/waited/was cancelled (or has no
- * result), this segment settles as "waiting" （等待上一段） and is never
- * started shot-cut — retrying the failure carries it along.
+ * in the same pass. The hand-off is per seam: before a segment whose
+ * incoming seam is 一镜到底 starts, the previous segment's
+ * current-version tail frame is extracted and linked as 图1; when the
+ * previous segment failed/waited/was cancelled (or has no result),
+ * that segment settles as "waiting" （等待上一段） and is never started
+ * shot-cut, while later 智能切镜 segments still launch in the same
+ * pass — failure blocks only one-take seams. Retrying the failure
+ * carries the waiting segment along.
  */
 async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
   const db = ctx.db<typeof schema>();
@@ -4049,10 +5796,20 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
       prevSegment =
         prevRows[0] && !prevRows[0].deletedAt ? prevRows[0] : null;
     }
-    // 一镜到底 hand-off, strictly in chain order: this segment starts
-    // only with the previous segment's current-version tail frame
-    // linked in front （图1). No previous result, no start.
-    if (queue.oneTake && next.position > 1) {
+    // Per-seam hand-off, strictly in chain order: the item's seam
+    // snapshot governs (old queues without snapshots derive from the
+    // whole-chain flag / node meta). Only a 一镜到底 seam waits for and
+    // links the previous segment's tail frame; a 智能切镜 seam launches
+    // sequentially even when the previous segment failed or is waiting.
+    const itemSeam: SeamMode | "opening" =
+      next.seamMode ??
+      (next.position <= 1
+        ? "opening"
+        : queue.oneTake
+          ? "one-take"
+          : (seamModeOf(segment, await incomingRefs(ctx, segment.id)) ??
+            "shot-cut"));
+    if (itemSeam === "one-take" && next.position > 1) {
       const prevItem = items.find((i) => i.position === next.position - 1);
       const prevHasResult =
         !!prevSegment?.blobKey &&
@@ -4060,7 +5817,7 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
       let waitingReason: string | null = null;
       if (!prevSegment) {
         waitingReason =
-          "等待上一段：上一段节点已删除或不在画布上，一镜到底没有尾帧可取，本段没有启动，也不会按镜头切换生成。恢复上一段后整链重新排队，或取消一镜到底再排。";
+          "等待上一段：上一段节点已删除或不在画布上，一镜到底没有尾帧可取，本段没有启动，也不会按智能切镜生成。恢复上一段后重新排队，或把这个接缝改成智能切镜再排。";
       } else if (
         prevItem &&
         (prevItem.status === "failed" ||
@@ -4073,9 +5830,9 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
             : prevItem.status === "waiting"
               ? "也在等待它的上一段"
               : "已取消"
-        }，一镜到底没有尾帧可取，本段没有启动，也不会按镜头切换生成。只重试失败段成功后，会自动取尾帧并继续本段。`;
+        }，一镜到底没有尾帧可取，本段没有启动，也不会按智能切镜生成（后面的智能切镜段不受影响）。只重试失败段成功后，会自动取尾帧并继续本段。`;
       } else if (!prevHasResult) {
-        waitingReason = `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底没有尾帧可取，本段没有启动，也不会按镜头切换生成。先生成上一段，或只重试失败段，成功后会自动取尾帧并继续本段。`;
+        waitingReason = `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底没有尾帧可取，本段没有启动，也不会按智能切镜生成。先生成上一段，或只重试失败段，成功后会自动取尾帧并继续本段。`;
       }
       if (waitingReason) {
         await updateQueueItem(ctx, next.id, {
@@ -4120,7 +5877,12 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
         includeCompleted: true,
         prevWillQueue: false,
         excludeItemId: next.id,
-        oneTake: queue.oneTake,
+        oneTake:
+          itemSeam === "one-take"
+            ? true
+            : itemSeam === "shot-cut"
+              ? false
+              : undefined,
       },
     );
     if (check.disposition === "blocked") {
@@ -4148,7 +5910,7 @@ async function advanceQueue(ctx: Ctx, queueId: number): Promise<QueueOut> {
     const started = await startBackgroundGeneration(ctx, segment, {
       queuePosition: next.position,
       queueTotal: items.length,
-      oneTake: queue.oneTake,
+      seamMode: itemSeam,
     });
     if (started.ok) {
       ctx.invalidateQueries();
@@ -4174,7 +5936,6 @@ async function createAndStartQueue(
     canvasId: number;
     chainKey: string;
     mode: QueueMode;
-    oneTake?: boolean;
     entries: QueuePrecheckEntry[];
     results: QueuePrecheckResult[];
   },
@@ -4186,7 +5947,8 @@ async function createAndStartQueue(
       canvasId: input.canvasId,
       chainKey: input.chainKey,
       mode: input.mode,
-      oneTake: input.oneTake === true,
+      // Derived summary only; per-item seam snapshots govern execution.
+      oneTake: input.results.some((r) => r.seamMode === "one-take"),
     })
     .returning();
   if (!inserted) throw new Error("创建生成队列失败");
@@ -4198,6 +5960,8 @@ async function createAndStartQueue(
       nodeId: entry.segment.id,
       position: entry.position,
       titleSnapshot: entry.segment.title || "未命名视频段",
+      seamMode: result.seamMode,
+      seamLabel: result.seamLabel,
       status: result.disposition === "queue" ? "queued" : "skipped",
       reason:
         result.disposition === "queue"
@@ -4213,32 +5977,25 @@ async function createAndStartQueue(
 }
 
 /**
- * Write (or clear) the 一镜到底 marking on every segment of a chain, so
- * the panel, preview, card chips and manual generation all read the
- * same seam the queue run uses. The queue switch is the control: start
- * with it on and the chain is marked; start with it off and the
- * marking is removed (segments return to 首帧锁定/镜头切换 by their
- * links). Only meta.oneTake changes — prompts and results untouched.
+ * Legacy whole-chain override for old callers that still pass oneTake:
+ * explicitly set every seam in the chain to that choice (prompts and
+ * boundary intervals rewritten per seam). New callers omit the flag and
+ * each seam keeps its own saved choice.
  */
-async function markChainOneTake(
+async function applyLegacyQueueSeamOverride(
   ctx: Ctx,
   segments: NodeRow[],
   oneTake: boolean,
 ): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  for (const segment of segments) {
-    const meta = parseMeta(segment.meta);
-    if ((meta.oneTake === true) === oneTake) continue;
-    await db
-      .update(schema.nodes)
-      .set({
-        meta: JSON.stringify({
-          ...meta,
-          oneTake: oneTake ? true : undefined,
-        }),
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.nodes.id, segment.id));
+  for (const segment of segments.slice(1)) {
+    await setSegmentSeamInternal(ctx, {
+      nodeId: segment.id,
+      mode: oneTake ? "one-take" : "shot-cut",
+      source: "user",
+      reason: oneTake
+        ? "旧整链一镜到底开关：整链接缝统一改成一镜到底。"
+        : "旧整链一镜到底开关关闭：整链接缝统一改成智能切镜。",
+    });
   }
 }
 
@@ -4253,6 +6010,10 @@ const queuePreviewSegmentOut = z.object({
   reasons: z.array(z.string()),
   notes: z.array(z.string()),
   healthWarnings: z.array(z.string()),
+  seamMode: z.enum(["one-take", "shot-cut", "first-frame", "opening"]),
+  seamLabel: z.string(),
+  cutType: cutTypeSchema.nullable(),
+  seamSource: cutSourceSchema.nullable(),
 });
 
 // ── Preset models (user-entered, OpenAI-compatible) ───────────────────────
@@ -5327,12 +7088,6 @@ async function presetGenerationPrompt(
 // the version. Failed generations append no version and keep no
 // snapshot. Uploads and stitch exports never get one.
 
-const SEAM_LABEL: Record<SeamMode, string> = {
-  "one-take": "一镜到底（尾帧承接）",
-  "first-frame": "首帧锁定",
-  "shot-cut": "镜头切换承接",
-};
-
 async function buildGenerationParams(
   ctx: Ctx,
   input: {
@@ -5576,6 +7331,16 @@ async function buildGenerationParams(
       openingState: meta.openingState,
       endingState: meta.endingState,
       splitScope: meta.splitScope,
+      cutType: meta.cutType,
+      cutLabel: meta.cutLabel,
+      cutReason: meta.cutReason,
+      cutDetail: meta.cutDetail,
+      cutSource: meta.cutSource,
+      internalCuts: meta.internalCuts,
+      noCutIntervals: meta.noCutIntervals,
+      seamMode: meta.seamMode,
+      seamSource: meta.seamSource,
+      seamReason: meta.seamReason,
       imageModelPresetId: meta.imageModelPresetId,
       oneTake: meta.oneTake,
     },
@@ -5586,15 +7351,20 @@ async function buildGenerationParams(
       node.kind === "image"
         ? (meta.orientation ?? "landscape")
         : (meta.orientation ?? null),
-    durationSec: node.kind === "video" ? (meta.durationSec ?? 10) : null,
+    durationSec:
+      node.kind === "video"
+        ? Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC)
+        : null,
     seam:
       prevSegment && seamMode
         ? {
             mode: seamMode,
-            label: SEAM_LABEL[seamMode],
+            label: seamLabelForMeta(meta, seamMode),
             prevNodeId: prevSegment.node.id,
             prevTitle: prevSegment.node.title || "上一段",
             edgeLabel: prevSegment.edge.label || "接上一段",
+            source: meta.seamSource,
+            reason: meta.seamReason,
           }
         : null,
     ownBodyIncluded,
@@ -5675,6 +7445,8 @@ async function enrichGenerationParams(
       },
       orientation: params.orientation,
       durationSec: params.durationSec,
+      internalCuts: params.sourceMeta.internalCuts ?? [],
+      noCutIntervals: params.sourceMeta.noCutIntervals ?? [],
       seam: params.seam
         ? {
             mode: params.seam.mode,
@@ -5683,6 +7455,8 @@ async function enrichGenerationParams(
             prevTitle: params.seam.prevTitle,
             prevExists: !!prevLive,
             prevDeleted: !prevLive,
+            source: params.seam.source ?? null,
+            reason: params.seam.reason ?? null,
           }
         : null,
       ownBodyIncluded: params.ownBodyIncluded,
@@ -5889,6 +7663,16 @@ async function createNodeFromGenerationParams(
     openingState: params.sourceMeta.openingState,
     endingState: params.sourceMeta.endingState,
     splitScope: params.sourceMeta.splitScope,
+    cutType: params.sourceMeta.cutType,
+    cutLabel: params.sourceMeta.cutLabel,
+    cutReason: params.sourceMeta.cutReason,
+    cutDetail: params.sourceMeta.cutDetail,
+    cutSource: params.sourceMeta.cutSource,
+    internalCuts: params.sourceMeta.internalCuts,
+    noCutIntervals: params.sourceMeta.noCutIntervals,
+    seamMode: params.sourceMeta.seamMode,
+    seamSource: params.sourceMeta.seamSource,
+    seamReason: params.sourceMeta.seamReason,
     imageModelPresetId: presetId,
     oneTake: params.sourceMeta.oneTake,
   };
@@ -6468,7 +8252,32 @@ const generationPreviewOut = z.object({
     missingFields: z.array(z.string()),
   }),
   seam: z.enum(["one-take", "first-frame", "shot-cut"]).nullable(),
+  /** 入接缝标签/来源/理由（逐接缝承接；首段为 null）. */
+  seamLabel: z.string().nullable(),
+  seamSource: cutSourceSchema.nullable(),
+  seamReason: z.string().nullable(),
+  /** 出接缝（下一段的入接缝）标签；没有下一段为 null. */
+  outgoingSeam: z.enum(["one-take", "first-frame", "shot-cut"]).nullable(),
+  outgoingSeamLabel: z.string().nullable(),
+  nextSegmentTitle: z.string().nullable(),
+  /** 智能切镜类型（仅智能切镜接缝；旧节点按普通镜头切换）. */
+  cut: z
+    .object({
+      type: cutTypeSchema,
+      label: z.string(),
+      reason: z.string(),
+      detail: z.string(),
+      source: cutSourceSchema,
+      recorded: z.boolean(),
+    })
+    .nullable(),
   prevSegmentTitle: z.string().nullable(),
+  /** 段内切镜清单 (saved list; empty + recorded=false for old nodes). */
+  internalCuts: z.array(internalCutSchema),
+  internalCutsRecorded: z.boolean(),
+  /** 段内无切镜区间 (saved list; empty + recorded=false for old nodes). */
+  noCutIntervals: z.array(noCutIntervalSchema),
+  noCutIntervalsRecorded: z.boolean(),
   durationSec: z.number().nullable(),
   orientation: z.enum(["square", "landscape", "portrait"]).nullable(),
   linkedPrompts: z.array(
@@ -6671,7 +8480,7 @@ async function buildGenerationPreview(
       linkedPromptNodes.map((r) => r.node),
       "preview",
     );
-    if (overlong) commonWarnings.push({ code: "over-10s", message: overlong });
+    if (overlong) commonWarnings.push({ code: "over-30s", message: overlong });
     // 一镜到底 tail-frame state: waiting for the previous segment,
     // waiting for its frame to be linked, or a stale frame from an
     // older version. Generation itself resolves the first two (auto
@@ -6690,7 +8499,7 @@ async function buildGenerationPreview(
           code: "one-take-waiting-tail",
           message: state.prevHasResult
             ? `等待上一段尾帧：上一段「${prevSegment.title || "上一段"}」已有结果，但尾帧还没连到本段。点「取上一段尾帧并生成」会自动取它当前版的尾帧连作图1再生成；整链排队时也会自动承接。`
-            : `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底要等它生成完、自动取尾帧作本段首帧；现在点生成会被拦下，不会按镜头切换偷偷生成。先生成上一段，或整链排队生成。`,
+            : `等待上一段：上一段「${prevSegment.title || "上一段"}」还没有生成结果，一镜到底要等它生成完、自动取尾帧作本段首帧；现在点生成会被拦下，不会按智能切镜偷偷生成。先生成上一段，或整链排队生成。`,
         });
       }
     }
@@ -6732,7 +8541,7 @@ async function buildGenerationPreview(
         }
         message = unlinkedTail
           ? `首帧锁定却没尾帧图：这一段写明首帧锁定，上一段的尾帧「${unlinkedTail.title || "尾帧"}」已经取好但还没连到本段。先把尾帧连过来作首帧再生成。`
-          : `首帧锁定却没尾帧图：这一段写明首帧锁定，但还没有上一段的尾帧参考图。先去上一段${prevSegment ? `「${prevSegment.title || "上一段"}」` : ""}取尾帧并连到本段作首帧，或把承接改成镜头切换。`;
+          : `首帧锁定却没尾帧图：这一段写明首帧锁定，但还没有上一段的尾帧参考图。先去上一段${prevSegment ? `「${prevSegment.title || "上一段"}」` : ""}取尾帧并连到本段作首帧，或把这个接缝改成智能切镜。`;
       }
       commonWarnings.push({ code: "first-frame-without-tail", message });
     }
@@ -6742,6 +8551,23 @@ async function buildGenerationPreview(
   // area, quoting both snippets. Read-only like the rest of the preview
   // (the unsaved draft is judged as-is, so fixing the text clears the
   // warning on the next refresh); never blocks generation.
+  // Outgoing segment for the last-internal-cut vs seam配合 check.
+  let nextSegment: NodeRow | null = null;
+  if (effective.kind === "video") {
+    const db = ctx.db<typeof schema>();
+    const outgoing = await db
+      .select()
+      .from(schema.edges)
+      .where(and(eq(schema.edges.fromId, effective.id), isNull(schema.edges.deletedAt)));
+    for (const edge of outgoing) {
+      if (edge.label !== "接上一段") continue;
+      const target = await getNodeIncludingDeleted(ctx, edge.toId);
+      if (target && !target.deletedAt && target.kind === "video") {
+        nextSegment = target;
+        break;
+      }
+    }
+  }
   commonWarnings.push(
     ...promptHealthWarnings({
       node: effective,
@@ -6749,7 +8575,8 @@ async function buildGenerationPreview(
       effective: effRefs,
       seam,
       prevSegment,
-      overlongReported: commonWarnings.some((w) => w.code === "over-10s"),
+      nextSegment,
+      overlongReported: commonWarnings.some((w) => w.code === "over-30s"),
     }),
   );
 
@@ -6950,6 +8777,10 @@ async function buildGenerationPreview(
     });
   }
 
+  const outgoingSeam =
+    nextSegment != null
+      ? seamModeOf(nextSegment, await incomingRefs(ctx, nextSegment.id))
+      : null;
   return {
     nodeId: effective.id,
     kind: effective.kind === "video" ? "video" : "image",
@@ -6957,7 +8788,30 @@ async function buildGenerationPreview(
     status: node.status,
     model,
     seam,
+    seamLabel: seam ? seamLabelForMeta(meta, seam) : null,
+    seamSource: meta.seamSource ?? null,
+    seamReason: meta.seamReason ?? null,
+    outgoingSeam,
+    outgoingSeamLabel:
+      outgoingSeam && nextSegment
+        ? seamLabelForMeta(parseMeta(nextSegment.meta), outgoingSeam)
+        : null,
+    nextSegmentTitle: nextSegment ? nextSegment.title || "下一段" : null,
+    cut:
+      seam === "shot-cut"
+        ? {
+            ...(cutInfoFromMeta(meta) ?? ordinaryCutInfo()),
+            recorded: meta.cutType != null,
+          }
+        : null,
     prevSegmentTitle: prevSegment ? prevSegment.title || "上一段" : null,
+    internalCuts: meta.internalCuts ?? [],
+    internalCutsRecorded: meta.internalCuts !== undefined,
+    noCutIntervals: normalizeNoCutIntervals(
+      meta.noCutIntervals ?? [],
+      Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC),
+    ),
+    noCutIntervalsRecorded: meta.noCutIntervals !== undefined,
     durationSec: effective.kind === "video" ? (meta.durationSec ?? 10) : null,
     orientation:
       effective.kind === "image" ? (meta.orientation ?? "landscape") : null,
@@ -6988,9 +8842,18 @@ async function buildGenerationPreview(
 // rewritten as a standalone prompt repeating the full skeleton (style,
 // aspect, character consistency, reference order and lock roles, sound,
 // prohibitions) and the shared visual anchors, with opening/ending
-// states chaining the narrative. Without a specified first frame the
-// later segments default to shot-cut continuation （镜头切换承接）; a
-// linked first/tail frame locks only its own segment. Planning uses the
+// states chaining the narrative. Continuation is per seam: every seam
+// separately chooses 一镜到底 tail-frame hand-off or 智能切镜 (the entry
+// mode is only the default bias; an explicit brief instruction for a
+// seam wins, e.g. 前10秒多次切镜、后10秒一镜到底接第二段、第二段智能
+// 切镜到第三段）. A linked first/tail frame locks only its own segment.
+// Each smart seam
+// also gets a cut type （普通镜头切换/硬切、相似衔接、视觉衔接、甩镜、
+// 遮挡）: the model chooses from the brief content, an explicit cut
+// instruction in the brief wins over the model, the preview can change
+// it (both neighbouring prompts' staging constraints follow), and the
+// type is saved on the segment it cuts into. 动作衔接 is never a smart
+// cut type — that is 一镜到底 tail-frame continuation. Planning uses the
 // built-in text model (ctx.inference) — never the user's preset image
 // models — and creates nothing: the client previews the plan and only
 // applySmartStoryboard writes nodes, leaving the source node and any
@@ -6998,13 +8861,15 @@ async function buildGenerationPreview(
 // original prompt node, so generation never re-joins the full brief.
 //
 // Mode "one-take" （一镜到底拆段） reuses the same planning pipeline with
-// the opposite seam: one continuous shot, cut points only where the
-// action can continue seamlessly, each later segment opening on the
-// exact state the previous ended in and stating 图1是上一段尾帧 (the
-// frame itself is extracted and linked automatically at generation
-// time). Time jumps / scene changes in the brief are surfaced as
-// preview warnings — that spot cannot truly be one take and 智能分镜
-// is suggested instead — never silently cut over.
+// one-take as the default seam bias: cut points only where the action
+// can continue seamlessly, each one-take segment opening on the exact
+// state the previous ended in and stating 图1是上一段尾帧 (the frame
+// itself is extracted and linked automatically at generation time).
+// Time jumps / scene changes in the brief are surfaced as preview
+// warnings — that spot cannot truly be one take and that seam should
+// be 智能切镜 instead — never silently cut over. Segments also carry
+// no-cut intervals: internal cuts outside an interval stay legal,
+// cuts inside warn and are not injected.
 
 const storyboardModeSchema = z.enum(["smart", "one-take"]);
 type StoryboardMode = z.infer<typeof storyboardModeSchema>;
@@ -7019,7 +8884,7 @@ type StoryboardSeam = z.infer<typeof storyboardSeamSchema>;
 
 const storyboardSegmentSchema = z.object({
   title: z.string().max(200),
-  durationSec: z.number().min(0.5).max(10),
+  durationSec: z.number().min(0.5).max(SEGMENT_LIMIT_SEC),
   startSec: z.number().min(0).max(3600),
   endSec: z.number().min(0).max(3600),
   cutReason: z.string().max(1000),
@@ -7029,6 +8894,21 @@ const storyboardSegmentSchema = z.object({
   dialogue: z.string().max(2000),
   seamMode: storyboardSeamSchema,
   seamLabel: z.string().max(100),
+  /** Why this seam is 一镜到底/智能切镜 (null = opening/first-frame). */
+  seamSource: cutSourceSchema.nullable(),
+  seamReason: z.string().max(1000).nullable(),
+  /** 切镜类型 for the seam into this segment; null = opening/first-frame/one-take. */
+  cutType: cutTypeSchema.nullable(),
+  cutLabel: z.string().max(100).nullable(),
+  cutChoiceReason: z.string().max(1000).nullable(),
+  cutDetail: z.string().max(500).nullable(),
+  cutSource: cutSourceSchema.nullable(),
+  /** 段内切镜清单 for this segment (empty = one continuous shot inside). */
+  internalCuts: z.array(internalCutSchema).max(30),
+  /** 段内无切镜区间 (segment-local seconds; empty = none). */
+  noCutIntervals: z.array(noCutIntervalSchema).max(12),
+  /** Per-segment internal-cut warnings （一镜到底矛盾/切镜太密/末镜与接缝配合）. */
+  internalCutWarnings: z.array(z.string().max(1000)).max(6),
 });
 type StoryboardSegment = z.infer<typeof storyboardSegmentSchema>;
 
@@ -7036,13 +8916,15 @@ const storyboardPlanSchema = z.object({
   mode: storyboardModeSchema,
   sourceTitle: z.string(),
   totalDurationSec: z.number(),
-  /** 一镜到底不适合处（时间跳跃/场景转换）等预览警告；智能分镜为空。 */
-  warnings: z.array(z.string().max(1000)).max(12),
+  /** 预览警告：一镜到底不适合处、切镜要求自相矛盾、段内切镜问题等。 */
+  warnings: z.array(z.string().max(1000)).max(24),
   segments: z.array(storyboardSegmentSchema).min(2).max(12),
 });
 
 // What the text model returns; titles and seam modes are decided here,
-// deterministically, not by the model.
+// deterministically, not by the model. The cut type is the model's
+// choice per seam, but explicit brief instructions are re-checked
+// server-side (scanCutDirectives) and win over it.
 const inferenceStoryboardSchema = z.object({
   segments: z
     .array(
@@ -7054,11 +8936,42 @@ const inferenceStoryboardSchema = z.object({
         openingState: z.string().max(2000),
         endingState: z.string().max(2000),
         dialogue: z.string().max(2000),
+        // Seam into this segment. Optional in the schema so one-take
+        // planning (no cut types) is not burdened; smart validation
+        // requires them on every shot-cut seam.
+        cutType: cutTypeSchema.optional(),
+        cutChoiceReason: z.string().max(1000).optional(),
+        cutDetail: z.string().max(500).optional(),
+        cutSource: z.enum(["model", "brief"]).optional(),
+        // Per-seam continuation into this segment: 一镜到底 tail-frame
+        // hand-off or 智能切镜. Entry mode is the default bias; an
+        // explicit brief instruction for this seam wins (source brief).
+        seamChoice: seamChoiceSchema.optional(),
+        seamSource: z.enum(["model", "brief"]).optional(),
+        seamReason: z.string().max(1000).optional(),
+        // No-cut intervals inside this segment (segment-local seconds).
+        noCutIntervals: z.array(noCutIntervalSchema).max(12).optional(),
+        // 段内切镜清单： every cut inside this segment; empty array
+        // when the segment is one continuous shot. Optional in the
+        // schema, required by validation so the list is never skipped.
+        internalCuts: z
+          .array(
+            z.object({
+              atSec: z.number(),
+              beatLabel: z.string().max(200),
+              type: internalCutTypeSchema,
+              reason: z.string().max(1000),
+              detail: z.string().max(500).optional(),
+              source: z.enum(["model", "brief"]).optional(),
+            }),
+          )
+          .max(30)
+          .optional(),
       }),
     )
     .min(2)
     .max(12),
-  // 一镜到底规划时模型指出原稿里不适合连续镜头的地方（时间跳跃、场景
+  // 规划时模型指出原稿里不适合一镜到底接缝的地方（时间跳跃、场景
   // 转换、转场、平行时空）；智能分镜不要求，缺省为空。
   continuityWarnings: z.array(z.string().max(1000)).max(12).optional(),
 });
@@ -7073,14 +8986,15 @@ function storyboardSeamFor(
   hasFirstFrame: boolean,
   hasPrevSegment: boolean,
   mode: StoryboardMode = "smart",
+  choice?: SeamChoice | null,
 ): StoryboardSeam {
-  if (mode === "one-take") return "one-take";
-  if (index === 0) {
-    if (hasFirstFrame) return "first-frame";
-    return hasPrevSegment ? "shot-cut" : "opening";
+  if (index === 0 && !hasPrevSegment) {
+    if (choice === "one-take" || mode === "one-take") return "one-take";
+    return hasFirstFrame ? "first-frame" : "opening";
   }
-  // First/tail-frame references belong to the first segment only and are
-  // never carried further, so later segments always cut to a new shot.
+  if (choice) return choice;
+  if (mode === "one-take") return "one-take";
+  if (index === 0 && hasFirstFrame) return "first-frame";
   return "shot-cut";
 }
 
@@ -7089,17 +9003,82 @@ function storyboardSeamLabel(
   index = 0,
   hasFirstFrame = false,
   hasPrevSegment = false,
+  cut: CutInfo | null = null,
 ): string {
   if (seam === "one-take") {
     if (index === 0 && !hasPrevSegment)
       return hasFirstFrame ? "一镜到底 · 首帧锁定开场" : "一镜到底 · 首段开场";
-    return "一镜到底 · 自动尾帧承接";
+    return "一镜到底 · 尾帧承接";
   }
   return seam === "first-frame"
     ? "首帧锁定 · 不切镜"
     : seam === "shot-cut"
-      ? "镜头切换承接"
+      ? cut
+        ? cutSeamLabel(cut)
+        : "智能切镜"
       : "首段开场";
+}
+
+/**
+ * Deterministic scan for brief seam-continuation instructions: which
+ * seams the brief itself declares 一镜到底 or 智能切镜. Global wording
+ * （全程一镜到底/全程智能切镜） forces every seam; localised wording
+ * （后10秒一镜到底接第二段、智能切镜到第三段） must land on at least
+ * one seam of that kind. Mixed local instructions are legitimate —
+ * that is the whole point of per-seam continuation.
+ */
+interface SeamDirectiveScan {
+  globalChoice: SeamChoice | null;
+  hasLocalOneTake: boolean;
+  hasLocalSmart: boolean;
+  warnings: string[];
+}
+
+function scanSeamDirectives(texts: string[]): SeamDirectiveScan {
+  const joined = texts
+    .map((t) => t.replace(/「[^」]*」/g, "").replace(/“[^”]*”/g, ""))
+    .join("\n");
+  const has = (pattern: RegExp) => {
+    for (const m of joined.matchAll(new RegExp(pattern.source, "g"))) {
+      const before = joined.slice(Math.max(0, (m.index ?? 0) - 8), m.index ?? 0);
+      if (/(不要|不是|别|禁止|避免)\s*$/.test(before)) continue;
+      return true;
+    }
+    return false;
+  };
+  const globalOneTake = has(
+    /(全程|整条|全部|所有接缝|每段之间|段段之间)[^。；\n]{0,10}(一镜到底|不切镜|尾帧承接)/,
+  );
+  const globalSmart = has(
+    /(全程|整条|全部|所有接缝|每段之间|段段之间)[^。；\n]{0,10}(智能切镜|镜头切换|切镜承接)/,
+  );
+  const hasLocalOneTake =
+    has(/一镜到底[^。；\n]{0,8}(接|承接|到|进入)/) ||
+    has(/(后|最后)\s*\d+(?:\.\d+)?\s*(?:秒|s)[^。；\n]{0,6}一镜到底/) ||
+    has(/一镜到底接(第|下|后)/) ||
+    has(/尾帧承接|不切镜(接续|承接|接下一段|接第)/) ||
+    has(/动作衔接[^。；\n]{0,6}(接|到下一段|承接)/);
+  const hasLocalSmart =
+    has(/智能切镜[^。；\n]{0,8}(到|接|进入)/) ||
+    has(/(切镜|镜头切换|硬切)(到|接)(第|下|后)/) ||
+    has(/镜头切换承接/);
+  const warnings: string[] = [];
+  if (globalOneTake && globalSmart) {
+    warnings.push(
+      "原稿承接方式自相矛盾：既写全程一镜到底，又写全程智能切镜/镜头切换。拆段预览里逐个接缝改定，或改原稿只留一种全程说法；局部混排（如某接缝一镜到底、某接缝智能切镜）请逐处写明，不要写全程。",
+    );
+  }
+  return {
+    globalChoice:
+      globalOneTake && !globalSmart
+        ? "one-take"
+        : globalSmart && !globalOneTake
+          ? "shot-cut"
+          : null,
+    hasLocalOneTake,
+    hasLocalSmart,
+    warnings,
+  };
 }
 
 /**
@@ -7127,7 +9106,7 @@ function continuityJumpWarnings(texts: string[]): string[] {
         .replace(/\s+/g, " ")
         .trim();
       warnings.push(
-        `原稿里有「${token}」（…${context}…）这类时间跳跃/场景转换，这一处不适合一镜到底：尾帧承接只能连续同一时空，跳跃处接缝画面会对不上。建议改用智能分镜（镜头切换承接），或只对跳跃前后的连续部分用一镜到底。仍确认建段也可以，但这一处接缝会明显跳变。`,
+        `原稿里有「${token}」（…${context}…）这类时间跳跃/场景转换，这一处不适合一镜到底：尾帧承接只能连续同一时空，跳跃处接缝画面会对不上。建议把这一处接缝改成智能切镜，或只对跳跃前后的连续部分用一镜到底。仍确认建段也可以，但这一处接缝会明显跳变。`,
       );
       if (warnings.length >= 5) return warnings;
     }
@@ -7187,6 +9166,10 @@ interface StoryboardSource {
   dialogueFields: string[];
   requiredDialogue: string[];
   expectedSeconds: number;
+  /** Cut instructions the user wrote in the brief (win over the model). */
+  cutScan: CutDirectiveScan;
+  /** Seam-continuation instructions in the brief (win over the model). */
+  seamScan: SeamDirectiveScan;
 }
 
 async function gatherStoryboardSource(
@@ -7220,6 +9203,22 @@ async function gatherStoryboardSource(
     meta.durationSec ?? 0,
     scanStoryboardSeconds([node.title, ...briefTexts]),
   );
+  const cutScan = scanCutDirectives([
+    ...promptRefs.flatMap((r) => {
+      const pm = parseMeta(r.node.meta);
+      const name = `提示词「${r.node.title || "提示词"}」`;
+      return [
+        { label: `${name}正文`, text: r.node.body },
+        { label: `${name}禁止项`, text: pm.negative ?? "" },
+        { label: `${name}开头状态`, text: pm.openingState ?? "" },
+        { label: `${name}结尾状态`, text: pm.endingState ?? "" },
+      ];
+    }),
+    { label: "这一段正文", text: node.body },
+    { label: "禁止项字段", text: meta.negative ?? "" },
+    { label: "开头状态字段", text: meta.openingState ?? "" },
+    { label: "结尾状态字段", text: meta.endingState ?? "" },
+  ]);
   return {
     refs,
     mediaRefs,
@@ -7236,36 +9235,208 @@ async function gatherStoryboardSource(
     dialogueFields,
     requiredDialogue: requiredStoryboardDialogue(briefTexts, dialogueFields),
     expectedSeconds,
+    cutScan,
+    seamScan: scanSeamDirectives(briefTexts),
   };
 }
 
+type RawStoryboardSegment = Omit<
+  InferenceSegment,
+  | "shortTitle"
+  | "cutSource"
+  | "cutType"
+  | "cutChoiceReason"
+  | "cutDetail"
+  | "internalCuts"
+  | "seamChoice"
+  | "seamSource"
+  | "seamReason"
+  | "noCutIntervals"
+> & {
+  shortTitle?: string;
+  cutType?: CutType | null;
+  cutChoiceReason?: string | null;
+  cutDetail?: string | null;
+  cutSource?: CutSource | null;
+  cutLabel?: string | null;
+  internalCuts?: RawInternalCut[];
+  seamChoice?: SeamChoice | null;
+  seamSource?: CutSource | null;
+  seamReason?: string | null;
+  noCutIntervals?: NoCutInterval[];
+};
+
+/**
+ * The seam choice that governs one planned segment: a global brief
+ * instruction forces it, then the model's/user's per-seam choice, then
+ * the entry-mode default bias.
+ */
+function storyboardChoiceFor(
+  seg: RawStoryboardSegment,
+  mode: StoryboardMode,
+  seamScan: SeamDirectiveScan | undefined,
+  enforceBrief: boolean,
+): SeamChoice {
+  if (enforceBrief && seamScan?.globalChoice) return seamScan.globalChoice;
+  if (seg.seamChoice) return seg.seamChoice;
+  return mode === "one-take" ? "one-take" : "shot-cut";
+}
+
 function validateStoryboardSegments(
-  segments: Pick<
-    InferenceSegment,
-    "durationSec" | "cutReason" | "prompt" | "openingState" | "endingState" | "dialogue"
-  >[],
+  segments: RawStoryboardSegment[],
   expectedSeconds: number,
   requiredDialogue: string[],
   mode: StoryboardMode = "smart",
+  opts?: {
+    hasFirstFrame?: boolean;
+    hasPrevSegment?: boolean;
+    cutScan?: CutDirectiveScan;
+    seamScan?: SeamDirectiveScan;
+    /** Planning enforces brief cut instructions; applying a preview the
+     * user may have changed does not re-impose them. */
+    enforceBriefCuts?: boolean;
+  },
 ): string[] {
   const errors: string[] = [];
   if (segments.length < 2) errors.push("至少要拆成2段");
   if (segments.length > 12) errors.push("段数太多，最多12段");
-  const minSegments = Math.ceil(expectedSeconds / 10);
+  const minSegments = Math.ceil(expectedSeconds / SEGMENT_LIMIT_SEC);
   if (segments.length < minSegments) {
     errors.push(`原稿约${fmtStoryboardSec(expectedSeconds)}秒，至少要拆成${minSegments}段`);
   }
+  const choices = segments.map((seg) =>
+    storyboardChoiceFor(seg, mode, opts?.seamScan, opts?.enforceBriefCuts ?? false),
+  );
+  const seams = segments.map((_, i) =>
+    storyboardSeamFor(
+      i,
+      opts?.hasFirstFrame ?? false,
+      opts?.hasPrevSegment ?? false,
+      mode,
+      choices[i],
+    ),
+  );
   let total = 0;
   segments.forEach((seg, i) => {
     const label = `第${i + 1}段`;
-    if (!(seg.durationSec >= 1 && seg.durationSec <= 10.01)) {
-      errors.push(`${label}时长${fmtStoryboardSec(seg.durationSec)}秒不合规，每段要在1到10秒之间`);
+    if (!(seg.durationSec >= 1 && seg.durationSec <= SEGMENT_LIMIT_SEC + 0.01)) {
+      errors.push(`${label}时长${fmtStoryboardSec(seg.durationSec)}秒不合规，每段要在1到30秒之间`);
     }
     total += seg.durationSec;
     if (seg.prompt.trim().length < 30) errors.push(`${label}提示词太短或为空，要写成独立完整的提示词`);
     if (seg.openingState.trim().length < 4) errors.push(`${label}缺开头状态`);
     if (seg.endingState.trim().length < 4) errors.push(`${label}缺结尾状态`);
     if (seg.cutReason.trim().length < 4) errors.push(`${label}缺切点理由`);
+    {
+      const seam = seams[i] ?? "opening";
+      if (!seg.seamChoice && (i > 0 || opts?.hasPrevSegment)) {
+        errors.push(
+          `${label}缺接缝承接方式 seamChoice（进入本段的接缝选 one-take 一镜到底尾帧承接或 shot-cut 智能切镜，并写 seamReason；原稿写明的标 seamSource=brief）`,
+        );
+      }
+      if (seam === "shot-cut") {
+        if (!seg.cutType) {
+          errors.push(`${label}缺切镜类型（进入本段的接缝要选普通镜头切换/相似衔接/视觉衔接/甩镜转场/遮挡转场之一）`);
+        } else {
+          if ((seg.cutChoiceReason ?? "").trim().length < 4) {
+            errors.push(`${label}缺切镜选择理由（为什么这一处用${CUT_TYPE_LABEL[seg.cutType]}）`);
+          }
+          if (
+            seg.cutType !== "hard" &&
+            (seg.cutDetail ?? "").trim().length < 2
+          ) {
+            errors.push(
+              `${label}选了${CUT_TYPE_LABEL[seg.cutType]}但没写切镜落点（呼应点/视线落点/甩镜方向/遮挡物）`,
+            );
+          }
+          if (
+            opts?.enforceBriefCuts &&
+            seg.cutSource === "brief" &&
+            !(opts.cutScan?.types ?? []).includes(seg.cutType)
+          ) {
+            errors.push(
+              `${label}把切镜来源标成原稿，但原稿没有写${CUT_TYPE_LABEL[seg.cutType]}；模型自动选的要标 model`,
+            );
+          }
+        }
+      }
+    }
+    // 无切镜区间： always present (empty = none), inside the segment.
+    if (!seg.noCutIntervals) {
+      errors.push(
+        `${label}缺无切镜区间清单 noCutIntervals（段内一镜到底区间一条：startSec/endSec段内秒数/reason/source；没有填空数组。原稿写后10秒一镜到底时，对应段要标出该区间）`,
+      );
+    } else {
+      seg.noCutIntervals.forEach((interval, j) => {
+        if (
+          !(
+            interval.startSec >= 0 &&
+            interval.endSec > interval.startSec &&
+            interval.endSec <= seg.durationSec + 0.01
+          )
+        ) {
+          errors.push(
+            `${label}第${j + 1}个无切镜区间${fmtStoryboardSec(interval.startSec)}–${fmtStoryboardSec(interval.endSec)}秒不成立，要在本段${fmtStoryboardSec(seg.durationSec)}秒内且结束大于开始`,
+          );
+        }
+      });
+    }
+    // 段内切镜清单： always present (empty = continuous inside), each
+    // cut strictly inside the segment, 动作衔接 never auto-chosen.
+    if (!seg.internalCuts) {
+      errors.push(
+        `${label}缺段内切镜清单 internalCuts（段内每一次切镜一条：atSec段内秒数/beatLabel节拍点/type/reason/detail/source；段内不切镜填空数组）`,
+      );
+    } else {
+      seg.internalCuts.forEach((cut, j) => {
+        const cutLabel = `${label}段内第${j + 1}次切镜`;
+        if (!(cut.atSec > 0 && cut.atSec < seg.durationSec)) {
+          errors.push(
+            `${cutLabel}时间${fmtStoryboardSec(cut.atSec)}秒不在本段内部（本段${fmtStoryboardSec(seg.durationSec)}秒）；段内切镜要在段内发生，段尾的切是接缝切镜`,
+          );
+        }
+        if ((cut.beatLabel ?? "").trim().length < 2) {
+          errors.push(`${cutLabel}缺节拍点 beatLabel（在什么动作/台词节拍处切）`);
+        }
+        if ((cut.reason ?? "").trim().length < 4) {
+          errors.push(`${cutLabel}缺选择理由 reason`);
+        }
+        if (
+          cut.type !== "hard" &&
+          (cut.detail ?? "").trim().length < 2
+        ) {
+          errors.push(
+            `${cutLabel}选了${INTERNAL_CUT_TYPE_LABEL[cut.type]}但没写落点 detail（呼应点/视线落点/甩镜方向/遮挡物/未完成动作）`,
+          );
+        }
+        if (cut.type === "action" && (cut.source ?? "model") === "model") {
+          errors.push(
+            `${cutLabel}动作衔接不能由模型自动选：只有原稿写明段内动作衔接时才能标 action 且 source 标 brief，其余情况改选普通镜头切换/相似/视觉/甩镜/遮挡`,
+          );
+        }
+        if (
+          opts?.enforceBriefCuts &&
+          cut.source === "brief" &&
+          cut.type !== "action" &&
+          !(opts.cutScan?.internalTypes ?? []).includes(cut.type) &&
+          opts.cutScan?.globalType !== cut.type
+        ) {
+          errors.push(
+            `${cutLabel}把来源标成原稿，但原稿没有写段内${INTERNAL_CUT_TYPE_LABEL[cut.type]}；模型按节拍提出的要标 model`,
+          );
+        }
+        if (
+          opts?.enforceBriefCuts &&
+          cut.type === "action" &&
+          cut.source === "brief" &&
+          (opts.cutScan?.internalActionHits.length ?? 0) === 0
+        ) {
+          errors.push(
+            `${cutLabel}把动作衔接标成原稿，但原稿没有写段内动作衔接；不要自动选动作衔接`,
+          );
+        }
+      });
+    }
     // Segment-internal beats only: a range running past this segment's
     // own length means the full-brief timeline leaked back in.
     for (const m of seg.prompt.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒)?\s*[-–—~～至到]\s*(\d+(?:\.\d+)?)\s*秒/g)) {
@@ -7276,12 +9447,41 @@ function validateStoryboardSegments(
         break;
       }
     }
+    const seamHere = seams[i] ?? "opening";
     if (
-      mode === "one-take" &&
-      /镜头切换承接|切到新镜头|新构图继续|不要假装与上一段是同一连续画面/.test(seg.prompt)
+      seamHere === "one-take" &&
+      (i > 0 || opts?.hasPrevSegment) &&
+      /(智能切镜|镜头切换承接|切到新镜头|新构图继续|不要假装与上一段是同一连续画面)/.test(
+        seg.prompt,
+      )
     ) {
       errors.push(
-        `${label}提示词写了镜头切换，与一镜到底矛盾；一镜到底全程不切镜，后段第一帧与上一段尾帧完全一致`,
+        `${label}入接缝是一镜到底，但提示词写了智能切镜/镜头切换，与尾帧承接矛盾；这一段开头与上一段尾帧完全一致、不切镜。想切镜把这个接缝的 seamChoice 改成 shot-cut`,
+      );
+    }
+    if (
+      seamHere === "shot-cut" &&
+      /(一镜到底，图1是上一段尾帧|图1是上一段尾帧，本段第一帧与该图完全一致|尾帧承接，不切镜)/.test(
+        seg.prompt,
+      )
+    ) {
+      errors.push(
+        `${label}入接缝是智能切镜，但提示词写了一镜到底尾帧承接，与切镜矛盾；智能切镜切到新镜头、新构图，不复刻上一段尾帧。想连续把这个接缝的 seamChoice 改成 one-take`,
+      );
+    }
+    const wholeNoCut = (seg.noCutIntervals ?? []).some(
+      (interval) =>
+        interval.startSec <= 0.05 &&
+        interval.endSec >= seg.durationSec - 0.05,
+    );
+    if (
+      wholeNoCut &&
+      /(段内切镜：|硬切到|甩镜转场|遮挡转场|切到(?:近景|特写|全景|中景|远景))/.test(
+        seg.prompt,
+      )
+    ) {
+      errors.push(
+        `${label}整段是无切镜区间，但提示词写了段内切镜指令，与一镜到底矛盾；段内切镜只列进 internalCuts 清单供预览警告，prompt 正文要改写成连续镜头（推近/拉远/摇摄/跟拍改变景别）`,
       );
     }
     const dialogue = seg.dialogue.trim().replace(/^「|」$|^“|”$/g, "");
@@ -7302,6 +9502,90 @@ function validateStoryboardSegments(
     if (homes === 0) errors.push(`台词「${line}」在拆分后丢失了，要逐字保留在所属段`);
     if (homes > 1) errors.push(`台词「${line}」出现在多段里，只应出现在所属段`);
   }
+  if (opts?.enforceBriefCuts && opts.seamScan && !opts.seamScan.globalChoice) {
+    if (
+      opts.seamScan.hasLocalOneTake &&
+      !segments.some(
+        (seg, i) => seams[i] === "one-take" && seg.seamSource === "brief",
+      )
+    ) {
+      errors.push(
+        "原稿明确写了某处一镜到底接下一段（如后10秒一镜到底接第二段/尾帧承接），对应接缝必须 seamChoice=one-take 且 seamSource 标 brief，不能整链都切镜",
+      );
+    }
+    if (
+      opts.seamScan.hasLocalSmart &&
+      !segments.some(
+        (seg, i) => seams[i] === "shot-cut" && seg.seamSource === "brief",
+      )
+    ) {
+      errors.push(
+        "原稿明确写了某处智能切镜到下一段，对应接缝必须 seamChoice=shot-cut 且 seamSource 标 brief，并选切镜类型，不能整链都一镜到底",
+      );
+    }
+  }
+  if (opts?.enforceBriefCuts && opts.cutScan) {
+    const seamSegments = segments.filter((_, i) => seams[i] === "shot-cut");
+    // A global instruction is forced server-side in finalize, so the
+    // model only has to place localised ones. Contradicted specific
+    // techniques are exempt (hard cut wins that seam, with a warning).
+    if (!opts.cutScan.globalType) {
+      for (const type of opts.cutScan.requiredTypes) {
+        const placed = seamSegments.some(
+          (seg) => seg.cutType === type && seg.cutSource === "brief",
+        );
+        if (!placed) {
+          errors.push(
+            type === "hard"
+              ? "原稿明确写了硬切/直接切/不要转场效果，对应接缝必须选 hard 且 cutSource 标 brief，不能改成其它转场"
+              : `原稿明确写了${CUT_TYPE_LABEL[type]}，对应接缝必须选该类型且 cutSource 标 brief`,
+          );
+        }
+      }
+    }
+  }
+  if (opts?.enforceBriefCuts && opts.cutScan) {
+    const allInternal = segments.flatMap((seg) => seg.internalCuts ?? []);
+    // A global hard cut is forced onto internal cuts in finalize, so
+    // only localised internal instructions must be placed by the model.
+    if (opts.cutScan.globalType !== "hard") {
+      for (const type of opts.cutScan.internalRequiredTypes) {
+        const placed = allInternal.some(
+          (cut) => cut.type === type && cut.source === "brief",
+        );
+        if (!placed) {
+          errors.push(
+            type === "hard"
+              ? "原稿明确写了段内硬切，对应段内切镜必须选 hard 且 source 标 brief，不能改成其它转场"
+              : `原稿明确写了段内${CUT_TYPE_LABEL[type]}，对应段内切镜必须选该类型且 source 标 brief，列进所属段的 internalCuts`,
+          );
+        }
+      }
+    }
+    if (opts.cutScan.internalActionHits.length > 0) {
+      const placed = allInternal.some(
+        (cut) => cut.type === "action" && cut.source === "brief",
+      );
+      if (!placed) {
+        errors.push(
+          "原稿明确写了段内动作衔接，要在所属段 internalCuts 里标一条 action 且 source 标 brief",
+        );
+      }
+    }
+    const statedCount = opts.cutScan.internalMentions.reduce(
+      (max, m) => Math.max(max, m.count ?? 0),
+      0,
+    );
+    if (opts.cutScan.internalMentions.length > 0 && allInternal.length === 0) {
+      errors.push(
+        "原稿写了段内切镜（如多次切镜/切到近景/换镜），每段 internalCuts 不能全为空：把段内每一次切镜列进所属段清单",
+      );
+    } else if (statedCount > 0 && allInternal.length < Math.min(statedCount, 8)) {
+      errors.push(
+        `原稿写了段内切镜${statedCount}次，internalCuts 清单合计只有${allInternal.length}次，要把每一次都列进所属段`,
+      );
+    }
+  }
   return errors;
 }
 
@@ -7321,192 +9605,322 @@ function storyboardRefLines(refs: EffectiveRef[], offset = 0): string[] {
 }
 
 function buildStoryboardPrompt(
-node: NodeRow,
-source: StoryboardSource,
-mode: StoryboardMode = "smart",
-): string {
-const meta = parseMeta(node.meta);
-const minSegments = Math.ceil(source.expectedSeconds / 10);
-const firstSegRefs = storyboardRefLines(source.mediaRefs);
-const laterSegRefs =
-mode === "one-take"
-? [
-"图1「上一段尾帧（生成时自动取连入）」：上一段的尾帧，本段第一帧与该图完全一致、不切镜、镜头运动连续",
-...storyboardRefLines(source.carryRefs, 1),
-]
-: storyboardRefLines(source.carryRefs);
-const metaLines = [
-meta.dialogue? `节点台词字段：${meta.dialogue}`: "",
-meta.sound? `节点声音字段：${meta.sound}`: "",
-meta.negative? `节点禁止项字段：${meta.negative}`: "",
-meta.openingState? `节点开头状态字段：${meta.openingState}`: "",
-meta.endingState? `节点结尾状态字段：${meta.endingState}`: "",
-meta.orientation
-? `画幅方向：${meta.orientation === "landscape"? "横幅": meta.orientation === "portrait"? "竖幅": "方幅"}`
-: "",
-].filter(Boolean);
-const promptMetaLines = source.promptRefs.flatMap((r) => {
-const pm = parseMeta(r.node.meta);
-return [
-pm.dialogue? `提示词节点「${r.node.title || "提示词"}」台词字段：${pm.dialogue}`: "",
-pm.sound? `提示词节点「${r.node.title || "提示词"}」声音字段：${pm.sound}`: "",
-pm.negative? `提示词节点「${r.node.title || "提示词"}」禁止项字段：${pm.negative}`: "",
-].filter(Boolean);
-});
-const profileLines = source.profiles.flatMap((p) => {
-const textLines = characterTextLines(p.node);
-const missingNote = p.missing.length
-? `（档案里已删除的参考图${p.missing.map((m) => `「${m.title}」`).join("、")}生成时会跳过，不要在 prompt 里提它们）`
-: "";
-return [
-`人物档案「${characterName(p.node)}」已连入，拆出的每一段都会连上这个档案，生成时档案的参考图（按上面图号）和下面文字规则自动注入：${missingNote}`,
-...(textLines.length ? textLines : ["（档案还没写文字规则）"]),
-"每段 prompt 不要整段复述档案文字（生成时会自动注入，复述会重复），但动作、服装、长相描写不得与档案冲突，提到档案参考图时用上面给的图号。",
-];
-});
-const sharedTail = [
-`视频节点标题：${node.title || "未命名"}`,
-`时长设置：${meta.durationSec?? 10}秒`,
-...(profileLines.length ? ["", ...profileLines] : []),
-...(source.prevSegment
-? [
-`上一段：「${source.prevSegment.node.title || "上一段"}」${parseMeta(source.prevSegment.node.meta).endingState? `，结尾状态：${parseMeta(source.prevSegment.node.meta).endingState}`: ""}`,
-]
-: []),
-...(firstSegRefs.length || mode === "one-take"
-? [
-"",
-"参考图顺序与分工（第1段按这个编号写进 prompt）：",
-...(firstSegRefs.length? firstSegRefs: ["（第1段没有连入参考图）"]),
-...(mode === "one-take"
-? [
-"第2段起图1固定是上一段尾帧（生成前自动取上一段当前版尾帧连入），其余参考图顺延编号，按下面这个编号写进后段 prompt；第1段的首帧/尾帧图不再带入后段：",
-...laterSegRefs,
-]
-: source.firstFrameRefs.length
-? [
-"第2段起首帧/尾帧图不再带入，编号顺延，按下面这个编号写进后段 prompt：",
-...(laterSegRefs.length? laterSegRefs: ["（后段没有参考图）"]),
-]
-: ["每一段都按上面同一顺序、同一分工写进 prompt。"]),
-]
-: ["", "没有连入参考图。"]),
-...(metaLines.length || promptMetaLines.length
-? ["", "节点字段（骨架的一部分，每段都要遵守）：",...promptMetaLines,...metaLines]
-: []),
-"",
-"原稿（连入的提示词节点全文在前，视频节点正文为补充）：",
-...source.promptRefs.map(
-(r) => `\n${r.node.body.trim()}`,
-),
-...(node.body.trim()? [`\n${node.body.trim()}`]: []),
-];
-if (mode === "one-take") {
-return [
-`把下面这条超过10秒的视频原稿做一镜到底拆段：整条原稿是一个连续镜头、不切镜，但一次生成只有约10秒，所以要拆成多段逐段生成，段与段之间自动用上一段的尾帧作下一段首帧承接。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，至少拆成${minSegments}段；段数按总时长和动作节拍决定，每段不超过10秒，各段时长之和与原稿总时长大致相符。`,
-"",
-"拆分规则（一镜到底，与智能分镜的镜头切换承接相反）：",
-"1. 切点选在动作可以连续的时刻：动作进行中能冻结再延续的瞬间、镜头运动中途、呼吸或台词间隙；不选时间跳跃、场景转换、转场处。每段 cutReason 写清为什么切在这里、这一刻画面停在什么状态（第1段写开场安排）。如果原稿里有「数小时后」这类时间跳跃、场景转换或平行时空，把每一处写进 continuityWarnings，说明该处不适合一镜到底、建议改用智能分镜；拆分仍按连续镜头进行，切点理由里注明该处无法真正一镜到底。没有这类地方 continuityWarnings 留空数组。",
-"2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
-"3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。参考图编号按下面给的顺序：第2段起图1固定是上一段尾帧，其余参考图从图2起顺延，prompt 里提到参考图时必须用这个编号，不要把锁脸/锁服装等写成图1。",
-"4. 每段写明 openingState 和 endingState。endingState 写清结尾冻结状态：人物位置、朝向、景别与人物占画面高度、距镜头距离、镜头高度、镜头运动方向与速度、道具状态、光线与声音停在哪。第2段起 openingState 必须与上一段 endingState 完全一致（逐字相同），prompt 开头从那个状态继续动作，不重置姿势、不跳时间、不换构图、不拉远景别。第1段 openingState 写开场状态。",
-source.firstFrameRefs.length
-? `5. 已指定首帧/尾帧参考，只属于第1段：第1段从那一帧开始、不切镜；第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。速度恒定句（承接段开头保持与上一段相同速度、不加速起步；除最后一段外每段结尾不减速收束）由生成拼词自动注入，不要写进 prompt；但段内节拍也不要写结尾减速收束或后段开头加速起步，最后一段可自然收尾。不要在任何一段写镜头切换、新镜头、新构图。`
-: `5. 第1段是连续镜头的开场，prompt 第一行写：「承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。」第2段起图1是上一段尾帧（生成前自动取连入），每段 prompt 第一行原样写：「承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。」紧跟一行原样写景别锁定句：「${SHOT_SCALE_LOCK_LINE}」尾帧只是软参考，没有这句模型会在开头自己拉远、重新构图，接缝就会突然缩小。速度恒定句（承接段开头保持与上一段相同速度、不加速起步；除最后一段外每段结尾不减速收束）由生成拼词自动注入，不要写进 prompt；但段内节拍也不要写结尾减速收束或后段开头加速起步，最后一段可自然收尾。不要在任何一段写镜头切换、新镜头、新构图。`,
-"6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
-"7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
-"8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
-"",
-...sharedTail,
-].join("\n");
-}
-return [
-`把下面这条超过10秒的视频原稿做智能分镜拆段。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，一次生成只有约10秒，至少拆成${minSegments}段；段数按总时长和叙事节拍决定，每段不超过10秒，各段时长之和与原稿总时长大致相符。`,
-"",
-"拆分规则（长镜头手动拆段的承接方法）：",
-"1. 切点落在动作停顿、叙事转折、时间跳跃或一句台词说完处，不切在动作中间；每段 cutReason 写清为什么切在这里（第1段写开场安排）。",
-"2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，如0-3秒/3-7秒/7-10秒，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。",
-"3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。",
-"4. 每段写明 openingState 和 endingState，停在动作停顿处；后段开头承接前段结尾的叙事状态（人物位置、场景状态、情绪、声音），但构图可以切新镜头。",
-source.firstFrameRefs.length
-? "5. 已指定首帧/尾帧参考，只属于第1段：第1段首帧锁定、不切镜，开头与那一帧状态一致；第2段起没有指定首帧，默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧，也不要在后段 prompt 里提首帧图。"
-: "5. 没有指定首帧画面：第2段起默认镜头切换承接——切到新镜头、新构图继续叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图，不要假装与上一段是同一连续画面。",
-"6. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
-"7. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿里含糊的地方保持含糊，不要替作者编细节。",
-"8. shortTitle 是本段的短标题（如「抵达车站」），不要带段号和时长。",
-"",
-...sharedTail,
-].join("\n");
-}
-
-function finalizeStoryboardSegments(
-  raw: InferenceSegment[],
   node: NodeRow,
   source: StoryboardSource,
   mode: StoryboardMode = "smart",
+): string {
+  const meta = parseMeta(node.meta);
+  const minSegments = Math.ceil(source.expectedSeconds / SEGMENT_LIMIT_SEC);
+  const firstSegRefs = storyboardRefLines(source.mediaRefs);
+  const smartLaterRefs = storyboardRefLines(source.carryRefs);
+  const oneTakeLaterRefs = [
+    "图1「上一段尾帧（生成时自动取连入）」：上一段的尾帧，本段第一帧与该图完全一致、不切镜、镜头运动连续",
+    ...storyboardRefLines(source.carryRefs, 1),
+  ];
+  const metaLines = [
+    meta.dialogue ? `节点台词字段：${meta.dialogue}` : "",
+    meta.sound ? `节点声音字段：${meta.sound}` : "",
+    meta.negative ? `节点禁止项字段：${meta.negative}` : "",
+    meta.openingState ? `节点开头状态字段：${meta.openingState}` : "",
+    meta.endingState ? `节点结尾状态字段：${meta.endingState}` : "",
+    meta.orientation
+      ? `画幅方向：${meta.orientation === "landscape" ? "横幅" : meta.orientation === "portrait" ? "竖幅" : "方幅"}`
+      : "",
+  ].filter(Boolean);
+  const promptMetaLines = source.promptRefs.flatMap((r) => {
+    const pm = parseMeta(r.node.meta);
+    return [
+      pm.dialogue ? `提示词节点「${r.node.title || "提示词"}」台词字段：${pm.dialogue}` : "",
+      pm.sound ? `提示词节点「${r.node.title || "提示词"}」声音字段：${pm.sound}` : "",
+      pm.negative ? `提示词节点「${r.node.title || "提示词"}」禁止项字段：${pm.negative}` : "",
+    ].filter(Boolean);
+  });
+  const profileLines = source.profiles.flatMap((p) => {
+    const textLines = characterTextLines(p.node);
+    const missingNote = p.missing.length
+      ? `（档案里已删除的参考图${p.missing.map((m) => `「${m.title}」`).join("、")}生成时会跳过，不要在 prompt 里提它们）`
+      : "";
+    return [
+      `人物档案「${characterName(p.node)}」已连入，拆出的每一段都会连上这个档案，生成时档案的参考图（按上面图号）和下面文字规则自动注入：${missingNote}`,
+      ...(textLines.length ? textLines : ["（档案还没写文字规则）"]),
+      "每段 prompt 不要整段复述档案文字（生成时会自动注入，复述会重复），但动作、服装、长相描写不得与档案冲突，提到档案参考图时用上面给的图号。",
+    ];
+  });
+  const modeLabel = mode === "one-take" ? "一镜到底拆段" : "智能分镜拆段";
+  const defaultSeam = mode === "one-take" ? "一镜到底尾帧承接" : "智能切镜";
+  const sharedTail = [
+    `视频节点标题：${node.title || "未命名"}`,
+    `时长设置：${meta.durationSec ?? 10}秒`,
+    ...(profileLines.length ? ["", ...profileLines] : []),
+    ...(source.prevSegment
+      ? [
+          `上一段：「${source.prevSegment.node.title || "上一段"}」${parseMeta(source.prevSegment.node.meta).endingState ? `，结尾状态：${parseMeta(source.prevSegment.node.meta).endingState}` : ""}`,
+        ]
+      : []),
+    "",
+    "参考图顺序与分工（按接缝类型编号，prompt 里提到参考图必须用对应编号）：",
+    "第1段按这个编号：",
+    ...(firstSegRefs.length ? firstSegRefs : ["（第1段没有连入参考图）"]),
+    "第2段起、入接缝是智能切镜时按这个编号（首帧/尾帧图不再带入，其余顺延）：",
+    ...(smartLaterRefs.length ? smartLaterRefs : ["（智能切镜后段没有参考图）"]),
+    "第2段起、入接缝是一镜到底时按这个编号（图1固定是上一段尾帧，其余顺延）：",
+    ...oneTakeLaterRefs,
+    ...(metaLines.length || promptMetaLines.length
+      ? ["", "节点字段（骨架的一部分，每段都要遵守）：", ...promptMetaLines, ...metaLines]
+      : []),
+    "",
+    "原稿（连入的提示词节点全文在前，视频节点正文为补充）：",
+    ...source.promptRefs.map((r) => `\n${r.node.body.trim()}`),
+    ...(node.body.trim() ? [`\n${node.body.trim()}`] : []),
+  ];
+  return [
+    `把下面这条超过30秒的视频原稿做${modeLabel}。原稿总时长约${fmtStoryboardSec(source.expectedSeconds)}秒，一次生成最长约30秒，至少拆成${minSegments}段；段数按总时长和叙事节拍决定，每段不超过30秒（能整段装下的不要为了凑段数硬拆），各段时长之和与原稿总时长大致相符。承接方式下沉到每个接缝：每个接缝单独选一镜到底尾帧承接或智能切镜，本次入口默认倾向${defaultSeam}，但原稿写明的逐处承接优先，混排完全正常（例如第一段20秒前10秒多次段内切镜、后10秒一镜到底接第二段，第二段再智能切镜到第三段）。`,
+    "",
+    "拆分规则（逐接缝承接）：",
+    "1. 切点落在动作停顿、叙事转折、时间跳跃、台词说完处，或一镜到底能连续冻结再延续的时刻；不切在动作中间（尾帧承接的切点选动作可连续处）。每段 cutReason 写清为什么切在这里（第1段写开场安排）。原稿有时间跳跃/场景转换/平行时空处，把每一处写进 continuityWarnings，说明该处接缝不适合一镜到底、应智能切镜；没有这类地方 continuityWarnings 留空数组。",
+    "2. 每段 prompt 改写成独立完整的视频生成提示词，只写本段动作，并带段内时间节拍（从0秒重新排，节拍终点不超过本段时长）；不要把原稿全文或原稿总时间轴抄进任何一段，不要提原稿总时长。prompt 正文不要自己写「承接方式：」「结尾切镜准备」「结尾一镜到底准备」「段内切镜：」「景别锁定：」「速度恒定（开头）：」「速度恒定（结尾）：」行，服务端会按接缝/清单/区间统一注入：景别锁定与速度恒定句由拼词按一镜到底/首帧锁定接缝自动注入（承接段得景别锁定和速度恒定开头半、被一镜到底接缝承接的段得速度恒定结尾半、最后一段不注入结尾半），不要写进每段 prompt；段内节拍也不要写结尾减速收束或后段开头加速起步，一镜到底接缝两侧保持匀速连续。",
+    "3. 每段 prompt 重复完整骨架：风格、画幅、人物一致性、参考图顺序与分工、声音、禁止项（无字幕/无水印等原样保留）；只换本段动作。共享视觉锚点（同一人物/场景标志物/光线/色调等）每段都写。参考图编号按下面按接缝类型给的顺序。",
+    "4. 每个接缝选承接方式，写进后一段的 seamChoice/seamSource/seamReason。seamChoice 只能是 one-take（一镜到底：下一段第一帧与上一段尾帧完全一致、不切镜、镜头运动连续，生成前自动取尾帧连图1）或 shot-cut（智能切镜：切到新镜头、新构图，靠人物/场景锚点/光线/风格/声音承接）。第1段没有上一段时 seamChoice 按它与第2段的出接缝倾向填（或填入口默认），seamReason 写开场安排；已有上一段时第1段 seamChoice 是它与上一段的接缝。原稿优先：原稿写明哪段一镜到底/尾帧承接/后多少秒一镜到底接下一段，对应接缝必须 one-take、seamSource=brief；写明智能切镜到下一段/镜头切换承接，对应接缝必须 shot-cut、seamSource=brief；写全程一镜到底则每个接缝 one-take，写全程智能切镜/镜头切换则每个接缝 shot-cut。原稿没写处按入口默认倾向与内容判断（seamSource=model）：时空跳跃、场景转换、叙事转折适合智能切镜；同一连续动作/镜头运动不断适合一镜到底。动作衔接（上一镜未完成动作下一镜继续）就是一镜到底，不要把它写成智能切镜。seamReason 写清依据原稿哪一处或为什么这样选。",
+    source.firstFrameRefs.length
+      ? "5. 已指定首帧/尾帧参考，只属于第1段：第1段首帧锁定、不切镜，开头与那一帧状态一致（若第1段与上一段的接缝按原稿是一镜到底，图1就是上一段尾帧，其余首帧图不再带入）；后段按各自 seamChoice 编号与承接，不要在智能切镜后段 prompt 里提首帧图。"
+      : source.prevSegment
+        ? "5. 没有指定首帧画面，且原节点已有上一段：第1段与上一段之间、以及后段每个接缝，都逐个选 seamChoice（第4条）；一镜到底接缝生成前自动取上一段尾帧连图1，智能切镜接缝切新构图、不复刻尾帧。"
+        : "5. 没有指定首帧画面：第1段是开场；后段每个接缝逐个选 seamChoice（第4条）；一镜到底接缝生成前自动取上一段尾帧连图1，智能切镜接缝切新构图、不复刻尾帧。",
+    "6. 智能切镜接缝还要选切镜类型，写进后一段的 cutType/cutChoiceReason/cutDetail/cutSource。cutType 只能是 hard（普通镜头切换/硬切）、similar（相似衔接）、gaze（视觉衔接/视线引导）、whip（甩镜转场）、occlusion（遮挡转场）之一。一镜到底/开场/首帧锁定段 cutType 填 hard、cutSource 填 model、cutChoiceReason 写不切镜、cutDetail 留空。自动选型：视线有明确落点选 gaze；轮廓/构图/色彩可呼应选 similar；有柱子/门/身体/墙/树/车辆等遮挡物选 occlusion；快节奏追逐/打斗/旅行选 whip；都不沾边选 hard，不要硬凑转场。cutDetail 写名词短语落点（呼应点/视线落点/甩镜方向/遮挡物），hard 留空。",
+    "7. 原稿切镜指令优先于自动选型：明确写硬切/直接切/不要转场效果，对应智能切镜接缝必须 cutType=hard、cutSource=brief，不注入转场约束；写了具体切法（如「甩镜切到街道」「遮挡转场」）按该切法、cutSource=brief。全程写法每个智能切镜接缝都照做；只写某一处只管那一处。同一处同时写硬切又写具体转场按硬切。否定写法不算指令，台词里的话不算指令。",
+    "8. 每段写明 openingState 和 endingState，并写出相邻接缝需要的首尾状态：一镜到底入接缝 openingState 与上一段 endingState 完全一致（位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度、道具状态）；一镜到底出接缝 endingState 停在可冻结延续状态；智能切镜按切镜类型写呼应点/视线落点/甩动方向/遮挡占满与移开露出，hard 不加转场状态。段内节拍描写要为这些状态留位置。",
+    "9. 每段填 internalCuts 段内切镜清单与 noCutIntervals 无切镜区间清单。internalCuts：本段内部每一次切镜一条（atSec段内秒数/beatLabel节拍点/type/reason/detail/source），段内不切镜填空数组；type 只能是 hard/similar/gaze/whip/occlusion/action，选型与原稿优先同第6、7条，action 只能原稿写明时标 brief、不得自动选。noCutIntervals：本段内一镜到底不切镜的区间一条（startSec/endSec段内秒数/reason/source），没有填空数组；原稿写后10秒一镜到底时，对应段必须标出该区间（如20秒段标10–20秒，source=brief），区间外段内多次切镜正常。一镜到底入接缝的段开头区间从0秒起、一镜到底出接缝的段结尾区间到段尾，服务端会补齐边界区间，但原稿写明的区间你要原样标出。段内切镜不得落在无切镜区间内部；原稿自相矛盾时照列清单并在 continuityWarnings 说明，预览会警告且区间内切镜不注入。段内切镜别太密：平均每镜不要不足约2.5秒，原稿要求更密照列。",
+    "10. 段内最后一次切镜要与出接缝配合：出接缝智能切镜遮挡/甩镜/相似/视觉时，段内末镜保留遮挡物/甩动/呼应点/视线落点到段尾；出接缝一镜到底时，段尾无切镜区间内不要切镜、保持连续镜头到尾帧。",
+    "11. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
+    "12. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿含糊处保持含糊。为遮挡/甩镜安排状态只能用原稿已有或场景自然存在的元素。",
+    "13. shortTitle 是本段短标题（如「走进车站」），不要带段号和时长。",
+    ...(source.cutScan.directives.length
+      ? [
+          `服务端已从原稿识别到切镜指令：${source.cutScan.directives.map((d) => `「${d.matched}」→${d.type}${d.global ? "（全程）" : d.internal ? "（段内）" : "（接缝）"}`).join("、")}。接缝指令按第7条执行、cutSource 标 brief；段内指令按第9条列入所属段 internalCuts、source 标 brief。`,
+        ]
+      : []),
+    ...(source.seamScan.globalChoice || source.seamScan.hasLocalOneTake || source.seamScan.hasLocalSmart
+      ? [
+          `服务端已从原稿识别到承接方式指令：${source.seamScan.globalChoice ? `全程${source.seamScan.globalChoice === "one-take" ? "一镜到底" : "智能切镜"}` : [source.seamScan.hasLocalOneTake ? "有局部一镜到底接缝" : "", source.seamScan.hasLocalSmart ? "有局部智能切镜接缝" : ""].filter(Boolean).join("、")}。按第4条执行，seamSource 标 brief；局部混排时不要整链统一。`,
+        ]
+      : []),
+    "",
+    ...sharedTail,
+  ].join("\n");
+}
+
+function finalizeStoryboardSegments(
+  raw: RawStoryboardSegment[],
+  node: NodeRow,
+  source: StoryboardSource,
+  mode: StoryboardMode = "smart",
+  opts?: { enforceBriefCuts?: boolean },
 ): StoryboardSegment[] {
   const baseTitle = node.title.trim() || "视频段";
-  let cursor = 0;
-  let prevEndingState = "";
-  return raw.map((seg, i) => {
-    const seam = storyboardSeamFor(
+  const enforceBriefCuts = opts?.enforceBriefCuts ?? true;
+  const choices = raw.map((seg) =>
+    storyboardChoiceFor(seg, mode, source.seamScan, enforceBriefCuts),
+  );
+  const seams = raw.map((_, i) =>
+    storyboardSeamFor(
       i,
       source.firstFrameRefs.length > 0,
       !!source.prevSegment,
       mode,
-    );
+      choices[i],
+    ),
+  );
+  // Cut type per smart seam into each segment. Planning: a global brief
+  // instruction （全程硬切/不要任何转场/全程遮挡…) is forced here even
+  // if the model chose otherwise; localised brief instructions were
+  // already required by validation to land on their seam. Applying a
+  // preview honours the user's preview choices instead.
+  const cuts: (CutInfo | null)[] = raw.map((seg, i) => {
+    if (seams[i] !== "shot-cut") return null;
+    if (enforceBriefCuts && source.cutScan.globalType) {
+      const type = source.cutScan.globalType;
+      return makeCutInfo({
+        type,
+        source: "brief",
+        reason: `原稿明确要求全程${cutTypeLabel(type, "brief")}，按原稿执行。`,
+        detail: seg.cutType === type ? (seg.cutDetail ?? "") : "",
+      });
+    }
+    const type = seg.cutType ?? "hard";
+    let cutSource: CutSource = seg.cutSource ?? "model";
+    if (
+      enforceBriefCuts &&
+      cutSource === "brief" &&
+      !source.cutScan.types.includes(type)
+    ) {
+      cutSource = "model";
+    }
+    const reason = (seg.cutChoiceReason ?? "").trim();
+    return makeCutInfo({
+      type,
+      source: cutSource,
+      reason:
+        cutSource === "brief" && reason && !reason.includes("原稿")
+          ? `原稿明确要求${cutTypeLabel(type, "brief")}：${reason}`
+          : reason,
+      detail: seg.cutDetail ?? "",
+      label: seg.cutLabel ?? undefined,
+    });
+  });
+  // Internal cuts per segment, normalised once so preview, apply and
+  // the saved meta all carry the same list. A global hard-cut brief
+  // governs internal cuts too; applying a preview honours choices.
+  const internalCutsList: InternalCut[][] = raw.map((seg) => {
+    const cuts = normalizeInternalCuts(seg.internalCuts);
+    if (enforceBriefCuts && source.cutScan.globalType === "hard") {
+      return cuts.map((cut) =>
+        cut.type === "hard"
+          ? makeInternalCut({ ...cut, source: "brief" })
+          : makeInternalCut({
+              atSec: cut.atSec,
+              beatLabel: cut.beatLabel,
+              type: "hard",
+              reason: "原稿明确要求全程硬切，段内同样硬切、不注入转场约束。",
+              source: "brief",
+            }),
+      );
+    }
+    return cuts;
+  });
+  // No-cut intervals per segment: brief/model intervals kept, boundary
+  // intervals guaranteed for one-take seams, whole-segment interval
+  // when the entry/global choice makes the segment one continuous shot.
+  const intervalsList: NoCutInterval[][] = raw.map((seg, i) => {
+    const duration = Math.min(seg.durationSec, SEGMENT_LIMIT_SEC);
+    let intervals = normalizeNoCutIntervals(seg.noCutIntervals ?? [], duration);
+    const incomingOne =
+      seams[i] === "one-take" && (i > 0 || !!source.prevSegment);
+    const outgoingOne = seams[i + 1] === "one-take";
+    const wholeOneTake =
+      (enforceBriefCuts && source.seamScan.globalChoice === "one-take") ||
+      (mode === "one-take" &&
+        (seams[i] === "one-take" || i === 0) &&
+        (outgoingOne || i === raw.length - 1) &&
+        choices.every((c) => c === "one-take"));
+    if (wholeOneTake) {
+      intervals = normalizeNoCutIntervals(
+        [
+          ...intervals,
+          {
+            startSec: 0,
+            endSec: duration,
+            reason:
+              enforceBriefCuts && source.seamScan.globalChoice === "one-take"
+                ? "原稿要求全程一镜到底，本段整段无切镜。"
+                : "一镜到底拆段，本段整段无切镜。",
+            source:
+              enforceBriefCuts && source.seamScan.globalChoice === "one-take"
+                ? "brief"
+                : "model",
+          },
+        ],
+        duration,
+      );
+      return intervals;
+    }
+    const seamSource = seg.seamSource ?? "model";
+    if (incomingOne) {
+      intervals = ensureBoundaryNoCutInterval(
+        intervals,
+        duration,
+        "incoming",
+        internalCutsList[i] ?? [],
+        seamSource === "user" ? "user" : seamSource,
+      );
+    }
+    if (outgoingOne) {
+      const nextSource = raw[i + 1]?.seamSource ?? "model";
+      intervals = ensureBoundaryNoCutInterval(
+        intervals,
+        duration,
+        "outgoing",
+        internalCutsList[i] ?? [],
+        nextSource === "user" ? "user" : nextSource,
+      );
+    }
+    return intervals;
+  });
+  const descriptors: (SeamDescriptor | null)[] = seams.map((seam, i) => ({
+    mode: seam,
+    cut: cuts[i] ?? null,
+  }));
+  let cursor = 0;
+  let prevEndingState = "";
+  return raw.map((seg, i) => {
+    const seam = seams[i] ?? "opening";
+    const cut = cuts[i] ?? null;
+    const outgoing = descriptors[i + 1] ?? null;
+    const outgoingCut = outgoing?.mode === "shot-cut" ? outgoing.cut : null;
     const seamLabel = storyboardSeamLabel(
       seam,
       i,
       source.firstFrameRefs.length > 0,
       !!source.prevSegment,
+      cut,
     );
     const startSec = cursor;
     cursor += seg.durationSec;
-    let prompt = seg.prompt.trim();
-    // The seam is stated in the prompt itself, not only in panel chrome;
-    // composePrompt skips its own seam line when the body already has one.
-    // A continuation segment's seam line carries the 景别锁定句 with it
-    // (enforced here, not left to the planning model), and composePrompt
-    // sees the marker in the body and does not inject a second copy.
-    if (seam === "one-take") {
-      const firstFrameIndex = source.mediaRefs.findIndex(
-        (r) => r.source === "direct" && isFirstFrameRef(r),
-      );
-      const lockLine = prompt.includes("景别锁定")
-        ? ""
-        : `\n${SHOT_SCALE_LOCK_LINE}`;
-      const seamLine =
-        i === 0 && !source.prevSegment
-          ? firstFrameIndex >= 0
-            ? `承接方式：一镜到底，图${firstFrameIndex + 1}是首帧，画面从这一帧开始，不切镜，镜头运动连续；后段自动用本段尾帧承接。`
-            : "承接方式：一镜到底，本段是连续镜头的开场，后段自动用本段尾帧承接，不切镜。"
-          : `承接方式：一镜到底，图1是上一段尾帧，本段第一帧与该图完全一致，不切镜，镜头运动连续。${lockLine}`;
-      if (prompt.startsWith("承接方式：")) {
-        // Replace whatever seam sentence the model wrote with the exact
-        // one, keeping any content that shared its line.
-        prompt = prompt.replace(/^承接方式：[^。\n]*。?/, seamLine);
-      } else {
-        prompt = `${seamLine}\n${prompt}`;
-      }
-    } else if (seam === "shot-cut" && !prompt.includes("镜头切换承接")) {
-      prompt = `承接方式：镜头切换承接。切到新镜头、新构图继续上一段的叙事，靠人物、场景锚点、光线、风格和声音承接，不复刻上一段最后一帧的构图。\n${prompt}`;
-    } else if (seam === "first-frame" && !prompt.includes("首帧锁定")) {
-      prompt = `承接方式：首帧锁定、不切镜。开头与指定首帧/上一段尾帧的状态一致，从那里继续。\n${prompt}`;
-    }
-    const short = seg.shortTitle.trim().replace(/第\d+段/g, "").trim();
-    // 一镜到底： a later segment opens on the exact state the previous
-    // one ended in — enforced here, not left to the model's wording.
-    const openingState =
-      mode === "one-take" && i > 0
-        ? prevEndingState
-        : mode === "one-take" &&
+    const internalCuts = internalCutsList[i] ?? [];
+    const noCutIntervals = intervalsList[i] ?? [];
+    const firstFrameIndex = source.mediaRefs.findIndex(
+      (r) => r.source === "direct" && isFirstFrameRef(r),
+    );
+    const prompt = applySegmentConstraints(seg.prompt.trim(), {
+      incoming: descriptors[i] ?? null,
+      outgoing,
+      internalCuts,
+      noCutIntervals,
+      firstFrameIndex: firstFrameIndex >= 0 ? firstFrameIndex : undefined,
+      openingOneTake: i === 0 && !source.prevSegment && seam === "one-take",
+      hasPrevSegment: i > 0 || !!source.prevSegment,
+    });
+    const short = (seg.shortTitle ?? "").trim().replace(/第\d+段/g, "").trim();
+    // A one-take seam opens on the exact state the previous segment
+    // ended in — enforced here, not left to the model's wording.
+    const openingBase =
+      seam === "one-take" && i > 0
+        ? stripCutStateNote(prevEndingState)
+        : seam === "one-take" &&
             i === 0 &&
             source.prevSegment &&
             parseMeta(source.prevSegment.node.meta).endingState
-          ? (parseMeta(source.prevSegment.node.meta).endingState as string)
-          : seg.openingState.trim();
+          ? stripCutStateNote(
+              parseMeta(source.prevSegment.node.meta).endingState as string,
+            )
+          : stripCutStateNote(seg.openingState.trim());
+    const openingState = withSeamStateNote(
+      openingBase,
+      descriptors[i] ?? null,
+      "incoming",
+    );
+    const endingState = withSeamStateNote(
+      seg.endingState.trim(),
+      outgoing,
+      "outgoing",
+    );
     prevEndingState = seg.endingState.trim();
+    const seamSource: CutSource | null =
+      seam === "one-take" || seam === "shot-cut"
+        ? enforceBriefCuts && source.seamScan.globalChoice
+          ? "brief"
+          : (seg.seamSource ?? "model")
+        : null;
+    const seamReason =
+      seam === "one-take" || seam === "shot-cut"
+        ? (seg.seamReason ?? "").trim() ||
+          (seamSource === "brief"
+            ? `原稿明确要求这个接缝${seam === "one-take" ? "一镜到底尾帧承接" : "智能切镜"}，按原稿执行。`
+            : mode === "one-take" && seam === "one-take"
+              ? "一镜到底拆段默认尾帧承接，可在预览逐接缝改。"
+              : seam === "shot-cut"
+                ? "智能分镜默认智能切镜，可在预览逐接缝改。"
+                : "按原稿内容判断这个接缝一镜到底，可在预览逐接缝改。")
+        : null;
     return {
       title: `${baseTitle} · 第${i + 1}段${short ? ` · ${short}` : ""}`.slice(0, 200),
       durationSec: seg.durationSec,
@@ -7515,10 +9929,31 @@ function finalizeStoryboardSegments(
       cutReason: seg.cutReason.trim(),
       prompt,
       openingState,
-      endingState: seg.endingState.trim(),
+      endingState,
       dialogue: seg.dialogue.trim(),
       seamMode: seam,
       seamLabel,
+      seamSource,
+      seamReason,
+      cutType: cut?.type ?? null,
+      cutLabel: cut?.label ?? null,
+      cutChoiceReason: cut?.reason ?? null,
+      cutDetail: cut?.detail ?? null,
+      cutSource: cut?.source ?? null,
+      internalCuts,
+      noCutIntervals,
+      internalCutWarnings: internalCutWarningsForSegment({
+        segmentIndex: i,
+        durationSec: seg.durationSec,
+        cuts: internalCuts,
+        mode: seam === "one-take" ? "one-take" : "smart",
+        outgoingCut,
+        endingState,
+        prompt,
+        noCutIntervals,
+        incomingSeamMode: seam,
+        outgoingSeamMode: outgoing?.mode ?? null,
+      }),
     };
   });
 }
@@ -9403,7 +11838,10 @@ export const Actions = {
           args.label === "尾帧")
       ) {
         const toMeta = parseMeta(to.meta);
-        if (toMeta.openingState?.startsWith("镜头切换承接")) {
+        if (
+          seamChoiceOfMeta(toMeta) !== "shot-cut" &&
+          /^(镜头切换承接|智能切镜)/.test(toMeta.openingState ?? "")
+        ) {
           const refs = await incomingRefs(ctx, to.id);
           const prev = refs.find((r) => r.node.kind === "video");
           await db
@@ -9893,7 +12331,10 @@ export const Actions = {
         planned.some((p) => p.role === "首帧" || p.role === "尾帧")
       ) {
         const meta = parseMeta(node.meta);
-        if (meta.openingState?.startsWith("镜头切换承接")) {
+        if (
+          seamChoiceOfMeta(meta) !== "shot-cut" &&
+          /^(镜头切换承接|智能切镜)/.test(meta.openingState ?? "")
+        ) {
           const refs = await incomingRefs(ctx, node.id);
           const prev = refs.find((r) => r.node.kind === "video");
           await db
@@ -10251,7 +12692,10 @@ export const Actions = {
             // shot-cut continuation into first-frame lock; drop the
             // auto-written shot-cut opening note (never user-edited text).
             const targetMeta = parseMeta(target.meta);
-            if (targetMeta.openingState?.startsWith("镜头切换承接")) {
+            if (
+              seamChoiceOfMeta(targetMeta) !== "shot-cut" &&
+              /^(镜头切换承接|智能切镜)/.test(targetMeta.openingState ?? "")
+            ) {
               await db
                 .update(schema.nodes)
                 .set({
@@ -10274,6 +12718,106 @@ export const Actions = {
     },
   }),
 
+  setSegmentSeam: defineAction({
+    description:
+      "改这个接缝的承接方式： sets ONE seam's continuation (stored on the downstream segment) to 一镜到底 tail-frame hand-off or 智能切镜 with a cut type （普通/硬切、相似、视觉、甩镜、遮挡）, leaving every other seam untouched so mixed chains work (e.g. seam 1 一镜到底, seam 2 智能切镜遮挡）. Rewrites both neighbouring prompts' seam staging and opening/ending state notes, guarantees boundary no-cut intervals for a one-take seam, and disconnects a linked previous tail frame when switching to smart cut (frame node kept). Manual generation, preview, copy prompt, queue and stitch all read the saved choice.",
+    request: z.object({
+      nodeId: z.number().int(),
+      mode: seamChoiceSchema,
+      cutType: cutTypeSchema.optional(),
+    }),
+    response: z.object({
+      nodeId: z.number(),
+      prevNodeId: z.number(),
+      seamMode: seamChoiceSchema,
+      seamLabel: z.string(),
+      cut: z
+        .object({
+          type: cutTypeSchema,
+          label: z.string(),
+          reason: z.string(),
+          detail: z.string(),
+          source: cutSourceSchema,
+        })
+        .nullable(),
+      disconnectedTailCount: z.number(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      return setSegmentSeamInternal(ctx, {
+        nodeId: args.nodeId,
+        mode: args.mode,
+        cutType: args.cutType,
+        source: "user",
+      });
+    },
+  }),
+
+  setNoCutIntervals: defineAction({
+    description:
+      "段内无切镜区间： saves a video segment's no-cut intervals (segment-local seconds, e.g. 10–20s of a 20s segment runs 一镜到底 into the next segment while earlier internal cuts stay legal). Intervals are validated against the segment duration, sorted/merged, written into the prompt's 段内切镜/无切镜区间 line, and checked by 提示词体检： an internal cut strictly inside an interval warns and is not injected. Pass an empty list to clear.",
+    request: z.object({
+      nodeId: z.number().int(),
+      intervals: z.array(noCutIntervalSchema).max(12),
+    }),
+    response: z.object({
+      nodeId: z.number(),
+      intervals: z.array(noCutIntervalSchema),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "video" || isStitchedOutputNode(node)) {
+        throw new Error("只有视频段能标无切镜区间");
+      }
+      if (node.status === "generating") {
+        throw new Error("这一段正在生成，等它完成后再改无切镜区间");
+      }
+      const meta = parseMeta(node.meta);
+      const duration = Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC);
+      for (const interval of args.intervals) {
+        if (!(interval.endSec > interval.startSec)) {
+          throw new Error(
+            `无切镜区间 ${fmtSec(interval.startSec)}–${fmtSec(interval.endSec)}秒不成立：结束秒要大于开始秒`,
+          );
+        }
+        if (interval.endSec > duration + 0.05) {
+          throw new Error(
+            `无切镜区间到${fmtSec(interval.endSec)}秒，超过这一段时长${fmtSec(duration)}秒；先改段时长，或把区间收到段内`,
+          );
+        }
+      }
+      const intervals = normalizeNoCutIntervals(
+        args.intervals.map((i) => ({ ...i, source: i.source ?? "user" })),
+        duration,
+      );
+      const nextMeta: Meta = { ...meta, noCutIntervals: intervals };
+      const incoming = await incomingSeamDescriptor(ctx, node);
+      const outgoing = await outgoingSeamDescriptor(ctx, node);
+      const body = rewriteSegmentBody(node, nextMeta, incoming, outgoing);
+      await db
+        .update(schema.nodes)
+        .set({ body, meta: JSON.stringify(nextMeta), updatedAt: new Date() })
+        .where(eq(schema.nodes.id, node.id));
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      const violating = violatingInternalCuts(meta.internalCuts ?? [], intervals);
+      return {
+        nodeId: node.id,
+        intervals,
+        message:
+          intervals.length === 0
+            ? "无切镜区间已清空，这一段段内切镜按清单正常注入。"
+            : `无切镜区间已保存：${noCutIntervalsSummary(intervals)}，区间内不切镜、只用镜头运动${
+                violating.length > 0
+                  ? `；注意有${violating.length}次段内切镜落在区间内，体检会警告且不注入`
+                  : ""
+              }。`,
+      };
+    },
+  }),
+
   composePrompt: defineAction({
     description: "Assembles the full generation prompt for a node, including any linked prompt node's full text, reference-lock rules and seam states, for copying into chat.",
     request: z.object({ nodeId: z.number().int() }),
@@ -10286,7 +12830,7 @@ export const Actions = {
 
   previewGeneration: defineAction({
     description:
-      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), seam mode and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-10-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references) plus 提示词体检 warnings from pure local rules (no model call, zero quota: dialogue vs 无对白， lock-face wording with no 人物档案/lock-face picture, duplicate lock roles, 图N beyond the linked pictures, timeline vs segment duration without repeating the over-10-second warning, first-frame lock vs shot-cut wording, subtitle conflicts, 图N role mismatches — each quoting both snippets, warning only, never blocking or auto-editing). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
+      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), incoming seam mode/label/source/reason and outgoing seam （逐接缝承接：一镜到底尾帧承接 or 智能切镜）, smart cut type （普通/硬切、相似、视觉、甩镜、遮挡；旧节点按普通镜头切换）, the segment's 段内切镜清单 and 无切镜区间 (internal cuts with beat points/types plus no-cut intervals; recorded list/intervals are authoritative in the composed prompt, cuts inside an interval warn and are not injected, only a legacy whole-segment one-take list is record-only) and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-30-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references) plus 提示词体检 warnings from pure local rules (no model call, zero quota: dialogue vs 无对白， lock-face wording with no 人物档案/lock-face picture, duplicate lock roles, 图N beyond the linked pictures, timeline vs segment duration without repeating the over-30-second warning, first-frame lock vs shot-cut wording, hard-cut vs named transition technique, saved cut type vs opening/ending states, segment-internal cuts inside a no-cut interval, legacy whole-segment one-take vs internal cuts, missing boundary intervals for one-take seams, internal hard-cut vs named technique, internal cuts dense enough to push the average shot under ~2.5s, last internal cut vs outgoing seam staging, subtitle conflicts, 图N role mismatches — each quoting both snippets, warning only, never blocking or auto-editing). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
     request: z.object({
       nodeId: z.number().int(),
       draft: z
@@ -10536,7 +13080,7 @@ export const Actions = {
 
   requestGeneration: defineAction({
     description:
-      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A 一镜到底 segment (meta.oneTake with a previous segment) first extracts/links the previous segment's current-version tail frame as 图1 （取上一段尾帧并生成， refreshing a stale frame); when the previous segment has no result yet it is refused with a 等待上一段 message and never starts shot-cut instead. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version. The generation-parameter snapshot captured at start (exact prompt, references in send order with roles/sources, model, seam) is saved on the resulting version.",
+      "Starts background generation for a video segment, or 图生图 (image-to-image) for an image node honoring its linked reference images and their lock roles; the result returns through completeGeneration and is saved as a new current result version (previous results stay restorable in version history). When the image node has a preset image model selected, 图生图 instead calls that preset directly from the server (text + image_url parts, references in link order) and referenceImages must carry exactly the linked reference pictures in order. Video always uses the built-in model. Refused while the segment holds a place in a batch generation queue (queued/running), so a segment never generates twice at once. A segment whose incoming seam is 一镜到底 (meta.seamMode, or legacy meta.oneTake, with a previous segment) first extracts/links the previous segment's current-version tail frame as 图1 （取上一段尾帧并生成， refreshing a stale frame); when the previous segment has no result yet it is refused with a 等待上一段 message and never starts shot-cut instead; a 智能切镜 seam starts directly without a tail frame. A preset reply may mix text with several markdown images in message.content; all are kept in order, extras in new sibling image nodes, each recording its own first version. The generation-parameter snapshot captured at start (exact prompt, references in send order with roles/sources, model, seam) is saved on the resulting version.",
     request: z.object({
       nodeId: z.number().int(),
       referenceImages: z
@@ -10571,7 +13115,7 @@ export const Actions = {
       if (node.status === "generating") {
         return { ok: false, error: "这一段正在生成中，等它完成后再重新生成" };
       }
-      // 一镜到底 manual start （取上一段尾帧并生成）: the tail frame is
+      // 一镜到底-seam manual start （取上一段尾帧并生成）: the tail frame is
       // ensured first — extracted from the previous segment's current
       // version and linked as 图1, refreshing a stale one — and only
       // then does generation start. No previous result means no start:
@@ -10598,7 +13142,7 @@ export const Actions = {
               return {
                 ok: false,
                 error:
-                  "等待上一段：一镜到底需要上一段的尾帧作首帧，但上一段节点已删除或不在画布上，这一段没有启动，也不会按镜头切换生成。恢复上一段，或在面板取消一镜到底标记后再生成。",
+                  "等待上一段：一镜到底需要上一段的尾帧作首帧，但上一段节点已删除或不在画布上，这一段没有启动，也不会按智能切镜生成。恢复上一段，或把这个接缝改成智能切镜后再生成。",
               };
             }
             let tailNote: string;
@@ -10625,7 +13169,7 @@ export const Actions = {
 
   refreshOneTakeTailFrame: defineAction({
     description:
-      "一键按上一段当前版重新取尾帧： for a 一镜到底 segment, extracts the previous segment's current-version tail frame on the host and links it in front as 图1 (creating the visible auto tail-frame reference node, refreshing it in place when it already exists, or replacing a stale manual tail's link while keeping that node on the canvas). Does not start generation and never changes an already-generated result of this segment. Errors plainly when the previous segment has no result yet （等待上一段）.",
+      "一键按上一段当前版重新取尾帧： for a segment whose incoming seam is 一镜到底， extracts the previous segment's current-version tail frame on the host and links it in front as 图1 (creating the visible auto tail-frame reference node, refreshing it in place when it already exists, or replacing a stale manual tail's link while keeping that node on the canvas). Does not start generation and never changes an already-generated result of this segment. Errors plainly when the previous segment has no result yet （等待上一段）.",
     request: z.object({ nodeId: z.number().int() }),
     response: z.object({
       ok: z.literal(true),
@@ -10658,7 +13202,7 @@ export const Actions = {
 
   completeGeneration: defineAction({
     description:
-      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (in a 一镜到底 queue that first extracts this segment's tail frame and links it to the next segment as 图1; on failure later one-take segments settle as waiting instead of starting), or settles the queue as cancelled when the user cancelled while it was generating. The parameter snapshot parked at generation start is written onto the saved version; a failed completion discards it and adds no version.",
+      "Receives a generated image or video file from the background generation task and saves it on its canvas node as a new current result version （图生图 for image nodes, 视频生成 for video segments; previous results stay restorable in version history); pass error instead when generation failed, which adds no version and leaves the current version unchanged. When the segment is the running item of a batch generation queue, this also marks that queue item done/failed and starts the next queued segment (per seam: when the next segment's incoming seam is 一镜到底 that first extracts this segment's tail frame and links it as 图1, and on failure that segment settles as waiting instead of starting, while later 智能切镜 segments still run), or settles the queue as cancelled when the user cancelled while it was generating. The parameter snapshot parked at generation start is written onto the saved version; a failed completion discards it and adds no version.",
     request: z.object({
       nodeId: z.number().int(),
       media: z
@@ -10731,10 +13275,11 @@ export const Actions = {
               finishedAt: new Date(),
             });
             await touchQueue(ctx, runningItem.queueId);
-            // Failure does not stall a plain queue: advance starts the
-            // next segment (or settles a cancelling queue). In a
-            // 一镜到底 queue advance instead settles later segments as
-            // waiting （等待上一段） — they never start shot-cut.
+            // Failure does not stall the queue: advance starts the
+            // next segment (or settles a cancelling queue). Per seam,
+            // a one-take next segment settles as waiting （等待上一段）
+            // instead of starting shot-cut, while smart-cut segments
+            // behind it still launch.
             await advanceQueue(ctx, runningItem.queueId);
           }
           ctx.invalidateQueries();
@@ -10803,15 +13348,16 @@ export const Actions = {
 
   previewGenerationQueue: defineAction({
     description:
-      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-10-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons, seam notes, per-segment 提示词体检 healthWarnings (pure local rules, no model call; shown for queued/skipped/blocked segments alike and never blocking), plus queue/skip/blocked counts. With oneTake=true the seam notes describe the automatic tail-frame hand-off instead (a missing tail frame is not a blocker; a previous segment that cannot supply one is). Creates nothing and starts no generation.",
+      "整链排队生成预检 (read-only): resolves the 接上一段 chain from any segment (fork/merge needs pathNodeIds, a cycle errors), then reports per segment whether it would queue, be skipped for already having a result (default mode), or be blocked — empty brief, over-30-second unsplit, linked reference without a picture, reversed prompt link, declared first-frame lock without a tail-frame picture, already generating, or already in a queue — with reasons, per-seam continuation notes (each seam separately 一镜到底 tail-frame hand-off or 智能切镜 with its cut type; a one-take seam's missing tail frame is not a blocker, a previous segment that cannot supply one is; a smart-cut seam never waits for a tail frame), per-segment 提示词体检 healthWarnings (pure local rules, no model call; shown for queued/skipped/blocked segments alike and never blocking), plus queue/skip/blocked counts. The legacy oneTake flag, when explicitly passed, simulates the old whole-chain override; omit it for per-seam derivation. Creates nothing and starts no generation.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
       includeCompleted: z.boolean().default(false),
-      oneTake: z.boolean().default(false),
+      oneTake: z.boolean().optional(),
     }),
     response: z.object({
       chainKey: z.string(),
+      /** Derived: at least one seam is 一镜到底. */
       oneTake: z.boolean(),
       segments: z.array(queuePreviewSegmentOut),
       queueCount: z.number(),
@@ -10828,7 +13374,7 @@ export const Actions = {
       );
       return {
         chainKey: chain.chainKey,
-        oneTake: args.oneTake,
+        oneTake: results.some((r) => r.seamMode === "one-take"),
         segments: results,
         queueCount: results.filter((r) => r.disposition === "queue").length,
         skipCount: results.filter((r) => r.disposition === "skip").length,
@@ -10839,12 +13385,12 @@ export const Actions = {
 
   startGenerationQueue: defineAction({
     description:
-      "整链排队生成： queues a whole 接上一段 video chain for generation in chain order, one segment at a time through the same background generation as single segments (same prompt assembly, reference order/roles and seam rule; each result appends a version). Default mode queues only segments without a result plus failed ones and records existing-result segments as skipped; includeCompleted=true （全部重新生成， explicit opt-in) also re-runs segments that already have a result, appending new versions without overwriting. The precheck excludes blocked segments with reasons recorded instead of failing mid-queue. Queue state is persisted server-side and survives refresh; a segment already queued/running cannot be queued again, and a chain with an active queue cannot start another. A failed segment is recorded and the rest continue. With oneTake=true （一镜到底开关） the whole chain is marked meta.oneTake and each later segment starts only after the previous segment's current-version tail frame has been extracted and linked in as 图1; a failed previous segment leaves later segments waiting （等待上一段） instead of starting them shot-cut. Starting with oneTake=false clears the chain's one-take marking.",
+      "整链排队生成： queues a whole 接上一段 video chain for generation in chain order, one segment at a time through the same background generation as single segments (same prompt assembly, reference order/roles and per-seam continuation; each result appends a version). Default mode queues only segments without a result plus failed ones and records existing-result segments as skipped; includeCompleted=true （全部重新生成， explicit opt-in) also re-runs segments that already have a result, appending new versions without overwriting. The precheck excludes blocked segments with reasons recorded instead of failing mid-queue. Queue state is persisted server-side and survives refresh; a segment already queued/running cannot be queued again, and a chain with an active queue cannot start another. Execution follows each seam separately: a segment after a 一镜到底 seam starts only after the previous segment's current-version tail frame has been extracted and linked in as 图1, and a failed previous segment leaves it waiting （等待上一段） instead of starting it shot-cut; a segment after a 智能切镜 seam does not depend on a tail frame, queues sequentially, and a previous failure does not block it. The legacy oneTake flag, when explicitly passed, first sets every seam to that choice (old whole-chain switch); omit it to keep per-seam choices.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
       includeCompleted: z.boolean().default(false),
-      oneTake: z.boolean().default(false),
+      oneTake: z.boolean().optional(),
     }),
     response: z.object({ queue: queueOut }),
     privileged: [privileged.extractTailFrame],
@@ -10867,23 +13413,26 @@ export const Actions = {
             "这条链已有批量队列在进行（排队中/生成中的段不能重复入队），等它结束或先取消队列，再重新排队",
           );
         }
+        if (args.oneTake != null) {
+          await applyLegacyQueueSeamOverride(ctx, chain.segments, args.oneTake);
+          const refreshed = await resolveStitchChain(
+            ctx,
+            args.nodeId,
+            args.pathNodeIds,
+            "queue",
+          );
+          chain.segments = refreshed.segments;
+        }
         const entries = chainEntries(chain.segments);
         const results = await precheckQueueEntries(
           ctx,
           entries,
           args.includeCompleted,
-          args.oneTake,
         );
-        // The switch is the chain's seam control: mark/unmark the whole
-        // chain so panel, preview and manual generation agree with the
-        // queue run. (A one-take split chain starts marked; the panel
-        // switch reflects that and defaults on for it.)
-        await markChainOneTake(ctx, chain.segments, args.oneTake);
         const queue = await createAndStartQueue(ctx, {
           canvasId: chain.canvasId,
           chainKey: chain.chainKey,
           mode: args.includeCompleted ? "all" : "missing",
-          oneTake: args.oneTake,
           entries,
           results,
         });
@@ -10894,7 +13443,7 @@ export const Actions = {
 
   cancelGenerationQueue: defineAction({
     description:
-      "取消队列： cancels every not-yet-started segment of a batch generation queue so nothing further starts. A segment already generating cannot truly be cancelled — it finishes and saves its version, the queue shows as cancelling until it returns, then settles as cancelled. Already done/failed/skipped/waiting items keep their recorded state, and the chain can be queued again afterwards; in a 一镜到底 queue cancelling likewise stops at the current segment and later segments never start.",
+      "取消队列： cancels every not-yet-started segment of a batch generation queue so nothing further starts. A segment already generating cannot truly be cancelled — it finishes and saves its version, the queue shows as cancelling until it returns, then settles as cancelled. Already done/failed/skipped/waiting items keep their recorded state, and the chain can be queued again afterwards; cancelling likewise stops at the current segment whatever its seam, and later segments never start.",
     request: z.object({ queueId: z.number().int() }),
     response: z.object({ queue: queueOut }),
     async handler(ctx, args) {
@@ -10929,7 +13478,7 @@ export const Actions = {
 
   retryFailedQueue: defineAction({
     description:
-      "只重试失败段： creates a new batch queue containing only the failed segments of an earlier queue — plus, in a 一镜到底 queue, the segments left waiting （等待上一段） behind a failure, so a successful retry automatically extracts the tail frame and continues them — in their original chain order, re-running the precheck first (a segment that is now blocked is recorded as skipped with the reason instead of starting). Segments that already succeeded are not re-run. Execution is sequential like any queue, the one-take hand-off is inherited from the source queue, and results append versions.",
+      "只重试失败段： creates a new batch queue containing only the failed segments of an earlier queue plus the segments left waiting （等待上一段） behind a 一镜到底 seam, in their original chain order, re-running the precheck first (a segment that is now blocked is recorded as skipped with the reason instead of starting). Segments that already succeeded are not re-run. Seam choices are re-derived from the nodes, so changing a waiting seam to 智能切镜 before retrying lets it run without the tail frame; a successful retry of the failed segment automatically extracts the tail frame and continues a waiting one-take segment, while smart-cut segments run regardless. Execution is sequential like any queue and results append versions.",
     request: z.object({ queueId: z.number().int() }),
     response: z.object({ queue: queueOut }),
     privileged: [privileged.extractTailFrame],
@@ -10977,19 +13526,29 @@ export const Actions = {
             prevSegment =
               prevRows[0] && !prevRows[0].deletedAt ? prevRows[0] : null;
           }
-          entries.push({ segment, position: item.position, prevSegment });
+          const nextId = chainIds[item.position];
+          let nextSegment: NodeRow | null = null;
+          if (nextId != null && Number.isInteger(nextId)) {
+            const nextRows = await db
+              .select()
+              .from(schema.nodes)
+              .where(eq(schema.nodes.id, nextId))
+              .limit(1);
+            nextSegment =
+              nextRows[0] && !nextRows[0].deletedAt ? nextRows[0] : null;
+          }
+          entries.push({
+            segment,
+            position: item.position,
+            prevSegment,
+            nextSegment,
+          });
         }
-        const results = await precheckQueueEntries(
-          ctx,
-          entries,
-          true,
-          source.oneTake,
-        );
+        const results = await precheckQueueEntries(ctx, entries, true);
         const queue = await createAndStartQueue(ctx, {
           canvasId: source.canvasId,
           chainKey: source.chainKey,
           mode: "retry",
-          oneTake: source.oneTake,
           entries,
           results,
         });
@@ -11802,7 +14361,7 @@ export const Actions = {
 
   createNextSegment: defineAction({
     description:
-      "Creates the next video segment after this one, copying the prompt skeleton and reference links. If this segment's tail frame was extracted it becomes the next segment's first frame (no cut); otherwise the next segment defaults to shot-cut continuation （镜头切换承接）. From a 一镜到底 segment the new segment inherits the one-take marking and waits for this segment's tail frame (auto-extracted at generation) instead of shot-cutting. With splitOverlong, an over-10-second brief is split: this segment is scoped to the first 10 seconds and the new segment carries the remainder.",
+      "Creates the next video segment after this one, copying the prompt skeleton and reference links, and saves the new seam's continuation explicitly on the new segment. Manual next segment: from a 一镜到底 segment the new seam is 一镜到底 (waits for this segment's tail frame, auto-extracted at generation); if this segment's tail frame was extracted it becomes the next segment's first frame (no cut); otherwise the seam defaults to 智能切镜 · 普通镜头切换. With splitOverlong （机械拆段）, an over-30-second brief is split — this segment scoped to the first 30 seconds, the new segment carries the remainder — and the seam always defaults to 智能切镜 · 普通镜头切换 (changeable per seam afterwards; a brief of 30s or under is never split this way).",
     request: z.object({
       nodeId: z.number().int(),
       splitOverlong: z.boolean().optional(),
@@ -11831,8 +14390,12 @@ export const Actions = {
           return !n.deletedAt && m.frameOf === node.id && m.role === "尾帧";
         })
         .at(-1);
-      const seamMode: SeamMode =
-        meta.oneTake === true
+      const detectedForSeam = args.detectedSeconds ?? meta.durationSec ?? 60;
+      const mechanicalSplit =
+        args.splitOverlong === true && detectedForSeam > SEGMENT_LIMIT_SEC;
+      const seamMode: SeamMode = mechanicalSplit
+        ? "shot-cut"
+        : seamChoiceOfMeta(meta) === "one-take"
           ? "one-take"
           : tailFrame
             ? "first-frame"
@@ -11841,19 +14404,23 @@ export const Actions = {
         seamMode === "first-frame" || seamMode === "one-take"
           ? (meta.endingState ?? "")
           : meta.endingState
-            ? `镜头切换承接：上一段结尾是「${meta.endingState}」。切到新镜头、新构图继续，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。`
-            : "镜头切换承接：切到新镜头、新构图继续上一段的叙事，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。";
-      // Over-10-second split: this segment keeps only the first 10 seconds
+            ? `智能切镜 · 普通镜头切换：上一段结尾是「${stripCutStateNote(meta.endingState)}」。切到新镜头、新构图继续，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。`
+            : "智能切镜 · 普通镜头切换：切到新镜头、新构图继续上一段的叙事，保留人物、场景锚点、光线、风格与声音，不必复刻上一段最后一帧的构图。";
+      // Over-30-second split: this segment keeps only the first 30 seconds
       // of the brief (splitScope records that, so the reminder does not
       // fire again on the full-length original text), and the new segment
-      // carries the remainder. If the brief runs past 20 seconds the new
+      // carries the remainder. If the brief runs past 60 seconds the new
       // segment gets no scope yet, so it reminds again and can be split
-      // once more.
-      const splitOverlong = args.splitOverlong === true;
-      const detectedSeconds = args.detectedSeconds ?? meta.durationSec ?? 20;
+      // once more. A brief of 30s or under is never split this way.
+      const detectedSeconds = args.detectedSeconds ?? meta.durationSec ?? 60;
+      const splitOverlong =
+        args.splitOverlong === true && detectedSeconds > SEGMENT_LIMIT_SEC;
       const nextDurationSec = splitOverlong
-        ? Math.min(10, Math.max(1, detectedSeconds - 10 || 10))
-        : Math.min(meta.durationSec ?? 10, 10);
+        ? Math.min(
+            SEGMENT_LIMIT_SEC,
+            Math.max(1, detectedSeconds - SEGMENT_LIMIT_SEC || SEGMENT_LIMIT_SEC),
+          )
+        : Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC);
       const formatSec = (n: number) =>
         Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
       if (splitOverlong) {
@@ -11862,8 +14429,8 @@ export const Actions = {
           .set({
             meta: JSON.stringify({
               ...meta,
-              durationSec: 10,
-              splitScope: "完整原稿的0-10秒",
+              durationSec: SEGMENT_LIMIT_SEC,
+              splitScope: "完整原稿的0-30秒",
             }),
             updatedAt: new Date(),
           })
@@ -11880,7 +14447,9 @@ export const Actions = {
           canvasId: node.canvasId,
           kind: "video",
           title: nextSegmentTitle(node.title),
-          body: node.body,
+          // Skeleton copies over, but the source seam's cut staging
+          // lines do not: they describe the previous seam, not this one.
+          body: stripCutConstraintLines(node.body),
           x: node.x + node.w + 90,
           y: node.y,
           w: node.w,
@@ -11894,9 +14463,45 @@ export const Actions = {
             dialogue: undefined,
             openingState,
             endingState: "",
+            // The new seam is saved explicitly; never inherit the
+            // source segment's incoming seam/cut/intervals.
+            seamMode:
+              seamMode === "first-frame" ? undefined : seamMode,
+            seamSource: seamMode === "first-frame" ? undefined : "user",
+            seamReason:
+              seamMode === "one-take"
+                ? "手动创建下一段，延续一镜到底尾帧承接。"
+                : seamMode === "shot-cut"
+                  ? mechanicalSplit
+                    ? "机械拆段默认智能切镜 · 普通镜头切换，可逐接缝改。"
+                    : "手动创建下一段，默认智能切镜 · 普通镜头切换，可逐接缝改。"
+                  : undefined,
+            oneTake: seamMode === "one-take" ? true : undefined,
+            cutType: seamMode === "shot-cut" ? "hard" : undefined,
+            cutLabel:
+              seamMode === "shot-cut" ? "普通镜头切换" : undefined,
+            cutReason:
+              seamMode === "shot-cut"
+                ? mechanicalSplit
+                  ? "机械拆段默认普通镜头切换。"
+                  : "没有指定首帧/尾帧承接，默认普通镜头切换。"
+                : undefined,
+            cutDetail: seamMode === "shot-cut" ? "" : undefined,
+            cutSource: seamMode === "shot-cut" ? "model" : undefined,
+            internalCuts: undefined,
+            noCutIntervals:
+              seamMode === "one-take"
+                ? ensureBoundaryNoCutInterval(
+                    [],
+                    nextDurationSec,
+                    "incoming",
+                    [],
+                    "user",
+                  )
+                : undefined,
             splitScope:
-              splitOverlong && detectedSeconds <= 20
-                ? `完整原稿的10-${formatSec(detectedSeconds)}秒（本段内按0-${formatSec(nextDurationSec)}秒演）`
+              splitOverlong && detectedSeconds <= SEGMENT_LIMIT_SEC * 2
+                ? `完整原稿的30-${formatSec(detectedSeconds)}秒（本段内按0-${formatSec(nextDurationSec)}秒演）`
                 : undefined,
             error: undefined,
           }),
@@ -11931,7 +14536,7 @@ export const Actions = {
         );
       }
       await insertEdge(ctx, node.id, inserted.id, "接上一段");
-      if (tailFrame) {
+      if (tailFrame && seamMode !== "shot-cut") {
         const tailEdgeId = await insertEdge(ctx, tailFrame.id, inserted.id, "首帧");
         if (seamMode === "one-take") {
           const insertedRefs = await incomingRefs(ctx, inserted.id);
@@ -11944,6 +14549,22 @@ export const Actions = {
           ]);
         }
       }
+      if (seamMode === "one-take" || seamMode === "shot-cut") {
+        // Rewrite both neighbours' seam staging + boundary intervals
+        // through the same path as a manual seam change.
+        await setSegmentSeamInternal(ctx, {
+          nodeId: inserted.id,
+          mode: seamMode,
+          cutType: seamMode === "shot-cut" ? "hard" : undefined,
+          source: "user",
+          reason:
+            seamMode === "one-take"
+              ? "手动创建下一段，延续一镜到底尾帧承接。"
+              : mechanicalSplit
+                ? "机械拆段默认智能切镜 · 普通镜头切换，可逐接缝改。"
+                : "手动创建下一段，默认智能切镜 · 普通镜头切换，可逐接缝改。",
+        });
+      }
       await touchCanvas(ctx, node.canvasId);
       ctx.invalidateQueries();
       return { id: inserted.id, seamMode, splitOverlong, nextDurationSec };
@@ -11952,7 +14573,7 @@ export const Actions = {
 
   planSmartStoryboard: defineAction({
     description:
-      "智能分镜/一镜到底拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-10-second video brief — node body plus linked prompt nodes, meta dialogue/sound/prohibitions, reference order and lock roles — into standalone segment prompts of at most about 10 seconds each. Mode smart （智能分镜， default): hologram-style cuts on action pauses, full skeleton and shared anchors repeated every segment, shot-cut continuation （镜头切换承接） by default and first-frame lock only where a first/tail frame is specified. Mode one-take （一镜到底）: one continuous shot cut only where the action can continue, each later segment opening on the exact state the previous ended in and stating 图1是上一段尾帧 (the frame is extracted and linked automatically at generation time); time jumps/scene changes in the brief come back as plan warnings saying that spot does not suit one-take and suggesting 智能分镜. Returns a preview plan for the user to confirm, or an error with no nodes created; never uses preset image models.",
+      "智能分镜/一镜到底拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-30-second video brief (30s or under generates whole and is refused here) into standalone segment prompts of at most about 30 seconds each. Continuation is per seam: every seam separately chooses 一镜到底 tail-frame hand-off or 智能切镜 (entry mode smart/one-take is only the default bias; an explicit brief instruction for a seam wins, e.g. first segment 20s with internal cuts in the first 10s and a 10–20s no-cut interval running 一镜到底 into segment 2, then segment 2 smart-cuts to segment 3). Smart seams also get a cut type （普通/硬切、相似、视觉、甩镜、遮挡 — never 动作衔接， which is one-take) chosen by the model unless the brief names it （硬切 forces 硬切（按原稿） with no transition staging). Every segment lists 段内切镜 and 无切镜区间 under the same brief-first rule; cuts inside a no-cut interval, dense internal cuts, time jumps at one-take seams and contradictory instructions come back as preview warnings, never blockers. Returns a preview plan (each seam, cut type and internal cut editable) or an error with no nodes created; never uses preset image models.",
     request: z.object({
       nodeId: z.number().int(),
       detectedSeconds: z.number().min(10).max(3600).optional(),
@@ -11973,19 +14594,19 @@ export const Actions = {
       const briefError = await generationBriefError(ctx, node);
       if (briefError) return { ok: false, error: briefError, plan: null };
       const source = await gatherStoryboardSource(ctx, node, args.detectedSeconds);
-      if (source.expectedSeconds <= 10) {
+      if (source.expectedSeconds <= SEGMENT_LIMIT_SEC) {
         return {
           ok: false,
           error:
-            `没检测到超过10秒的原稿时长。把总时长写进标题、提示词或时长设置（如20秒）再${modeLabel}，或直接生成这一段。`,
+            `没检测到超过30秒的原稿时长。30秒以内一次就能整段生成，不用拆段；把总时长写进标题、提示词或时长设置（如60秒）再${modeLabel}，或直接生成这一段。`,
           plan: null,
         };
       }
       const prompt = buildStoryboardPrompt(node, source, mode);
       const system =
         mode === "one-take"
-          ? "你是一位视频导演，专门把长视频原稿拆成一镜到底的连续镜头段落：每段约10秒、能独立生成，段与段之间用上一段尾帧作下一段首帧无切镜承接。你只按原稿拆分改写：切点选在动作可连续的时刻，不选时间跳跃或场景转换处（原稿有这类地方就在 continuityWarnings 里指出不适合一镜到底）；每段重复完整骨架与共享视觉锚点；后段开头状态与前段结尾状态完全一致。台词逐字保留，不新增剧情、人物或元素。"
-          : "你是一位视频分镜导演，专门把长视频原稿拆成每段约10秒、能独立生成的分镜提示词。你只按原稿拆分改写：切点落在动作停顿、叙事转折、时间跳跃或台词说完处；每段重复完整骨架与共享视觉锚点；没指定首帧时后段用镜头切换承接。台词逐字保留，不新增剧情、人物或元素。";
+          ? "你是一位视频导演，专门把长视频原稿拆成每段不超过30秒、能独立生成的段落，承接方式逐接缝决定、本次默认倾向一镜到底尾帧承接：原稿写明某处智能切镜就按原稿切，写明某处一镜到底就尾帧承接，混排正常。你只按原稿拆分改写：每段重复完整骨架与共享视觉锚点，标清段内切镜与无切镜区间；时间跳跃/场景转换处在 continuityWarnings 里指出不适合一镜到底。台词逐字保留，不新增剧情、人物或元素。"
+          : "你是一位视频分镜导演，专门把长视频原稿拆成每段不超过30秒、能独立生成的分镜提示词，承接方式逐接缝决定、本次默认倾向智能切镜：原稿写明某处一镜到底/后多少秒一镜到底接下一段就尾帧承接，写明智能切镜就切，混排正常；智能切镜接缝再选切镜类型（普通/相似/视觉/甩镜/遮挡，绝不选动作衔接），原稿硬切或具体切法优先。每段重复完整骨架与共享视觉锚点，标清段内切镜与无切镜区间。台词逐字保留，不新增剧情、人物或元素。";
       let lastErrors: string[] = [];
       for (let attempt = 0; attempt < 2; attempt++) {
         let raw: InferenceSegment[];
@@ -12018,18 +14639,30 @@ export const Actions = {
           source.expectedSeconds,
           source.requiredDialogue,
           mode,
+          {
+            hasFirstFrame: source.firstFrameRefs.length > 0,
+            hasPrevSegment: !!source.prevSegment,
+            cutScan: source.cutScan,
+            seamScan: source.seamScan,
+            enforceBriefCuts: true,
+          },
         );
         if (lastErrors.length === 0) {
           const segments = finalizeStoryboardSegments(raw, node, source, mode);
-          const warnings =
-            mode === "one-take"
-              ? [
-                  ...new Set([
-                    ...continuityJumpWarnings(source.briefTexts),
-                    ...modelWarnings,
-                  ]),
-                ].slice(0, 12)
-              : [];
+          const internalWarnings = segments.flatMap(
+            (seg) => seg.internalCutWarnings,
+          );
+          const warnings = [
+            ...new Set([
+              ...source.seamScan.warnings,
+              ...source.cutScan.warnings,
+              ...(segments.some((seg) => seg.seamMode === "one-take")
+                ? continuityJumpWarnings(source.briefTexts)
+                : []),
+              ...modelWarnings,
+              ...internalWarnings,
+            ]),
+          ].slice(0, 24);
           return {
             ok: true,
             error: null,
@@ -12053,7 +14686,7 @@ export const Actions = {
 
   applySmartStoryboard: defineAction({
     description:
-      "落画布 for a confirmed 智能分镜/一镜到底 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node so generation never re-joins the full brief), chained with 接上一段, reference links copied in original order and roles to every segment except first/tail-frame references which go only to the first segment. Mode one-take marks every created segment meta.oneTake （一镜到底链）: later segments start as 等待上一段尾帧 and generation extracts/links the previous segment's current-version tail frame as 图1 automatically. Validates the plan again before writing and creates nothing when it fails.",
+      "落画布 for a confirmed 智能分镜/一镜到底 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node), chained with 接上一段, reference links copied in original order and roles (first/tail-frame references only where that segment's seam keeps them). Each segment saves its own incoming seam （一镜到底 or 智能切镜+切镜类型， source/reason) in meta.seam*/meta.cut*, its 段内切镜清单 and 无切镜区间， including preview changes whose staging is re-written into both neighbouring prompts server-side. Mixed chains land as mixed: one-take seams wait for/auto-link the previous tail frame at generation, smart seams queue directly. Validates the plan again before writing and creates nothing when it fails.",
     request: z.object({
       nodeId: z.number().int(),
       totalDurationSec: z.number().min(1).max(3600),
@@ -12067,11 +14700,42 @@ export const Actions = {
       const node = await getNode(ctx, args.nodeId);
       if (node.kind !== "video") throw new Error(`${modeLabel}只能用在视频段节点上`);
       const source = await gatherStoryboardSource(ctx, node, args.totalDurationSec);
+      const rawSegments = args.segments.map((s) => ({
+        shortTitle: s.title.split("·").at(-1)?.trim() ?? "",
+        durationSec: s.durationSec,
+        cutReason: s.cutReason,
+        prompt: s.prompt,
+        openingState: s.openingState,
+        endingState: s.endingState,
+        dialogue: s.dialogue,
+        cutType: s.cutType,
+        cutChoiceReason: s.cutChoiceReason,
+        cutDetail: s.cutDetail,
+        cutSource: s.cutSource,
+        cutLabel: s.cutLabel,
+        internalCuts: s.internalCuts,
+        seamChoice:
+          s.seamMode === "one-take" || s.seamMode === "shot-cut"
+            ? s.seamMode
+            : null,
+        seamSource: s.seamSource,
+        seamReason: s.seamReason,
+        noCutIntervals: s.noCutIntervals,
+      }));
       const errors = validateStoryboardSegments(
-        args.segments,
+        rawSegments,
         args.totalDurationSec,
         source.requiredDialogue,
         mode,
+        {
+          hasFirstFrame: source.firstFrameRefs.length > 0,
+          hasPrevSegment: !!source.prevSegment,
+          cutScan: source.cutScan,
+          seamScan: source.seamScan,
+          // The preview is the user's confirmed choice: a type changed
+          // there is not re-overridden by the brief instruction.
+          enforceBriefCuts: false,
+        },
       );
       if (errors.length) {
         throw new Error(`${modeLabel}方案没通过校验：${errors.join("；")}。没有建任何节点。`);
@@ -12079,18 +14743,11 @@ export const Actions = {
       // Re-derive titles, ranges and seams server-side so what lands on
       // the canvas is exactly the validated plan shape.
       const segments = finalizeStoryboardSegments(
-        args.segments.map((s) => ({
-          shortTitle: s.title.split("·").at(-1)?.trim() ?? "",
-          durationSec: s.durationSec,
-          cutReason: s.cutReason,
-          prompt: s.prompt,
-          openingState: s.openingState,
-          endingState: s.endingState,
-          dialogue: s.dialogue,
-        })),
+        rawSegments,
         node,
         source,
         mode,
+        { enforceBriefCuts: false },
       );
       const db = ctx.db<typeof schema>();
       const canvasNodes = (
@@ -12138,14 +14795,27 @@ export const Actions = {
               z: maxZ + 1 + i,
               meta: JSON.stringify({
                 orientation: sourceMeta.orientation,
-                durationSec: Math.min(10, seg.durationSec),
+                durationSec: Math.min(SEGMENT_LIMIT_SEC, seg.durationSec),
                 openingState:
                   seg.seamMode === "shot-cut"
-                    ? `镜头切换承接：${seg.openingState}`
+                    ? `智能切镜 · ${seg.cutLabel ?? "普通镜头切换"}：${seg.openingState}`
                     : seg.openingState,
                 endingState: seg.endingState,
                 splitScope: `${modeLabel}第${i + 1}/${segments.length}段（原稿${fmtStoryboardSec(seg.startSec)}-${fmtStoryboardSec(seg.endSec)}秒，${seg.seamLabel}）`,
-                ...(mode === "one-take" ? { oneTake: true } : {}),
+                cutType: seg.cutType ?? undefined,
+                cutLabel: seg.cutLabel ?? undefined,
+                cutReason: seg.cutChoiceReason ?? undefined,
+                cutDetail: seg.cutDetail ?? undefined,
+                cutSource: seg.cutSource ?? undefined,
+                internalCuts: seg.internalCuts,
+                noCutIntervals: seg.noCutIntervals,
+                seamMode:
+                  seg.seamMode === "one-take" || seg.seamMode === "shot-cut"
+                    ? seg.seamMode
+                    : undefined,
+                seamSource: seg.seamSource ?? undefined,
+                seamReason: seg.seamReason ?? undefined,
+                oneTake: seg.seamMode === "one-take" ? true : undefined,
               } satisfies Meta),
             })
             .returning({ id: schema.nodes.id });
@@ -12166,19 +14836,25 @@ export const Actions = {
           }
           for (const r of source.mediaRefs) {
             if (r.source !== "direct") continue;
-            // First/tail-frame refs belong to the opening segment only.
-            // In a one-take chain that itself continues a previous
-            // segment, the opening segment's 图1 is that segment's tail
-            // frame (auto-extracted at generation), so opening refs
-            // shift like later segments — except an already-linked tail
-            // frame of that previous segment, which stays and is reused.
+            // First/tail-frame refs belong to the opening segment only,
+            // and only when its seam keeps them: a smart-cut opening
+            // segment does not carry a first frame, and a one-take
+            // opening segment continuing a previous segment keeps only
+            // that segment's already-linked tail frame (auto-extracted
+            // at generation otherwise). Later segments never carry
+            // first/tail refs — a one-take seam's tail is auto-linked.
+            const seg = segments[i];
             const openingContinuesPrev =
-              mode === "one-take" && i === 0 && !!source.prevSegment;
-            if ((i > 0 || openingContinuesPrev) && isFirstFrameRef(r)) {
-              const isPrevTail =
-                openingContinuesPrev &&
-                parseMeta(r.node.meta).frameOf === source.prevSegment?.node.id;
-              if (!isPrevTail) continue;
+              i === 0 && seg?.seamMode === "one-take" && !!source.prevSegment;
+            if (isFirstFrameRef(r)) {
+              if (i > 0) continue;
+              if (seg?.seamMode === "shot-cut") continue;
+              if (openingContinuesPrev) {
+                const isPrevTail =
+                  parseMeta(r.node.meta).frameOf ===
+                  source.prevSegment?.node.id;
+                if (!isPrevTail) continue;
+              }
             }
             await insertEdge(ctx, r.node.id, segId, r.edge.label);
           }
@@ -12207,7 +14883,7 @@ export const Actions = {
 
   exportStitchedVideo: defineAction({
     description:
-      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), stitches each segment's current version into one H.264/AAC MP4 via host ffmpeg — 一镜到底 / 尾帧承接 seams get a 4-frame cross-dissolve (xfade fade + acrossfade at the output frame rate, ~0.167s at 24fps, so the film runs about 0.17s shorter per such seam; a too-short neighbour falls back to a hard cut), 镜头切换 seams stay whole-segment hard cuts, and no seam is ever trimmed — and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Duration and file name report the probed real length; dissolvedSeamCount says how many seams actually dissolved. Returns the download URL and file name; failure creates no half-finished node.",
+      "分段拼接导出： resolves the whole 接上一段 chain from any segment (forks/merges need the user-picked pathNodeIds, cycles and missing/generating segments block), stitches each segment's current version into one H.264/AAC MP4 via host ffmpeg, and saves it on a 拼接成片 node beside the chain (re-exporting the same chain appends a new version there). Seam handling is per seam （三层接缝处理第三层）: a 一镜到底/尾帧承接 seam joins with a 4-frame cross-dissolve (xfade fade + acrossfade at the output frame rate, no frames trimmed beyond the overlap; a segment too short to hold it falls back to a hard cut), a 智能切镜 seam stays a hard cut. Each seam is labelled by its own continuation and actual join in the composition and response, with dissolvedSeamCount reporting how many seams dissolved; duration and file name come from the actual film. Returns the download URL and file name; failure creates no half-finished node.",
     request: z.object({
       nodeId: z.number().int(),
       pathNodeIds: z.array(z.number().int()).max(50).optional(),
@@ -12223,6 +14899,7 @@ export const Actions = {
       height: z.number(),
       fps: z.number(),
       segmentCount: z.number(),
+      /** 一镜到底接缝中实际做了 4 帧交叉溶解的个数（短段退回硬切不计）。 */
       dissolvedSeamCount: z.number(),
       versionNumber: z.number(),
       versionCount: z.number(),
@@ -12233,6 +14910,9 @@ export const Actions = {
           title: z.string(),
           versionNumber: z.number().nullable(),
           durationSec: z.number(),
+          seamMode: z.enum(["one-take", "shot-cut", "first-frame", "opening"]),
+          seamLabel: z.string(),
+          dissolvedFromPrev: z.boolean(),
         }),
       ),
     }),
@@ -12257,6 +14937,9 @@ export const Actions = {
         title: string;
         versionNumber: number | null;
         durationSec: number;
+        seamMode: SeamMode | "opening";
+        seamLabel: string;
+        dissolvedFromPrev: boolean;
       }[];
     }> {
       const chain = await resolveStitchChain(ctx, args.nodeId, args.pathNodeIds);
@@ -12289,22 +14972,18 @@ export const Actions = {
       if (stitchInFlight.has(lockKey)) {
         throw new Error("这条链正在拼接中，等这次完成再导出");
       }
-      // Seam treatment per segment: a 一镜到底 / 尾帧承接 continuation
-      // (isNoCutSeam — same definition the 速度恒定句 uses) dissolves
-      // into the previous segment over 4 frames; a 镜头切换 seam
-      // hard-cuts whole. The host still falls back to a hard cut when
-      // a neighbour is too short to dissolve, and reports which seams
-      // actually dissolved.
-      const dissolveFromPrev = await Promise.all(
-        chain.segments.map(async (node, i) => {
-          if (i === 0) return false;
-          const prev = chain.segments[i - 1] as NodeRow;
-          return isNoCutSeam(ctx, prev, node);
-        }),
-      );
-
       stitchInFlight.add(lockKey);
       try {
+        // Per-seam join: 一镜到底/尾帧承接 seams dissolve 4 frames,
+        // 智能切镜 seams hard-cut (mixed chains join mixed).
+        const seamModes: (SeamMode | "opening")[] = await Promise.all(
+          chain.segments.map(async (node, i) =>
+            i === 0
+              ? "opening"
+              : (seamModeOf(node, await incomingRefs(ctx, node.id)) ??
+                "shot-cut"),
+          ),
+        );
         let stitched: PrivilegedResponse<typeof privileged.stitchVideos>;
         try {
           stitched = await ctx.executePrivileged(privileged.stitchVideos, {
@@ -12312,7 +14991,8 @@ export const Actions = {
             segments: chain.segments.map((node, i) => ({
               blobKey: results[i]?.blobKey as string,
               title: node.title || `第${i + 1}段`,
-              dissolveFromPrev: dissolveFromPrev[i] ?? false,
+              dissolveFromPrev:
+                seamModes[i] === "one-take" || seamModes[i] === "first-frame",
             })),
           });
         } catch (error) {
@@ -12331,31 +15011,31 @@ export const Actions = {
           head.title || "视频",
           stitched.durationSec,
         );
-        const segmentSnapshots = chain.segments.map((node, i) => ({
-          nodeId: node.id,
-          title: (node.title || `第${i + 1}段`).slice(0, 200),
-          versionNumber: results[i]?.versionNumber ?? null,
-          durationSec: stitched.segments[i]?.durationSec ?? 0,
-        }));
-        const dissolvedSeamCount = stitched.seams.filter(
-          (s) => s.dissolved,
-        ).length;
-        const seamSummary =
-          dissolvedSeamCount === 0
-            ? "整段硬切拼接（无转场、不改内容）"
-            : dissolvedSeamCount === chain.segments.length - 1
-              ? `拼接（一镜到底接缝 ${dissolvedSeamCount} 处 4帧交叉溶解，每处成片短约0.17秒）`
-              : `拼接（一镜到底接缝 ${dissolvedSeamCount} 处 4帧交叉溶解、每处成片短约0.17秒，镜头切换接缝整段硬切）`;
-        const stitchModelName =
-          dissolvedSeamCount > 0
-            ? `拼接 · ${chain.segments.length}段（${dissolvedSeamCount}处4帧溶解）`
-            : `硬切拼接 · ${chain.segments.length}段`;
+        const segmentSnapshots = chain.segments.map((node, i) => {
+          const seamMode = seamModes[i] ?? "shot-cut";
+          return {
+            nodeId: node.id,
+            title: (node.title || `第${i + 1}段`).slice(0, 200),
+            versionNumber: results[i]?.versionNumber ?? null,
+            durationSec: stitched.segments[i]?.durationSec ?? 0,
+            seamMode,
+            seamLabel: seamLabelForMeta(parseMeta(node.meta), seamMode),
+            dissolvedFromPrev:
+              i > 0 && (stitched.dissolvedSeams[i - 1] ?? false),
+          };
+        });
+        const joinLabel = (s: (typeof segmentSnapshots)[number]) =>
+          s.dissolvedFromPrev
+            ? "拼接4帧交叉溶解"
+            : s.seamMode === "one-take" || s.seamMode === "first-frame"
+              ? "拼接硬切（段太短不足4帧溶解，退回硬切）"
+              : "拼接硬切";
         const composition =
-          `由 ${chain.segments.length} 段当前版按链顺序${seamSummary}：\n` +
+          `由 ${chain.segments.length} 段当前版按链顺序拼接。一镜到底/尾帧承接接缝用4帧交叉溶解、智能切镜接缝硬切（不改内容）；本次 ${stitched.dissolvedSeamCount} 处接缝溶解。每个接缝的承接方式与实际拼法逐个标注如下：\n` +
           segmentSnapshots
             .map(
               (s, i) =>
-                `${i + 1}. 「${s.title}」${
+                `${i > 0 ? `接缝${i}：${s.seamLabel} · ${joinLabel(s)}\n` : ""}${i + 1}. 「${s.title}」${
                   s.versionNumber != null ? `第${s.versionNumber}版` : "当前版"
                 } · ${s.durationSec.toFixed(1)}秒`,
             )
@@ -12369,7 +15049,6 @@ export const Actions = {
           stitchHeight: stitched.height,
           stitchFps: stitched.fps,
           stitchFileName: fileName,
-          stitchDissolvedSeamCount: dissolvedSeamCount,
           durationSec: Math.min(3600, Math.max(0.1, stitched.durationSec)),
           orientation:
             stitched.width > stitched.height
@@ -12426,7 +15105,10 @@ export const Actions = {
               blobKey,
               contentType: "video/mp4",
               method: "stitch",
-              modelName: stitchModelName,
+              modelName:
+                stitched.dissolvedSeamCount > 0
+                  ? `拼接 · ${chain.segments.length}段 · ${stitched.dissolvedSeamCount}处4帧溶解`
+                  : `硬切拼接 · ${chain.segments.length}段`,
               metaPatch,
             });
           } catch (error) {
@@ -12502,7 +15184,10 @@ export const Actions = {
               blobKey,
               contentType: "video/mp4",
               method: "stitch",
-              modelName: stitchModelName,
+              modelName:
+                stitched.dissolvedSeamCount > 0
+                  ? `拼接 · ${chain.segments.length}段 · ${stitched.dissolvedSeamCount}处4帧溶解`
+                  : `硬切拼接 · ${chain.segments.length}段`,
               metaPatch,
             });
           } catch (error) {
@@ -12528,7 +15213,7 @@ export const Actions = {
           height: stitched.height,
           fps: stitched.fps,
           segmentCount: chain.segments.length,
-          dissolvedSeamCount,
+          dissolvedSeamCount: stitched.dissolvedSeamCount,
           versionNumber: saved.versionNumber,
           versionCount: saved.versionCount,
           reusedExistingOutput: !!existingOutput,
@@ -12655,7 +15340,7 @@ export const Actions = {
       const segmentB = await insert(
         "video",
         "示例视频 · 第2段",
-        "承接上一段的人物、服装、背景、光线和声音。没有指定首帧时使用镜头切换承接；指定上一段尾帧时从该帧状态继续。",
+        "承接上一段的人物、服装、背景、光线和声音。每个接缝单独定承接方式：智能切镜（普通镜头切换/相似衔接/视觉衔接/甩镜/遮挡，模型自动选、原稿写明优先，写了硬切就硬切）或一镜到底尾帧承接；本例接缝为智能切镜的普通镜头切换。",
         800,
         380,
         360,
@@ -12667,6 +15352,12 @@ export const Actions = {
           negative: "字幕、水印、logo",
           openingState: "同一人物与场景锚点，换一个构图继续叙事",
           endingState: "动作完成，画面停在稳定状态",
+          seamMode: "shot-cut",
+          cutType: "hard",
+          cutSource: "model",
+          cutReason: "示例接缝：普通镜头切换",
+          internalCuts: [],
+          noCutIntervals: [],
         },
       );
       await link(prompt, image, "提示词");
@@ -12682,7 +15373,7 @@ export const Actions = {
       await insert(
         "note",
         "拆段一致性规则",
-        "每段最长约10秒，长镜头拆段不压缩。\n1. 参考图顺序和分工每段不变。\n2. 没指定首帧画面时，默认镜头切换承接；指定首帧或上一段尾帧时才首帧锁定。\n3. 提示词骨架每段重复，只换动作。\n4. 视觉锚点每段都写。\n5. 切点落在动作停顿处，不切在动作中间。",
+        "每段最长30秒，30秒以内整段生成，超过才拆段、不压缩。\n1. 参考图顺序和分工每段不变。\n2. 承接方式逐接缝定：智能切镜可选普通镜头切换/相似/视觉/甩镜/遮挡（模型自动选、原稿写明优先，写了硬切就硬切不注入转场约束），或一镜到底尾帧承接、不切镜；一条链可混排。\n3. 段内切镜逐段列清单（次数/节拍/类型），可标无切镜区间，如前10秒多次切镜、后10秒无切镜接下一段；一镜到底区间内不切镜。\n4. 提示词骨架每段重复，只换动作；视觉锚点每段都写。\n5. 切点落在动作停顿处，不切在动作中间；所有切镜规则都是软约束，预览可改、体检只警告。\n6. 一镜到底三层接缝：承接段拼词自动注入景别锁定与速度恒定开头半、被承接段注入速度恒定结尾半（最后一段不注入），拼接导出时一镜到底接缝4帧交叉溶解、智能切镜接缝硬切。",
         0,
         680,
         760,
