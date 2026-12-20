@@ -2599,6 +2599,475 @@ async function captureFrameAt(
   }
 }
 
+/**
+ * Prioritized video loading gate （防卡死视频缓存，仓库提交 805d97c 的规格，
+ * 画布代码里此前缺失：每张卡片无条件 preload="metadata"，画布上所有视频
+ * 同时抢加载，打开详情/点播放的那个反而最慢，且没有任何缓冲提示）。
+ *
+ * Rules: at most VIDEO_GATE_MAX_CONCURRENT background loads (card covers,
+ * thumbnails) run at once; a "high" load (detail panel, version/stitch
+ * preview — the video the user just opened) or an explicit play/retry
+ * bypasses the queue immediately; while any video is actually playing,
+ * background preloads pause so playback never competes with covers.
+ * Playback itself streams through the native <video> element (range
+ * requests when the blob server supports them); nothing downloads a
+ * whole file into JS before playing.
+ */
+type VideoLoadPriority = "high" | "card" | "thumb";
+const VIDEO_PRIORITY_RANK: Record<VideoLoadPriority, number> = {
+  high: 3,
+  card: 2,
+  thumb: 1,
+};
+const VIDEO_GATE_MAX_CONCURRENT = 2;
+let videoGateActiveLoads = 0;
+let videoGatePlaybackHolds = 0;
+let videoGateSeq = 0;
+type VideoGateWaiter = {
+  rank: number;
+  seq: number;
+  grant: () => void;
+  granted: boolean;
+  released: boolean;
+  cancelled: boolean;
+};
+const videoGateQueue: VideoGateWaiter[] = [];
+
+function pumpVideoGate() {
+  videoGateQueue.sort((a, b) => b.rank - a.rank || a.seq - b.seq);
+  for (;;) {
+    const next = videoGateQueue[0];
+    if (!next) return;
+    if (
+      next.rank < VIDEO_PRIORITY_RANK.high &&
+      (videoGateActiveLoads >= VIDEO_GATE_MAX_CONCURRENT ||
+        videoGatePlaybackHolds > 0)
+    ) {
+      return;
+    }
+    videoGateQueue.shift();
+    next.granted = true;
+    videoGateActiveLoads += 1;
+    next.grant();
+  }
+}
+
+type VideoLoadSlot = {
+  /** User pressed play / retry: jump the queue and start now. */
+  boost: () => void;
+  /** Load finished (or gave up): free the slot for the next waiter. */
+  release: () => void;
+  /** Unmount / src changed before or during loading. */
+  cancel: () => void;
+};
+
+function requestVideoLoadSlot(
+  priority: VideoLoadPriority,
+  grant: () => void,
+): VideoLoadSlot {
+  const waiter: VideoGateWaiter = {
+    rank: VIDEO_PRIORITY_RANK[priority],
+    seq: ++videoGateSeq,
+    grant,
+    granted: false,
+    released: false,
+    cancelled: false,
+  };
+  videoGateQueue.push(waiter);
+  pumpVideoGate();
+  const release = () => {
+    if (waiter.granted && !waiter.released) {
+      waiter.released = true;
+      videoGateActiveLoads = Math.max(0, videoGateActiveLoads - 1);
+      pumpVideoGate();
+    }
+  };
+  return {
+    boost: () => {
+      if (waiter.granted || waiter.cancelled) return;
+      const at = videoGateQueue.indexOf(waiter);
+      if (at >= 0) videoGateQueue.splice(at, 1);
+      waiter.granted = true;
+      videoGateActiveLoads += 1;
+      waiter.grant();
+    },
+    release,
+    cancel: () => {
+      waiter.cancelled = true;
+      const at = videoGateQueue.indexOf(waiter);
+      if (at >= 0) videoGateQueue.splice(at, 1);
+      release();
+    },
+  };
+}
+
+/** While a video plays, background cover/thumbnail loads wait their turn. */
+function holdVideoGateForPlayback(): () => void {
+  videoGatePlaybackHolds += 1;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    videoGatePlaybackHolds = Math.max(0, videoGatePlaybackHolds - 1);
+    pumpVideoGate();
+  };
+}
+
+type BufferedVideoPhase = "waiting" | "loading" | "ready" | "buffering" | "error";
+
+function videoErrorText(video: HTMLVideoElement): string {
+  const code = video.error?.code;
+  if (code === 2) return "视频加载失败：网络中断或文件没传完，当前版还在";
+  if (code === 3) return "视频加载失败：这段视频解码不了，格式可能不受支持";
+  if (code === 4) return "视频加载失败：源文件不可用或格式不受支持";
+  return "视频加载失败，当前版还在";
+}
+
+/**
+ * Every video surface (card, detail panel, version preview/thumbnail,
+ * stitch preview/thumbnail) goes through here so loading is never a
+ * silent black box: queued loads say 排队加载中 with a play button that
+ * jumps the queue, active loads and mid-playback stalls show 缓冲中 with
+ * a spinner until the video can actually play, and failures name the
+ * reason with a 重试 button. Card/thumbnail covers only request a load
+ * slot once they near the viewport, so off-screen videos cost nothing.
+ */
+function BufferedVideo({
+  src,
+  priority,
+  title,
+  controls = false,
+  muted = false,
+  autoPlay = false,
+  compact = false,
+  className,
+  wrapperClassName,
+  ariaLabel,
+  videoRef: externalVideoRef,
+  onLoadedMetadata,
+  onEnded,
+}: {
+  src: string;
+  priority: VideoLoadPriority;
+  title: string;
+  controls?: boolean;
+  muted?: boolean;
+  autoPlay?: boolean;
+  /** Thumbnail inside another button: icon-only overlay, no nested buttons. */
+  compact?: boolean;
+  className?: string;
+  wrapperClassName?: string;
+  ariaLabel?: string;
+  videoRef?: { current: HTMLVideoElement | null };
+  onLoadedMetadata?: (e: { currentTarget: HTMLVideoElement }) => void;
+  onEnded?: () => void;
+}) {
+  const [phase, setPhase] = useState<BufferedVideoPhase>("waiting");
+  const [granted, setGranted] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [slow, setSlow] = useState(false);
+  const [verySlow, setVerySlow] = useState(false);
+  const [playRequested, setPlayRequested] = useState(autoPlay);
+  const [retryNonce, setRetryNonce] = useState(0);
+  // High priority (the video the user just opened) loads at once; card
+  // covers and thumbnails wait until they near the viewport.
+  const [nearViewport, setNearViewport] = useState(priority === "high");
+  const wrapperRef = useRef<HTMLElement | null>(null);
+  const innerVideoRef = useRef<HTMLVideoElement | null>(null);
+  const slotRef = useRef<VideoLoadSlot | null>(null);
+  const holdReleaseRef = useRef<(() => void) | null>(null);
+  const boostOnRequestRef = useRef(false);
+  const phaseRef = useRef<BufferedVideoPhase>("waiting");
+  const setPhaseBoth = useCallback((next: BufferedVideoPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  useEffect(() => {
+    if (nearViewport) return;
+    const el = wrapperRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [nearViewport]);
+
+  useEffect(() => {
+    if (!nearViewport) return;
+    setPhaseBoth("waiting");
+    const slot = requestVideoLoadSlot(priority, () => {
+      setGranted(true);
+      if (phaseRef.current === "waiting") setPhaseBoth("loading");
+    });
+    slotRef.current = slot;
+    if (boostOnRequestRef.current) {
+      boostOnRequestRef.current = false;
+      slot.boost();
+    }
+    return () => {
+      slot.cancel();
+      if (slotRef.current === slot) slotRef.current = null;
+      setGranted(false);
+    };
+  }, [src, retryNonce, nearViewport, priority, setPhaseBoth]);
+
+  // A hung load must not block the queue forever: free its slot after a
+  // generous wait (the 缓冲中 overlay stays until data really arrives).
+  useEffect(() => {
+    if (!granted) return;
+    const timer = window.setTimeout(() => slotRef.current?.release(), 25000);
+    return () => window.clearTimeout(timer);
+  }, [granted, retryNonce]);
+
+  useEffect(() => {
+    if (phase !== "loading" && phase !== "buffering" && phase !== "waiting") {
+      setSlow(false);
+      setVerySlow(false);
+      return;
+    }
+    const slowTimer = window.setTimeout(() => setSlow(true), 8000);
+    const verySlowTimer = window.setTimeout(() => setVerySlow(true), 30000);
+    return () => {
+      window.clearTimeout(slowTimer);
+      window.clearTimeout(verySlowTimer);
+    };
+  }, [phase, retryNonce]);
+
+  useEffect(
+    () => () => {
+      holdReleaseRef.current?.();
+      holdReleaseRef.current = null;
+    },
+    [],
+  );
+
+  const acquirePlaybackHold = () => {
+    if (!holdReleaseRef.current) {
+      holdReleaseRef.current = holdVideoGateForPlayback();
+    }
+  };
+  const releasePlaybackHold = () => {
+    holdReleaseRef.current?.();
+    holdReleaseRef.current = null;
+  };
+
+  const requestPlay = () => {
+    setPlayRequested(true);
+    slotRef.current?.boost();
+    const video = innerVideoRef.current;
+    if (video && video.readyState >= 2) {
+      void video.play().catch(() => undefined);
+    }
+  };
+
+  const retry = () => {
+    releasePlaybackHold();
+    setErrorText(null);
+    setSlow(false);
+    setVerySlow(false);
+    setGranted(false);
+    if (controls) setPlayRequested(true);
+    boostOnRequestRef.current = true;
+    setRetryNonce((n) => n + 1);
+  };
+
+  const Wrapper = compact ? "span" : "div";
+  const showOverlay = phase !== "ready";
+  return (
+    <Wrapper
+      ref={(el: HTMLElement | null) => {
+        wrapperRef.current = el;
+      }}
+      className={`relative block ${wrapperClassName ?? ""}`}
+    >
+      {granted ? (
+        <video
+          key={`${src}:${retryNonce}`}
+          ref={(el: HTMLVideoElement | null) => {
+            innerVideoRef.current = el;
+            if (externalVideoRef) externalVideoRef.current = el;
+          }}
+          src={src}
+          controls={controls}
+          muted={muted}
+          playsInline
+          autoPlay={autoPlay}
+          preload={priority === "high" || playRequested ? "auto" : "metadata"}
+          className={className}
+          aria-label={compact ? undefined : ariaLabel}
+          aria-hidden={compact || undefined}
+          onLoadedMetadata={(e) => {
+            onLoadedMetadata?.(e);
+            if (priority !== "high") {
+              // Cover frame + duration are in; free the slot. Pressing
+              // play re-enters 缓冲中 via onWaiting until it can play.
+              slotRef.current?.release();
+              if (phaseRef.current === "loading" && !playRequested) {
+                setPhaseBoth("ready");
+              }
+            }
+          }}
+          onCanPlay={(e) => {
+            slotRef.current?.release();
+            if (
+              phaseRef.current === "loading" ||
+              phaseRef.current === "buffering"
+            ) {
+              setPhaseBoth("ready");
+            }
+            if ((playRequested || autoPlay) && e.currentTarget.paused) {
+              void e.currentTarget.play().catch(() => undefined);
+            }
+          }}
+          onPlay={(e) => {
+            slotRef.current?.boost();
+            acquirePlaybackHold();
+            if (e.currentTarget.readyState < 3) setPhaseBoth("buffering");
+          }}
+          onPlaying={() => {
+            acquirePlaybackHold();
+            setPhaseBoth("ready");
+          }}
+          onWaiting={() => {
+            if (playRequested || !innerVideoRef.current?.paused) {
+              setPhaseBoth("buffering");
+            }
+          }}
+          onStalled={() => {
+            if (phaseRef.current === "loading" || phaseRef.current === "buffering") {
+              setSlow(true);
+            }
+          }}
+          onSeeking={(e) => {
+            if (e.currentTarget.readyState < 3) setPhaseBoth("buffering");
+          }}
+          onSeeked={(e) => {
+            if (
+              e.currentTarget.readyState >= 3 &&
+              phaseRef.current === "buffering"
+            ) {
+              setPhaseBoth("ready");
+            }
+          }}
+          onPause={() => {
+            releasePlaybackHold();
+            if (phaseRef.current === "buffering") setPhaseBoth("ready");
+          }}
+          onEnded={() => {
+            releasePlaybackHold();
+            setPhaseBoth("ready");
+            onEnded?.();
+          }}
+          onError={(e) => {
+            releasePlaybackHold();
+            slotRef.current?.release();
+            setErrorText(videoErrorText(e.currentTarget));
+            setPhaseBoth("error");
+          }}
+        />
+      ) : (
+        <span className="absolute inset-0 block bg-black/85" aria-hidden />
+      )}
+      {showOverlay &&
+        (compact ? (
+          <span
+            aria-hidden
+            className="pointer-events-none absolute inset-0 flex items-center justify-center text-white/70"
+          >
+            {phase === "error" ? (
+              <AlertTriangle size={16} className="text-[var(--amber)]" />
+            ) : phase === "waiting" ? (
+              <Film size={16} className="text-white/50" />
+            ) : (
+              <Loader2 size={16} className="animate-spin" />
+            )}
+          </span>
+        ) : (
+          <span className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 text-center">
+            {phase === "error" ? (
+              <>
+                <AlertTriangle size={20} className="text-[var(--amber)]" />
+                <span role="alert" className="text-xs leading-relaxed text-white/90">
+                  {errorText ?? "视频加载失败，当前版还在"}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`重新加载「${title}」视频`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    retry();
+                  }}
+                  style={{ minHeight: 32 }}
+                  className="pointer-events-auto rounded-full bg-white/15 px-4 py-1 text-xs font-semibold text-white"
+                >
+                  重试
+                </button>
+              </>
+            ) : phase === "waiting" ? (
+              <>
+                {controls && (
+                  <button
+                    type="button"
+                    aria-label={`播放「${title}」`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      requestPlay();
+                    }}
+                    className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-white/15 text-white"
+                  >
+                    <Play size={22} />
+                  </button>
+                )}
+                <span
+                  role="status"
+                  className="flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-[11px] font-medium text-white/90"
+                >
+                  <Loader2 size={12} className="animate-spin" />
+                  {slow ? "排队加载中，前面还有视频在加载" : "排队加载中"}
+                </span>
+              </>
+            ) : (
+              <>
+                <span
+                  role="status"
+                  className="flex items-center gap-2 rounded-full bg-black/60 px-3 py-1.5 text-xs font-medium text-white"
+                >
+                  <Loader2 size={16} className="animate-spin" />
+                  {slow ? "缓冲中…加载较慢，稍等一下" : "缓冲中…"}
+                </span>
+                {verySlow && (
+                  <button
+                    type="button"
+                    aria-label={`重新加载「${title}」视频`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      retry();
+                    }}
+                    style={{ minHeight: 32 }}
+                    className="pointer-events-auto rounded-full bg-white/15 px-4 py-1 text-xs font-semibold text-white"
+                  >
+                    加载很久了，点重试重新加载
+                  </button>
+                )}
+              </>
+            )}
+          </span>
+        ))}
+    </Wrapper>
+  );
+}
+
 function FrameButtons({
   node,
   getCurrentTime,
@@ -8103,41 +8572,23 @@ function NodeCard({
           // media area is the point of the card, secondary text below
           // clips first (nodeGeom also floors media-card height).
           <div className="relative mx-3.5 mb-2 mt-2 min-h-[120px] flex-1 overflow-hidden rounded-xl bg-black/85">
-            {mediaFailed ? (
-              <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-2 px-4 text-center">
-                <p className="text-xs leading-relaxed text-white/85">
-                  视频加载失败，当前版还在，点重试重新加载
-                </p>
-                <button
-                  type="button"
-                  aria-label={`重新加载「${node.title || "视频段"}」视频`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    retryMedia();
-                  }}
-                  style={{ minHeight: 32 }}
-                  className="rounded-full bg-white/15 px-4 py-1 text-xs font-semibold text-white"
-                >
-                  重试
-                </button>
-              </div>
-            ) : (
-              <video
-                key={`${node.mediaUrl ?? "none"}:${mediaRetryNonce}`}
-                ref={videoRef}
-                src={node.mediaUrl ?? undefined}
+            {node.mediaUrl && (
+              <BufferedVideo
+                key={node.mediaUrl}
+                src={node.mediaUrl}
+                priority="card"
+                title={node.title || "视频段"}
                 controls
-                playsInline
-                preload="metadata"
-                onError={() => setFailedMediaUrl(node.mediaUrl)}
+                videoRef={videoRef}
+                wrapperClassName="h-full w-full"
+                className="h-full w-full object-contain"
+                ariaLabel={`${node.title} 视频`}
                 onLoadedMetadata={(e) => {
                   const sec = e.currentTarget.duration;
                   if (node.mediaUrl && Number.isFinite(sec) && sec > 0) {
                     setActualDuration({ url: node.mediaUrl, sec });
                   }
                 }}
-                className="h-full w-full object-contain"
-                aria-label={`${node.title} 视频`}
               />
             )}
           </div>
@@ -10374,14 +10825,15 @@ function VersionHistorySection({
               </div>
               <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
                 {preview.contentType?.startsWith("video/") ? (
-                  <video
+                  <BufferedVideo
                     key={preview.id}
                     src={preview.mediaUrl}
+                    priority="high"
+                    title={`${node.title || "视频段"} 第${preview.versionNumber}版`}
                     controls
-                    playsInline
-                    preload="metadata"
+                    wrapperClassName="min-h-[160px] w-full"
                     className="max-h-64 w-full object-contain"
-                    aria-label={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
+                    ariaLabel={`${node.title || "视频段"} 第${preview.versionNumber}版预览`}
                   />
                 ) : (
                   <button
@@ -10465,13 +10917,14 @@ function VersionHistorySection({
                       style={{ minHeight: 56 }}
                     >
                       {version.contentType?.startsWith("video/") ? (
-                        <video
+                        <BufferedVideo
                           src={version.mediaUrl}
+                          priority="thumb"
+                          title={`${node.title || "视频段"} 第${version.versionNumber}版`}
                           muted
-                          playsInline
-                          preload="metadata"
+                          compact
+                          wrapperClassName="h-14 w-14"
                           className="h-14 w-14 object-contain"
-                          aria-hidden
                         />
                       ) : (
                         <img
@@ -11176,15 +11629,16 @@ function StitchExportSection({
               <div className="mt-1.5 overflow-hidden rounded-xl bg-black/85">
                 {stitchSegmentState(previewSegment) === "ready" &&
                 previewSegment.mediaUrl ? (
-                  <video
+                  <BufferedVideo
                     key={`${previewSegment.id}-${previewSegment.currentVersionNumber ?? 0}-${playNonce}`}
                     src={previewSegment.mediaUrl}
+                    priority="high"
+                    title={`接缝预览第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
                     controls
-                    playsInline
                     autoPlay={previewAutoplay}
-                    preload="metadata"
+                    wrapperClassName="min-h-[160px] w-full"
                     className="max-h-56 w-full object-contain"
-                    aria-label={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
+                    ariaLabel={`接缝预览 第${previewIndex + 1}段 ${previewSegment.title || "视频段"}`}
                     onLoadedMetadata={(e) =>
                       recordProbe(previewSegment, e.currentTarget)
                     }
@@ -11261,13 +11715,14 @@ function StitchExportSection({
                       style={{ minHeight: 52 }}
                     >
                       {state === "ready" && segment.mediaUrl ? (
-                        <video
+                        <BufferedVideo
                           src={segment.mediaUrl}
+                          priority="thumb"
+                          title={`第${i + 1}段 ${segment.title || "视频段"}`}
                           muted
-                          playsInline
-                          preload="metadata"
+                          compact
+                          wrapperClassName="h-[52px] w-[52px]"
                           className="h-[52px] w-[52px] object-contain"
-                          aria-hidden
                           onLoadedMetadata={(e) =>
                             recordProbe(segment, e.currentTarget)
                           }
@@ -13012,21 +13467,22 @@ function Inspector({
         {node.kind === "video" && node.mediaUrl && node.contentType?.startsWith("video/") && (
           <div className="mt-4">
             <div className="overflow-hidden rounded-xl bg-black/85">
-              <video
+              <BufferedVideo
                 key={node.mediaUrl}
-                ref={previewRef}
                 src={node.mediaUrl}
+                priority="high"
+                title={node.title || "视频段"}
                 controls
-                playsInline
-                preload="metadata"
+                videoRef={previewRef}
+                wrapperClassName="min-h-[160px] w-full"
+                className="max-h-56 w-full object-contain"
+                ariaLabel={`${node.title} 预览`}
                 onLoadedMetadata={(e) => {
                   const sec = e.currentTarget.duration;
                   if (node.mediaUrl && Number.isFinite(sec) && sec > 0) {
                     setActualDuration({ url: node.mediaUrl, sec });
                   }
                 }}
-                className="max-h-56 w-full object-contain"
-                aria-label={`${node.title} 预览`}
               />
             </div>
             <div className="mt-2">
@@ -13781,7 +14237,7 @@ function Inspector({
             <TextField
               label="对白"
               value={meta.dialogue ?? ""}
-              placeholder="「哇，北方的雪好美呀～」"
+              placeholder="「在这里写这一段的对白」"
               onChange={(v) => setMetaField({ dialogue: v })}
             />
             <TextField
