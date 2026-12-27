@@ -211,6 +211,19 @@ type InternalCutType = z.infer<typeof internalCutTypeSchema>;
  * the preview, saved in meta.internalCuts. Cuts strictly inside a
  * no-cut interval warn and are not injected; only a legacy
  * whole-segment one-take list is record-only.
+ *
+ * 景别占比锚点 (scale* fields, all optional; absent = no anchor, old
+ * lists read as empty and are never backfilled): the shot entered by
+ * this cut gets a subject-width ceiling — scaleSubject's width must
+ * stay within scaleMaxWidthPct percent of frame width from the first
+ * frame after the cut through that shot. This is the fix for the
+ * measured failure where a hard cut reset an extreme long shot
+ * (subject <1% of frame width before the cut) to an already-arrived
+ * ~47% framing on the first frame after it: "don't push in" cannot
+ * hold shot scale across a cut, a first-frame width anchor can.
+ * scaleSource/scaleReason are the anchor's own provenance (the cut
+ * itself may be brief-written hard while the anchor is a model
+ * suggestion, or vice versa).
  */
 const internalCutSchema = z.object({
   atSec: z.number().min(0).max(SEGMENT_LIMIT_SEC),
@@ -220,6 +233,12 @@ const internalCutSchema = z.object({
   reason: z.string().max(1000),
   detail: z.string().max(500),
   source: cutSourceSchema,
+  /** 景别占比锚点主体 (e.g. 远处凉亭); present only with scaleMaxWidthPct. */
+  scaleSubject: z.string().max(100).optional(),
+  /** 主体宽度上限，占画面宽度百分比 (e.g. 12.5 = ≤1/8 frame width). */
+  scaleMaxWidthPct: z.number().min(0.5).max(100).optional(),
+  scaleSource: cutSourceSchema.optional(),
+  scaleReason: z.string().max(500).optional(),
 });
 type InternalCut = z.infer<typeof internalCutSchema>;
 
@@ -282,10 +301,12 @@ const metaSchema = z
     seamMode: seamChoiceSchema.optional(),
     seamSource: cutSourceSchema.optional(),
     seamReason: z.string().max(1000).optional(),
-    // 段内切镜清单（视频段）：拆段规划时逐段列出，预览可改类型，
+    // 段内切镜清单（视频段）：拆段规划时逐段列出，预览可改类型与
+    // 每处切镜的景别占比锚点（切后第一帧主体宽度上限，可清空），
     // 确认后随段保存；区间外约束注入提示词，落在无切镜区间内的
     // 只警告不注入。空数组 = 规划确认无段内切镜；
-    // 旧节点和机械拆段没有这个字段，显示为未记录、不补写。
+    // 旧节点和机械拆段没有这个字段，显示为未记录、不补写；
+    // 旧清单条目没有锚点字段按留空处理、不自动补值。
     internalCuts: z.array(internalCutSchema).max(30).optional(),
     // 段内无切镜区间（视频段，段内秒数）：区间内一镜到底、不切镜，
     // 区间外段内多次切镜正常。空数组 = 明确没有无切镜区间；
@@ -2742,7 +2763,7 @@ function applySegmentConstraints(
     args.internalCuts || args.noCutIntervals
       ? args.legacyWholeOneTake
         ? null
-        : internalCutsLine(args.internalCuts ?? [], args.noCutIntervals ?? [])
+        : internalCutsLine(args.internalCuts ?? [], args.noCutIntervals ?? [], body)
       : preservedInternalLine;
   return [
     ...(incomingLine ? [incomingLine] : []),
@@ -2875,12 +2896,29 @@ interface RawInternalCut {
   reason?: string;
   detail?: string;
   source?: CutSource;
+  scaleSubject?: string;
+  scaleMaxWidthPct?: number;
+  scaleSource?: CutSource;
+  scaleReason?: string;
 }
 
 function makeInternalCut(input: RawInternalCut): InternalCut {
   const source = input.source ?? "model";
   const label = input.label?.trim() || internalCutLabel(input.type, source);
   const atSec = Math.round(Math.min(SEGMENT_LIMIT_SEC, Math.max(0, input.atSec)) * 10) / 10;
+  // 景别占比锚点： only a finite in-range percentage counts; clearing
+  // the percentage clears the whole anchor (subject/source/reason go
+  // with it), so "留空 = 不设锚点、不注入" holds everywhere.
+  const pct =
+    input.scaleMaxWidthPct != null && Number.isFinite(input.scaleMaxWidthPct)
+      ? Math.round(
+          Math.min(100, Math.max(0.5, input.scaleMaxWidthPct)) * 10,
+        ) / 10
+      : undefined;
+  const scaleSource: CutSource | undefined =
+    pct == null
+      ? undefined
+      : (input.scaleSource ?? (source === "user" ? "user" : "model"));
   return {
     atSec,
     beatLabel:
@@ -2900,7 +2938,133 @@ function makeInternalCut(input: RawInternalCut): InternalCut {
         : input.detail?.trim().slice(0, 500) ||
           defaultInternalCutDetail(input.type),
     source,
+    scaleSubject:
+      pct == null
+        ? undefined
+        : input.scaleSubject?.trim().slice(0, 100) || "主体",
+    scaleMaxWidthPct: pct,
+    scaleSource,
+    scaleReason:
+      pct == null
+        ? undefined
+        : input.scaleReason?.trim().slice(0, 500) ||
+          (scaleSource === "brief"
+            ? "原稿明确写了切后景别占比，按原稿。"
+            : scaleSource === "user"
+              ? "你在预览/详情里改定的景别占比锚点。"
+              : "按原稿景别意图建议的切后第一帧主体宽度上限，预览可改可清。"),
   };
+}
+
+/** 12.5 stays 12.5, 25 stays 25 (no trailing .0). */
+function fmtPct(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
+/** Short anchor label for chips/summaries: 远处凉亭≤12.5% (null = none). */
+function scaleAnchorLabel(cut: InternalCut): string | null {
+  if (cut.scaleMaxWidthPct == null) return null;
+  return `${cut.scaleSubject?.trim() || "主体"}≤${fmtPct(cut.scaleMaxWidthPct)}%`;
+}
+
+/**
+ * The brief itself names a width share （不超过画面八分之一 / 占画面
+ * 宽度12.5% / 占比…): only then may a planned anchor claim
+ * scaleSource=brief; otherwise it is a model suggestion.
+ */
+function briefMentionsScaleAnchor(texts: string[]): boolean {
+  const text = stripCutConstraintLines(texts.join("\n"));
+  return /(画面宽|占画面|宽度占比|景别占比|占比)[^。；\n]{0,20}(%|百分之|八分之一|四分之一|三分之一|二分之一|1\/8|1\/4|1\/3|1\/2|不超过|至多|以内)/.test(
+    text,
+  );
+}
+
+function scaleAnchorSourceLabel(source: CutSource | undefined): string {
+  return source === "brief"
+    ? "按原稿"
+    : source === "user"
+      ? "你改定"
+      : "模型建议";
+}
+
+/**
+ * The injected first-frame-after-cut shot-scale constraint. Wording
+ * names the first frame explicitly (the measured deviation happens
+ * on the cut frame itself, where the model resets to an
+ * already-arrived framing) and holds the ceiling through the shot;
+ * loosening it is the user's preview/detail edit, never silent.
+ */
+function scaleAnchorConstraint(cut: InternalCut): string {
+  const subject = cut.scaleSubject?.trim() || "主体";
+  const pct = fmtPct(cut.scaleMaxWidthPct ?? 0);
+  return `景别占比锚点（切镜后第一帧）：切镜后第一帧就按这个景别进入，${subject}宽度不超过画面宽度的${pct}%，不得切成已抵达的更近景别；该镜头内${subject}宽度始终不突破${pct}%（如需推近变大，先在预览/详情改大或清空这个锚点）`;
+}
+
+/**
+ * A handwritten equivalent already in the prompt prose (e.g.
+ * 「远处凉亭宽度不超过画面宽度的八分之一」) makes the injected anchor
+ * clause a duplicate — skip it, mirroring the three-layer seam
+ * dedupe. Narrow on purpose: the subject (or the same percentage)
+ * plus a width-ceiling phrase must both be present.
+ */
+function hasHandwrittenScaleAnchor(cut: InternalCut, prose: string): boolean {
+  if (cut.scaleMaxWidthPct == null || !prose.trim()) return false;
+  const subject = cut.scaleSubject?.trim() || "主体";
+  const pct = fmtPct(cut.scaleMaxWidthPct);
+  const mentionsSubject = subject !== "主体" && prose.includes(subject);
+  const mentionsPct =
+    prose.includes(`${pct}%`) || prose.includes(`百分之${pct}`);
+  if (!mentionsSubject && !mentionsPct) return false;
+  return /(宽度|占画面|画面宽度|画面宽)[^。；\n]{0,24}(不超过|至多|最多|以内|以下|八分之一|1\/8|≤|%|百分之)/.test(
+    prose,
+  );
+}
+
+/**
+ * Anchor vs brief shot-scale wording that plainly contradicts it:
+ * a small ceiling (≤25%) against a written 切到特写/中近景/近景， or a
+ * large ceiling (≥50%) against 切到极远景/只是小点. Only phrasing
+ * tied to the cut (切后/切到/切成…) or to the anchor subject counts,
+ * so an earlier shot's close-up in the same segment does not
+ * false-fire; negated mentions （不要切成近景） do not count.
+ * Returns the matched wording + snippet for quoting both sides.
+ */
+function scaleAnchorConflict(
+  cut: InternalCut,
+  prose: string,
+): { matched: string; snippet: string } | null {
+  const pct = cut.scaleMaxWidthPct;
+  if (pct == null || !prose.trim()) return null;
+  const subject = cut.scaleSubject?.trim() || "";
+  const terms =
+    pct <= 25
+      ? ["特写", "中近景", "近景"]
+      : pct >= 50
+        ? ["极远景", "远景", "只是小点", "小点"]
+        : [];
+  if (terms.length === 0) return null;
+  const clean = stripCutConstraintLines(prose);
+  for (const term of terms) {
+    let from = 0;
+    for (;;) {
+      const index = clean.indexOf(term, from);
+      if (index < 0) break;
+      from = index + term.length;
+      const before = clean.slice(Math.max(0, index - 24), index);
+      if (/(不要|不得|禁止|避免|不是|别)[^。；\n]{0,8}$/.test(before)) continue;
+      const tiedToCut = /(切镜后|切后|切到|切入|切成|硬切到|换镜到)[^。；\n]{0,16}$/.test(
+        before,
+      );
+      const tiedToSubject =
+        subject.length >= 2 && before.includes(subject);
+      if (!tiedToCut && !tiedToSubject) continue;
+      return {
+        matched: term,
+        snippet: healthSnippet(clean, index, term.length),
+      };
+    }
+  }
+  return null;
 }
 
 function fmtSec(n: number): string {
@@ -2925,23 +3089,35 @@ function normalizeInternalCuts(
     .slice(0, 30);
 }
 
-function internalCutConstraint(cut: InternalCut): string {
-  switch (cut.type) {
-    case "hard":
-      return cut.source === "brief"
-        ? "直接硬切到新景别/新构图，不加模糊、遮挡或构图呼应类转场效果"
-        : "普通镜头切换到新景别/新构图，靠人物、场景锚点、光线和声音承接";
-    case "similar":
-      return `切点两侧以${cut.detail}呼应（轮廓/构图/主色匹配），只对齐呼应点，不要复刻上一镜整幅画面`;
-    case "gaze":
-      return `切前让主体视线明确指向${cut.detail}，随即顺着视线切到该落点，落点位置与视线方向对应`;
-    case "whip":
-      return `切前${cut.detail}快速甩镜形成明显运动模糊，切点落在模糊帧上，下一镜以同方向模糊帧进入后迅速稳住`;
-    case "occlusion":
-      return `切前让${cut.detail}贴近镜头占满整个画面，在完全遮挡时切，下一镜由同一遮挡物移开露出新画面，移开前不要提前露出`;
-    case "action":
-      return `上一镜未完成的动作（${cut.detail}）在下一镜继续，动作方向、速度和人物位置与切前一致，不要重置姿势`;
+function internalCutConstraint(cut: InternalCut, prose = ""): string {
+  const base = (() => {
+    switch (cut.type) {
+      case "hard":
+        return cut.source === "brief"
+          ? "直接硬切到新景别/新构图，不加模糊、遮挡或构图呼应类转场效果"
+          : "普通镜头切换到新景别/新构图，靠人物、场景锚点、光线和声音承接";
+      case "similar":
+        return `切点两侧以${cut.detail}呼应（轮廓/构图/主色匹配），只对齐呼应点，不要复刻上一镜整幅画面`;
+      case "gaze":
+        return `切前让主体视线明确指向${cut.detail}，随即顺着视线切到该落点，落点位置与视线方向对应`;
+      case "whip":
+        return `切前${cut.detail}快速甩镜形成明显运动模糊，切点落在模糊帧上，下一镜以同方向模糊帧进入后迅速稳住`;
+      case "occlusion":
+        return `切前让${cut.detail}贴近镜头占满整个画面，在完全遮挡时切，下一镜由同一遮挡物移开露出新画面，移开前不要提前露出`;
+      case "action":
+        return `上一镜未完成的动作（${cut.detail}）在下一镜继续，动作方向、速度和人物位置与切前一致，不要重置姿势`;
+    }
+  })();
+  // 景别占比锚点 rides on the same cut entry: a brief-written hard
+  // cut still gets no transition staging, but the anchor is its own
+  // field and injects unless the prose already hand-writes it.
+  if (
+    cut.scaleMaxWidthPct == null ||
+    hasHandwrittenScaleAnchor(cut, prose)
+  ) {
+    return base;
   }
+  return `${base}；${scaleAnchorConstraint(cut)}`;
 }
 
 const CIRCLED = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳"];
@@ -3054,6 +3230,45 @@ function ensureBoundaryNoCutInterval(
 }
 
 /**
+ * A model-planned no-cut interval that swallows an internal cut
+ * (observed: whole-segment 0–30s interval over a 5s hard cut, which
+ * would silently un-inject the cut and its scale anchor, and the
+ * preview has no interval editor to fix it) shrinks to its longest
+ * cut-free sub-span — usually the long static shot after the cut,
+ * with the cut landing on the interval boundary where it stays
+ * legal. Brief/user intervals are never rewritten: a brief
+ * contradiction keeps the warn-and-don't-inject behaviour.
+ */
+function shrinkModelIntervalsAroundCuts(
+  intervals: NoCutInterval[],
+  cuts: InternalCut[],
+): NoCutInterval[] {
+  return intervals.map((interval) => {
+    if (interval.source !== "model") return interval;
+    const inside = cuts
+      .map((c) => c.atSec)
+      .filter((at) => at > interval.startSec && at < interval.endSec)
+      .sort((a, b) => a - b);
+    if (inside.length === 0) return interval;
+    const points = [interval.startSec, ...inside, interval.endSec];
+    let best = {
+      startSec: points[0] as number,
+      endSec: points[1] as number,
+    };
+    for (let k = 1; k + 1 < points.length; k++) {
+      const span = {
+        startSec: points[k] as number,
+        endSec: points[k + 1] as number,
+      };
+      if (span.endSec - span.startSec > best.endSec - best.startSec) {
+        best = span;
+      }
+    }
+    return { ...interval, ...best };
+  });
+}
+
+/**
  * The injected prompt line listing a segment's internal cuts and
  * no-cut intervals. Cuts strictly inside an interval are excluded
  * (they contradict the interval; 体检/preview warn) — the prompt only
@@ -3062,6 +3277,8 @@ function ensureBoundaryNoCutInterval(
 function internalCutsLine(
   cuts: InternalCut[],
   intervals: NoCutInterval[] = [],
+  /** Segment prose, only for handwritten-anchor dedupe. */
+  prose = "",
 ): string {
   const normalized = normalizeNoCutIntervals(intervals);
   const effective = effectiveInternalCuts(cuts, normalized);
@@ -3081,7 +3298,7 @@ function internalCutsLine(
   }
   const parts = effective.map(
     (cut, i) =>
-      `${CIRCLED[i] ?? `${i + 1}.`}约${fmtSec(cut.atSec)}秒（${cut.beatLabel}）${cut.label}：${internalCutConstraint(cut)}`,
+      `${CIRCLED[i] ?? `${i + 1}.`}约${fmtSec(cut.atSec)}秒（${cut.beatLabel}）${cut.label}：${internalCutConstraint(cut, prose)}`,
   );
   return `段内切镜：共${effective.length}次。${parts.join("；")}。${intervalText}除这${effective.length}次外段内不要再切镜。`;
 }
@@ -3120,7 +3337,10 @@ function internalCutsSummary(
     effective.length === 0
       ? "无段内切镜"
       : `段内切镜${effective.length}次（${effective
-          .map((c) => `约${fmtSec(c.atSec)}秒${c.label}`)
+          .map(
+            (c) =>
+              `约${fmtSec(c.atSec)}秒${c.label}${scaleAnchorLabel(c) ? `·景别锚点${scaleAnchorLabel(c)}` : ""}`,
+          )
           .join("、")}）`;
   return [
     base,
@@ -3190,6 +3410,14 @@ function internalCutWarningsForSegment(args: {
     warnings.push(
       `${label}段内切镜${effective.length}次，太密：约${fmtSec(durationSec)}秒里平均每镜约${perShot.toFixed(1)}秒（不足约2.5秒），动作和台词容易被挤占，生成模型还可能漏切或合并镜头。建议考虑拆段，或减少段内切镜；只警告，不拦截。`,
     );
+  }
+  for (const cut of effective) {
+    const conflict = scaleAnchorConflict(cut, args.prompt);
+    if (conflict) {
+      warnings.push(
+        `${label}约${fmtSec(cut.atSec)}秒切镜的景别占比锚点「${scaleAnchorLabel(cut)}」（${scaleAnchorSourceLabel(cut.scaleSource)}）与正文景别写法矛盾：正文写「${conflict.snippet}」（${conflict.matched}）。原稿景别优先——把锚点改到与原稿一致或清空，或改正文那处景别；只警告，不拦截、不自动改。`,
+      );
+    }
   }
   const last = effective[effective.length - 1];
   const outgoingSmart =
@@ -3985,7 +4213,18 @@ async function composePrompt(
     !legacyWholeOneTake
   ) {
     lines.push(
-      internalCutsLine(recordedInternalCuts ?? [], recordedIntervals ?? []),
+      internalCutsLine(
+        recordedInternalCuts ?? [],
+        recordedIntervals ?? [],
+        // Handwritten-anchor dedupe looks at the same prose generation
+        // sends: own body plus linked prompt nodes, injected lines off.
+        stripCutConstraintLines(
+          [
+            node.body,
+            ...linkedPromptRefs(refs).map((r) => r.node.body),
+          ].join("\n"),
+        ),
+      ),
     );
   }
   const ownBodyText =
@@ -5057,12 +5296,31 @@ function promptHealthWarnings(args: {
           "体检：段内切镜清单里有模型自动选的「动作衔接」——动作衔接段内只能按原稿标注或由你改定，模型不应自动选。重新智能分镜，或在预览里把这一处改成普通镜头切换。",
       });
     }
+    // 景别占比锚点 vs 原稿景别写法： quote both sides, warn only.
+    // Injected 段内切镜 lines are stripped inside the conflict check,
+    // so the anchor's own injected sentence never counts as brief.
+    for (const cut of effectiveInternal) {
+      if (cut.scaleMaxWidthPct == null) continue;
+      for (const source of sources.filter((s) => s.brief)) {
+        const conflict = scaleAnchorConflict(cut, source.text);
+        if (!conflict) continue;
+        warnings.push({
+          code: "health-scale-anchor-conflict",
+          message: `体检：景别占比锚点与原稿景别矛盾——约${fmtSec(cut.atSec)}秒切镜锚点是「${scaleAnchorLabel(cut)}」（${scaleAnchorSourceLabel(cut.scaleSource)}，切镜后第一帧主体宽度上限），但${source.label}写「${conflict.snippet}」（${conflict.matched}）。原稿景别优先：把锚点改大/改小到与原稿一致或在详情里清空，或改正文那处景别；只警告，不拦截、不自动改。`,
+        });
+        break;
+      }
+    }
     // Saved list/intervals vs the body's own internal-cut line.
     const bodyInternalLine = node.body
       .split("\n")
       .find((line) => /^\s*段内切镜：/.test(line));
     if ((savedInternal || meta.noCutIntervals) && bodyInternalLine && !legacyWholeOneTake) {
-      const expected = internalCutsLine(savedInternal ?? [], savedIntervals);
+      const expected = internalCutsLine(
+        savedInternal ?? [],
+        savedIntervals,
+        stripCutConstraintLines(node.body),
+      );
       if (bodyInternalLine.trim() !== expected) {
         warnings.push({
           code: "health-internal-cut-mismatch",
@@ -8963,6 +9221,13 @@ const inferenceStoryboardSchema = z.object({
               reason: z.string().max(1000),
               detail: z.string().max(500).optional(),
               source: z.enum(["model", "brief"]).optional(),
+              // 景别占比锚点 for the shot this cut enters: subject +
+              // width ceiling (% of frame width) from the first frame
+              // after the cut. Omit all four = no anchor.
+              scaleSubject: z.string().max(100).optional(),
+              scaleMaxWidthPct: z.number().min(0.5).max(100).optional(),
+              scaleSource: z.enum(["model", "brief"]).optional(),
+              scaleReason: z.string().max(500).optional(),
             }),
           )
           .max(30)
@@ -9295,6 +9560,8 @@ function validateStoryboardSegments(
     /** Planning enforces brief cut instructions; applying a preview the
      * user may have changed does not re-impose them. */
     enforceBriefCuts?: boolean;
+    /** Brief names a width share; gates scaleSource=brief claims. */
+    briefScaleMention?: boolean;
   },
 ): string[] {
   const errors: string[] = [];
@@ -9385,7 +9652,7 @@ function validateStoryboardSegments(
     // cut strictly inside the segment, 动作衔接 never auto-chosen.
     if (!seg.internalCuts) {
       errors.push(
-        `${label}缺段内切镜清单 internalCuts（段内每一次切镜一条：atSec段内秒数/beatLabel节拍点/type/reason/detail/source；段内不切镜填空数组）`,
+        `${label}缺段内切镜清单 internalCuts（段内每一次切镜一条：atSec段内秒数/beatLabel节拍点/type/reason/detail/source/景别占比锚点scale字段；段内不切镜填空数组）`,
       );
     } else {
       seg.internalCuts.forEach((cut, j) => {
@@ -9433,6 +9700,45 @@ function validateStoryboardSegments(
         ) {
           errors.push(
             `${cutLabel}把动作衔接标成原稿，但原稿没有写段内动作衔接；不要自动选动作衔接`,
+          );
+        }
+        // 景别占比锚点： all-or-nothing, sane range, honest source.
+        if (cut.scaleMaxWidthPct != null) {
+          if (
+            !(
+              cut.scaleMaxWidthPct >= 0.5 && cut.scaleMaxWidthPct <= 100
+            )
+          ) {
+            errors.push(
+              `${cutLabel}景别占比锚点 scaleMaxWidthPct=${cut.scaleMaxWidthPct} 不成立，要在0.5–100之间（占画面宽度百分比）`,
+            );
+          }
+          if ((cut.scaleSubject ?? "").trim().length < 1) {
+            errors.push(
+              `${cutLabel}给了景别占比锚点但没写主体 scaleSubject（切后第一帧哪个主体宽度受上限约束）`,
+            );
+          }
+          if ((cut.scaleReason ?? "").trim().length < 4) {
+            errors.push(
+              `${cutLabel}给了景别占比锚点但没写理由 scaleReason（依据原稿哪处景别意图）`,
+            );
+          }
+          if (
+            opts?.enforceBriefCuts &&
+            cut.scaleSource === "brief" &&
+            !opts.briefScaleMention
+          ) {
+            errors.push(
+              `${cutLabel}把景别占比锚点来源标成原稿，但原稿没有写宽度占比（如不超过画面八分之一）；按景别意图建议的要标 scaleSource=model`,
+            );
+          }
+        } else if (
+          cut.scaleSubject?.trim() ||
+          cut.scaleReason?.trim() ||
+          cut.scaleSource
+        ) {
+          errors.push(
+            `${cutLabel}景别占比锚点不完整：不设锚点就 scaleSubject/scaleMaxWidthPct/scaleSource/scaleReason 四个都留空，设锚点就主体、占比上限、来源、理由都填`,
           );
         }
       });
@@ -9689,7 +9995,7 @@ function buildStoryboardPrompt(
     "6. 智能切镜接缝还要选切镜类型，写进后一段的 cutType/cutChoiceReason/cutDetail/cutSource。cutType 只能是 hard（普通镜头切换/硬切）、similar（相似衔接）、gaze（视觉衔接/视线引导）、whip（甩镜转场）、occlusion（遮挡转场）之一。一镜到底/开场/首帧锁定段 cutType 填 hard、cutSource 填 model、cutChoiceReason 写不切镜、cutDetail 留空。自动选型：视线有明确落点选 gaze；轮廓/构图/色彩可呼应选 similar；有柱子/门/身体/墙/树/车辆等遮挡物选 occlusion；快节奏追逐/打斗/旅行选 whip；都不沾边选 hard，不要硬凑转场。cutDetail 写名词短语落点（呼应点/视线落点/甩镜方向/遮挡物），hard 留空。",
     "7. 原稿切镜指令优先于自动选型：明确写硬切/直接切/不要转场效果，对应智能切镜接缝必须 cutType=hard、cutSource=brief，不注入转场约束；写了具体切法（如「甩镜切到街道」「遮挡转场」）按该切法、cutSource=brief。全程写法每个智能切镜接缝都照做；只写某一处只管那一处。同一处同时写硬切又写具体转场按硬切。否定写法不算指令，台词里的话不算指令。",
     "8. 每段写明 openingState 和 endingState，并写出相邻接缝需要的首尾状态：一镜到底入接缝 openingState 与上一段 endingState 完全一致（位置、朝向、距镜头距离、镜头高度、镜头运动方向与速度、道具状态）；一镜到底出接缝 endingState 停在可冻结延续状态；智能切镜按切镜类型写呼应点/视线落点/甩动方向/遮挡占满与移开露出，hard 不加转场状态。段内节拍描写要为这些状态留位置。",
-    "9. 每段填 internalCuts 段内切镜清单与 noCutIntervals 无切镜区间清单。internalCuts：本段内部每一次切镜一条（atSec段内秒数/beatLabel节拍点/type/reason/detail/source），段内不切镜填空数组；type 只能是 hard/similar/gaze/whip/occlusion/action，选型与原稿优先同第6、7条，action 只能原稿写明时标 brief、不得自动选。noCutIntervals：本段内一镜到底不切镜的区间一条（startSec/endSec段内秒数/reason/source），没有填空数组；原稿写后10秒一镜到底时，对应段必须标出该区间（如20秒段标10–20秒，source=brief），区间外段内多次切镜正常。一镜到底入接缝的段开头区间从0秒起、一镜到底出接缝的段结尾区间到段尾，服务端会补齐边界区间，但原稿写明的区间你要原样标出。段内切镜不得落在无切镜区间内部；原稿自相矛盾时照列清单并在 continuityWarnings 说明，预览会警告且区间内切镜不注入。段内切镜别太密：平均每镜不要不足约2.5秒，原稿要求更密照列。",
+    "9. 每段填 internalCuts 段内切镜清单与 noCutIntervals 无切镜区间清单。internalCuts：本段内部每一次切镜一条（atSec段内秒数/beatLabel节拍点/type/reason/detail/source），段内不切镜填空数组；type 只能是 hard/similar/gaze/whip/occlusion/action，选型与原稿优先同第6、7条，action 只能原稿写明时标 brief、不得自动选。每条段内切镜再判断要不要给景别占比锚点（切镜后进入的那个镜头）：scaleSubject=主体名称、scaleMaxWidthPct=该主体宽度占画面宽度的上限百分比、scaleSource=model或brief、scaleReason=依据。为什么要有锚点：实测硬切会让模型把切后镜头当已抵达的新场景重置景别（切前主体不足画面宽1%的极远景，切后第一帧直接变约47%），光写不推近治不了，必须给切后第一帧一个宽度上限。给值规则：原稿明确写了占比（如不超过画面八分之一、占画面宽度12.5%）按原稿换算填、scaleSource=brief；原稿写极远景/远景/人物只是小点/主体很小，给小上限量级（如极远景≤12.5%、远景≤25%），scaleSource=model、scaleReason引用原稿景别词；原稿写切后中景给约50%量级、切后中近景/近景/特写按原稿景别给大上限（近景约70%、特写可留空或约100%），绝不用小占比锚点覆盖原稿的近景/特写；原稿没写景别意图、或切后镜头原稿写了推近/拉近变大、或主体说不清时，四个 scale 字段全留空（不设锚点，预览里用户可补）。锚点是上限不是目标值，不要为了凑数每条都填。prompt 正文不要自己写景别占比锚点句，服务端会按清单注入切镜后第一帧约束。noCutIntervals：本段内一镜到底不切镜的区间一条（startSec/endSec段内秒数/reason/source），没有填空数组；原稿写后10秒一镜到底时，对应段必须标出该区间（如20秒段标10–20秒，source=brief），区间外段内多次切镜正常。一镜到底入接缝的段开头区间从0秒起、一镜到底出接缝的段结尾区间到段尾，服务端会补齐边界区间，但原稿写明的区间你要原样标出。段内切镜不得落在无切镜区间内部：切后是静止长镜头时，无切镜区间从切点秒数起标到段尾（如5秒硬切后静止到30秒标5–30秒），不要标整段把切镜吞掉；原稿自相矛盾时照列清单并在 continuityWarnings 说明，预览会警告且区间内切镜不注入。段内切镜别太密：平均每镜不要不足约2.5秒，原稿要求更密照列。",
     "10. 段内最后一次切镜要与出接缝配合：出接缝智能切镜遮挡/甩镜/相似/视觉时，段内末镜保留遮挡物/甩动/呼应点/视线落点到段尾；出接缝一镜到底时，段尾无切镜区间内不要切镜、保持连续镜头到尾帧。",
     "11. 台词逐字保留，只出现在所属段的 prompt 里，并在该段 dialogue 字段原样写出（没有台词的段 dialogue 留空）；不要改字、不要提前或延后到别的段。",
     "12. 不新增剧情、人物或原稿没有的元素，不改人物与场景设定；原稿含糊处保持含糊。为遮挡/甩镜安排状态只能用原稿已有或场景自然存在的元素。",
@@ -9782,6 +10088,12 @@ function finalizeStoryboardSegments(
               type: "hard",
               reason: "原稿明确要求全程硬切，段内同样硬切、不注入转场约束。",
               source: "brief",
+              // The anchor is its own field: brief hard cut kills the
+              // transition staging, not the shot-scale ceiling.
+              scaleSubject: cut.scaleSubject,
+              scaleMaxWidthPct: cut.scaleMaxWidthPct,
+              scaleSource: cut.scaleSource,
+              scaleReason: cut.scaleReason,
             }),
       );
     }
@@ -9823,6 +10135,10 @@ function finalizeStoryboardSegments(
       );
       return intervals;
     }
+    intervals = shrinkModelIntervalsAroundCuts(
+      intervals,
+      internalCutsList[i] ?? [],
+    );
     const seamSource = seg.seamSource ?? "model";
     if (incomingOne) {
       intervals = ensureBoundaryNoCutInterval(
@@ -12818,6 +13134,85 @@ export const Actions = {
     },
   }),
 
+  setInternalCutScaleAnchor: defineAction({
+    description:
+      "景别占比锚点： sets or clears one internal cut's shot-scale anchor on a saved video segment (subject + width ceiling as % of frame width, injected as a first-frame-after-cut constraint in the segment prompt, generation preview and generation). Pass maxWidthPct null to clear the anchor entirely (no injection). The cut type/source and every other cut stay untouched; a cut inside a no-cut interval or on a legacy whole-segment one-take node saves the anchor record-only and says so.",
+    request: z.object({
+      nodeId: z.number().int(),
+      cutIndex: z.number().int().min(0).max(29),
+      subject: z.string().trim().max(100).optional(),
+      maxWidthPct: z.number().min(0.5).max(100).nullable(),
+    }),
+    response: z.object({
+      nodeId: z.number(),
+      internalCuts: z.array(internalCutSchema),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const node = await getNode(ctx, args.nodeId);
+      if (node.kind !== "video" || isStitchedOutputNode(node)) {
+        throw new Error("只有视频段能改景别占比锚点");
+      }
+      if (node.status === "generating") {
+        throw new Error("这一段正在生成，等它完成后再改景别占比锚点");
+      }
+      const meta = parseMeta(node.meta);
+      const cuts = meta.internalCuts ?? [];
+      const cut = cuts[args.cutIndex];
+      if (!cut) {
+        throw new Error(
+          cuts.length === 0
+            ? "这一段没有段内切镜清单（旧节点或机械拆段），没有可设锚点的切镜；重新智能分镜会生成清单和锚点建议"
+            : `这一段只有${cuts.length}次段内切镜，没有第${args.cutIndex + 1}次`,
+        );
+      }
+      const updated = makeInternalCut({
+        ...cut,
+        scaleSubject:
+          args.maxWidthPct == null
+            ? undefined
+            : args.subject?.trim() || cut.scaleSubject || "主体",
+        scaleMaxWidthPct: args.maxWidthPct ?? undefined,
+        scaleSource: args.maxWidthPct == null ? undefined : "user",
+        scaleReason:
+          args.maxWidthPct == null
+            ? undefined
+            : "你在详情里改定的景别占比锚点。",
+      });
+      const internalCuts = cuts.map((c, j) =>
+        j === args.cutIndex ? updated : c,
+      );
+      const nextMeta: Meta = { ...meta, internalCuts };
+      const incoming = await incomingSeamDescriptor(ctx, node);
+      const outgoing = await outgoingSeamDescriptor(ctx, node);
+      const body = rewriteSegmentBody(node, nextMeta, incoming, outgoing);
+      await db
+        .update(schema.nodes)
+        .set({ body, meta: JSON.stringify(nextMeta), updatedAt: new Date() })
+        .where(eq(schema.nodes.id, node.id));
+      await touchCanvas(ctx, node.canvasId);
+      ctx.invalidateQueries();
+      const intervals = normalizeNoCutIntervals(
+        meta.noCutIntervals ?? [],
+        Math.min(meta.durationSec ?? 10, SEGMENT_LIMIT_SEC),
+      );
+      const notInjected = isLegacyWholeOneTake(meta)
+        ? "这一段是旧整段一镜到底标记，清单只留痕，锚点暂不注入。"
+        : intervalContainingCut(updated, intervals)
+          ? "这次切镜落在无切镜区间内，锚点随切镜一起不注入；把切镜移到区间外或缩短区间后才注入。"
+          : "";
+      return {
+        nodeId: node.id,
+        internalCuts,
+        message:
+          args.maxWidthPct == null
+            ? `约${fmtSec(cut.atSec)}秒切镜的景别占比锚点已清空，生成拼词不再注入这一处的第一帧景别约束。${notInjected}`
+            : `景别占比锚点已保存：约${fmtSec(cut.atSec)}秒切镜后第一帧，${scaleAnchorLabel(updated)}（主体宽度不超过画面宽度${fmtPct(args.maxWidthPct)}%），已写进本段提示词，生成前预览可核对。${notInjected}`,
+      };
+    },
+  }),
+
   composePrompt: defineAction({
     description: "Assembles the full generation prompt for a node, including any linked prompt node's full text, reference-lock rules and seam states, for copying into chat.",
     request: z.object({ nodeId: z.number().int() }),
@@ -12830,7 +13225,7 @@ export const Actions = {
 
   previewGeneration: defineAction({
     description:
-      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), incoming seam mode/label/source/reason and outgoing seam （逐接缝承接：一镜到底尾帧承接 or 智能切镜）, smart cut type （普通/硬切、相似、视觉、甩镜、遮挡；旧节点按普通镜头切换）, the segment's 段内切镜清单 and 无切镜区间 (internal cuts with beat points/types plus no-cut intervals; recorded list/intervals are authoritative in the composed prompt, cuts inside an interval warn and are not injected, only a legacy whole-segment one-take list is record-only) and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-30-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references) plus 提示词体检 warnings from pure local rules (no model call, zero quota: dialogue vs 无对白， lock-face wording with no 人物档案/lock-face picture, duplicate lock roles, 图N beyond the linked pictures, timeline vs segment duration without repeating the over-30-second warning, first-frame lock vs shot-cut wording, hard-cut vs named transition technique, saved cut type vs opening/ending states, segment-internal cuts inside a no-cut interval, legacy whole-segment one-take vs internal cuts, missing boundary intervals for one-take seams, internal hard-cut vs named technique, internal cuts dense enough to push the average shot under ~2.5s, last internal cut vs outgoing seam staging, subtitle conflicts, 图N role mismatches — each quoting both snippets, warning only, never blocking or auto-editing). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
+      "生成前拼词预览 (read-only): assembles exactly what generation would send for an image node （文生图 and 图生图 separately) or a video segment — final prompt text per mode from the same assembly generation uses (built-in text prompt, preset prompt with orientation lines, or the background-generation payload), references in send order with lock roles and sent/not-sent marking （文生图 sends none), the selected model （自带 or preset, incomplete/deleted presets flagged), incoming seam mode/label/source/reason and outgoing seam （逐接缝承接：一镜到底尾帧承接 or 智能切镜）, smart cut type （普通/硬切、相似、视觉、甩镜、遮挡；旧节点按普通镜头切换）, the segment's 段内切镜清单 and 无切镜区间 (internal cuts with beat points/types and per-cut 景别占比锚点 — subject-width ceiling injected as a first-frame-after-cut constraint, visible in the composed prompt — plus no-cut intervals; recorded list/intervals are authoritative in the composed prompt, cuts inside an interval warn and are not injected, only a legacy whole-segment one-take list is record-only) and duration for video, which linked prompt nodes' full text is included, and concentrated warnings (empty brief, reversed prompt link, reference without a picture, over-30-second unsplit, incomplete preset, declared first-frame lock without a tail frame, 文生图 ignoring references) plus 提示词体检 warnings from pure local rules (no model call, zero quota: dialogue vs 无对白， lock-face wording with no 人物档案/lock-face picture, duplicate lock roles, 图N beyond the linked pictures, timeline vs segment duration without repeating the over-30-second warning, first-frame lock vs shot-cut wording, hard-cut vs named transition technique, saved cut type vs opening/ending states, segment-internal cuts inside a no-cut interval, 景别占比锚点 vs brief shot-scale wording （特写 vs ≤25% anchor), legacy whole-segment one-take vs internal cuts, missing boundary intervals for one-take seams, internal hard-cut vs named technique, internal cuts dense enough to push the average shot under ~2.5s, last internal cut vs outgoing seam staging, subtitle conflicts, 图N role mismatches — each quoting both snippets, warning only, never blocking or auto-editing). An optional unsaved panel draft is composed as-is without writing it. Creates nothing, starts no generation, and generation is never gated on it.",
     request: z.object({
       nodeId: z.number().int(),
       draft: z
@@ -14573,7 +14968,7 @@ export const Actions = {
 
   planSmartStoryboard: defineAction({
     description:
-      "智能分镜/一镜到底拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-30-second video brief (30s or under generates whole and is refused here) into standalone segment prompts of at most about 30 seconds each. Continuation is per seam: every seam separately chooses 一镜到底 tail-frame hand-off or 智能切镜 (entry mode smart/one-take is only the default bias; an explicit brief instruction for a seam wins, e.g. first segment 20s with internal cuts in the first 10s and a 10–20s no-cut interval running 一镜到底 into segment 2, then segment 2 smart-cuts to segment 3). Smart seams also get a cut type （普通/硬切、相似、视觉、甩镜、遮挡 — never 动作衔接， which is one-take) chosen by the model unless the brief names it （硬切 forces 硬切（按原稿） with no transition staging). Every segment lists 段内切镜 and 无切镜区间 under the same brief-first rule; cuts inside a no-cut interval, dense internal cuts, time jumps at one-take seams and contradictory instructions come back as preview warnings, never blockers. Returns a preview plan (each seam, cut type and internal cut editable) or an error with no nodes created; never uses preset image models.",
+      "智能分镜/一镜到底拆段（只规划、不建节点）: uses the built-in text model to semantically split an over-30-second video brief (30s or under generates whole and is refused here) into standalone segment prompts of at most about 30 seconds each. Continuation is per seam: every seam separately chooses 一镜到底 tail-frame hand-off or 智能切镜 (entry mode smart/one-take is only the default bias; an explicit brief instruction for a seam wins, e.g. first segment 20s with internal cuts in the first 10s and a 10–20s no-cut interval running 一镜到底 into segment 2, then segment 2 smart-cuts to segment 3). Smart seams also get a cut type （普通/硬切、相似、视觉、甩镜、遮挡 — never 动作衔接， which is one-take) chosen by the model unless the brief names it （硬切 forces 硬切（按原稿） with no transition staging). Every segment lists 段内切镜 and 无切镜区间 under the same brief-first rule, and each internal cut may carry a 景别占比锚点 (subject + width-ceiling % for the first frame after the cut: brief-stated shares verbatim, extreme-long-shot intent suggested at ≤12.5% magnitude, brief close-ups never overridden by a small anchor, empty = no anchor); cuts inside a no-cut interval, dense internal cuts, time jumps at one-take seams and contradictory instructions come back as preview warnings, never blockers. Returns a preview plan (each seam, cut type, internal cut and scale anchor editable/clearable) or an error with no nodes created; never uses preset image models.",
     request: z.object({
       nodeId: z.number().int(),
       detectedSeconds: z.number().min(10).max(3600).optional(),
@@ -14605,8 +15000,8 @@ export const Actions = {
       const prompt = buildStoryboardPrompt(node, source, mode);
       const system =
         mode === "one-take"
-          ? "你是一位视频导演，专门把长视频原稿拆成每段不超过30秒、能独立生成的段落，承接方式逐接缝决定、本次默认倾向一镜到底尾帧承接：原稿写明某处智能切镜就按原稿切，写明某处一镜到底就尾帧承接，混排正常。你只按原稿拆分改写：每段重复完整骨架与共享视觉锚点，标清段内切镜与无切镜区间；时间跳跃/场景转换处在 continuityWarnings 里指出不适合一镜到底。台词逐字保留，不新增剧情、人物或元素。"
-          : "你是一位视频分镜导演，专门把长视频原稿拆成每段不超过30秒、能独立生成的分镜提示词，承接方式逐接缝决定、本次默认倾向智能切镜：原稿写明某处一镜到底/后多少秒一镜到底接下一段就尾帧承接，写明智能切镜就切，混排正常；智能切镜接缝再选切镜类型（普通/相似/视觉/甩镜/遮挡，绝不选动作衔接），原稿硬切或具体切法优先。每段重复完整骨架与共享视觉锚点，标清段内切镜与无切镜区间。台词逐字保留，不新增剧情、人物或元素。";
+          ? "你是一位视频导演，专门把长视频原稿拆成每段不超过30秒、能独立生成的段落，承接方式逐接缝决定、本次默认倾向一镜到底尾帧承接：原稿写明某处智能切镜就按原稿切，写明某处一镜到底就尾帧承接，混排正常。你只按原稿拆分改写：每段重复完整骨架与共享视觉锚点，标清段内切镜、景别占比锚点与无切镜区间；时间跳跃/场景转换处在 continuityWarnings 里指出不适合一镜到底。台词逐字保留，不新增剧情、人物或元素。"
+          : "你是一位视频分镜导演，专门把长视频原稿拆成每段不超过30秒、能独立生成的分镜提示词，承接方式逐接缝决定、本次默认倾向智能切镜：原稿写明某处一镜到底/后多少秒一镜到底接下一段就尾帧承接，写明智能切镜就切，混排正常；智能切镜接缝再选切镜类型（普通/相似/视觉/甩镜/遮挡，绝不选动作衔接），原稿硬切或具体切法优先。每段重复完整骨架与共享视觉锚点，标清段内切镜、景别占比锚点与无切镜区间。台词逐字保留，不新增剧情、人物或元素。";
       let lastErrors: string[] = [];
       for (let attempt = 0; attempt < 2; attempt++) {
         let raw: InferenceSegment[];
@@ -14645,6 +15040,7 @@ export const Actions = {
             cutScan: source.cutScan,
             seamScan: source.seamScan,
             enforceBriefCuts: true,
+            briefScaleMention: briefMentionsScaleAnchor(source.briefTexts),
           },
         );
         if (lastErrors.length === 0) {
@@ -14686,7 +15082,7 @@ export const Actions = {
 
   applySmartStoryboard: defineAction({
     description:
-      "落画布 for a confirmed 智能分镜/一镜到底 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node), chained with 接上一段, reference links copied in original order and roles (first/tail-frame references only where that segment's seam keeps them). Each segment saves its own incoming seam （一镜到底 or 智能切镜+切镜类型， source/reason) in meta.seam*/meta.cut*, its 段内切镜清单 and 无切镜区间， including preview changes whose staging is re-written into both neighbouring prompts server-side. Mixed chains land as mixed: one-take seams wait for/auto-link the previous tail frame at generation, smart seams queue directly. Validates the plan again before writing and creates nothing when it fails.",
+      "落画布 for a confirmed 智能分镜/一镜到底 plan: creates the previewed segments as new video nodes beside the source (source node and linked prompt nodes untouched, new segments not linked to the original prompt node), chained with 接上一段, reference links copied in original order and roles (first/tail-frame references only where that segment's seam keeps them). Each segment saves its own incoming seam （一镜到底 or 智能切镜+切镜类型， source/reason) in meta.seam*/meta.cut*, its 段内切镜清单 (with per-cut 景别占比锚点） and 无切镜区间， including preview changes whose staging is re-written into both neighbouring prompts server-side. Mixed chains land as mixed: one-take seams wait for/auto-link the previous tail frame at generation, smart seams queue directly. Validates the plan again before writing and creates nothing when it fails.",
     request: z.object({
       nodeId: z.number().int(),
       totalDurationSec: z.number().min(1).max(3600),

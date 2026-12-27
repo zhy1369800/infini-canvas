@@ -1213,7 +1213,7 @@ function applySegmentConstraints(
     args.internalCuts || args.noCutIntervals
       ? args.legacyWholeOneTake
         ? null
-        : internalCutsLine(args.internalCuts ?? [], args.noCutIntervals ?? [])
+        : internalCutsLine(args.internalCuts ?? [], args.noCutIntervals ?? [], body)
       : preservedInternalLine;
   return [
     ...(incomingLine ? [incomingLine] : []),
@@ -1313,23 +1313,114 @@ function fmtCutSec(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
 }
 
-function internalCutConstraint(cut: InternalCut): string {
-  switch (cut.type) {
-    case "hard":
-      return cut.source === "brief"
-        ? "直接硬切到新景别/新构图，不加模糊、遮挡或构图呼应类转场效果"
-        : "普通镜头切换到新景别/新构图，靠人物、场景锚点、光线和声音承接";
-    case "similar":
-      return `切点两侧以${cut.detail}呼应（轮廓/构图/主色匹配），只对齐呼应点，不要复刻上一镜整幅画面`;
-    case "gaze":
-      return `切前让主体视线明确指向${cut.detail}，随即顺着视线切到该落点，落点位置与视线方向对应`;
-    case "whip":
-      return `切前${cut.detail}快速甩镜形成明显运动模糊，切点落在模糊帧上，下一镜以同方向模糊帧进入后迅速稳住`;
-    case "occlusion":
-      return `切前让${cut.detail}贴近镜头占满整个画面，在完全遮挡时切，下一镜由同一遮挡物移开露出新画面，移开前不要提前露出`;
-    case "action":
-      return `上一镜未完成的动作（${cut.detail}）在下一镜继续，动作方向、速度和人物位置与切前一致，不要重置姿势`;
+/** 12.5 stays 12.5, 25 stays 25 (no trailing .0). */
+function fmtPct(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
+/** Short anchor label for chips/summaries: 远处凉亭≤12.5% (null = none). */
+function scaleAnchorLabel(cut: InternalCut): string | null {
+  if (cut.scaleMaxWidthPct == null) return null;
+  return `${cut.scaleSubject?.trim() || "主体"}≤${fmtPct(cut.scaleMaxWidthPct)}%`;
+}
+
+function scaleAnchorSourceLabel(source: CutSource | undefined): string {
+  return source === "brief"
+    ? "按原稿"
+    : source === "user"
+      ? "你改定"
+      : "模型建议";
+}
+
+/** Injected first-frame-after-cut shot-scale constraint (mirrors server). */
+function scaleAnchorConstraint(cut: InternalCut): string {
+  const subject = cut.scaleSubject?.trim() || "主体";
+  const pct = fmtPct(cut.scaleMaxWidthPct ?? 0);
+  return `景别占比锚点（切镜后第一帧）：切镜后第一帧就按这个景别进入，${subject}宽度不超过画面宽度的${pct}%，不得切成已抵达的更近景别；该镜头内${subject}宽度始终不突破${pct}%（如需推近变大，先在预览/详情改大或清空这个锚点）`;
+}
+
+/** Handwritten equivalent in prose dedupes the injected anchor clause. */
+function hasHandwrittenScaleAnchor(cut: InternalCut, prose: string): boolean {
+  if (cut.scaleMaxWidthPct == null || !prose.trim()) return false;
+  const subject = cut.scaleSubject?.trim() || "主体";
+  const pct = fmtPct(cut.scaleMaxWidthPct);
+  const mentionsSubject = subject !== "主体" && prose.includes(subject);
+  const mentionsPct =
+    prose.includes(`${pct}%`) || prose.includes(`百分之${pct}`);
+  if (!mentionsSubject && !mentionsPct) return false;
+  return /(宽度|占画面|画面宽度|画面宽)[^。；\n]{0,24}(不超过|至多|最多|以内|以下|八分之一|1\/8|≤|%|百分之)/.test(
+    prose,
+  );
+}
+
+/**
+ * Anchor vs brief shot-scale wording tied to the cut （切到特写 vs
+ * ≤25% anchor, 切到极远景 vs ≥50%): quote both sides, warn only.
+ * Mirrors the server's scaleAnchorConflict.
+ */
+function scaleAnchorConflict(
+  cut: InternalCut,
+  prose: string,
+): { matched: string; snippet: string } | null {
+  const pct = cut.scaleMaxWidthPct;
+  if (pct == null || !prose.trim()) return null;
+  const subject = cut.scaleSubject?.trim() || "";
+  const terms =
+    pct <= 25
+      ? ["特写", "中近景", "近景"]
+      : pct >= 50
+        ? ["极远景", "远景", "只是小点", "小点"]
+        : [];
+  if (terms.length === 0) return null;
+  const clean = stripCutConstraintLines(prose);
+  for (const term of terms) {
+    let from = 0;
+    for (;;) {
+      const index = clean.indexOf(term, from);
+      if (index < 0) break;
+      from = index + term.length;
+      const before = clean.slice(Math.max(0, index - 24), index);
+      if (/(不要|不得|禁止|避免|不是|别)[^。；\n]{0,8}$/.test(before)) continue;
+      const tiedToCut = /(切镜后|切后|切到|切入|切成|硬切到|换镜到)[^。；\n]{0,16}$/.test(
+        before,
+      );
+      const tiedToSubject = subject.length >= 2 && before.includes(subject);
+      if (!tiedToCut && !tiedToSubject) continue;
+      const start = Math.max(0, index - 14);
+      const end = Math.min(clean.length, index + term.length + 14);
+      const core = clean.slice(start, end).replace(/\s+/g, " ").trim();
+      return {
+        matched: term,
+        snippet: `${start > 0 ? "…" : ""}${core}${end < clean.length ? "…" : ""}`,
+      };
+    }
   }
+  return null;
+}
+
+function internalCutConstraint(cut: InternalCut, prose = ""): string {
+  const base = (() => {
+    switch (cut.type) {
+      case "hard":
+        return cut.source === "brief"
+          ? "直接硬切到新景别/新构图，不加模糊、遮挡或构图呼应类转场效果"
+          : "普通镜头切换到新景别/新构图，靠人物、场景锚点、光线和声音承接";
+      case "similar":
+        return `切点两侧以${cut.detail}呼应（轮廓/构图/主色匹配），只对齐呼应点，不要复刻上一镜整幅画面`;
+      case "gaze":
+        return `切前让主体视线明确指向${cut.detail}，随即顺着视线切到该落点，落点位置与视线方向对应`;
+      case "whip":
+        return `切前${cut.detail}快速甩镜形成明显运动模糊，切点落在模糊帧上，下一镜以同方向模糊帧进入后迅速稳住`;
+      case "occlusion":
+        return `切前让${cut.detail}贴近镜头占满整个画面，在完全遮挡时切，下一镜由同一遮挡物移开露出新画面，移开前不要提前露出`;
+      case "action":
+        return `上一镜未完成的动作（${cut.detail}）在下一镜继续，动作方向、速度和人物位置与切前一致，不要重置姿势`;
+    }
+  })();
+  if (cut.scaleMaxWidthPct == null || hasHandwrittenScaleAnchor(cut, prose)) {
+    return base;
+  }
+  return `${base}；${scaleAnchorConstraint(cut)}`;
 }
 
 const CIRCLED_CUTS = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳"];
@@ -1435,6 +1526,7 @@ function ensureBoundaryNoCutInterval(
 function internalCutsLine(
   cuts: InternalCut[],
   intervals: NoCutInterval[] = [],
+  prose = "",
 ): string {
   const normalized = normalizeNoCutIntervals(intervals);
   const effective = effectiveInternalCuts(cuts, normalized);
@@ -1454,7 +1546,7 @@ function internalCutsLine(
   }
   const parts = effective.map(
     (cut, i) =>
-      `${CIRCLED_CUTS[i] ?? `${i + 1}.`}约${fmtCutSec(cut.atSec)}秒（${cut.beatLabel}）${cut.label}：${internalCutConstraint(cut)}`,
+      `${CIRCLED_CUTS[i] ?? `${i + 1}.`}约${fmtCutSec(cut.atSec)}秒（${cut.beatLabel}）${cut.label}：${internalCutConstraint(cut, prose)}`,
   );
   return `段内切镜：共${effective.length}次。${parts.join("；")}。${intervalText}除这${effective.length}次外段内不要再切镜。`;
 }
@@ -1470,7 +1562,10 @@ function internalCutsSummary(
     effective.length === 0
       ? "无段内切镜"
       : `段内切镜${effective.length}次（${effective
-          .map((c) => `约${fmtCutSec(c.atSec)}秒${c.label}`)
+          .map(
+            (c) =>
+              `约${fmtCutSec(c.atSec)}秒${c.label}${scaleAnchorLabel(c) ? `·景别锚点${scaleAnchorLabel(c)}` : ""}`,
+          )
           .join("、")}）`;
   return [
     base,
@@ -1538,6 +1633,14 @@ function internalCutWarningsForSegment(args: {
     warnings.push(
       `${label}段内切镜${effective.length}次，太密：约${fmtCutSec(durationSec)}秒里平均每镜约${perShot.toFixed(1)}秒（不足约2.5秒），动作和台词容易被挤占，生成模型还可能漏切或合并镜头。建议考虑拆段，或减少段内切镜；只警告，不拦截。`,
     );
+  }
+  for (const cut of effective) {
+    const conflict = scaleAnchorConflict(cut, args.prompt);
+    if (conflict) {
+      warnings.push(
+        `${label}约${fmtCutSec(cut.atSec)}秒切镜的景别占比锚点「${scaleAnchorLabel(cut)}」（${scaleAnchorSourceLabel(cut.scaleSource)}）与正文景别写法矛盾：正文写「${conflict.snippet}」（${conflict.matched}）。原稿景别优先——把锚点改到与原稿一致或清空，或改正文那处景别；只警告，不拦截、不自动改。`,
+      );
+    }
   }
   const last = effective[effective.length - 1];
   const outgoingSmart =
@@ -1877,6 +1980,182 @@ function reviseStoryboardInternalCut(
       internalCutWarnings: storyboardWarningsFor(all, i, prompt, s.endingState),
     };
   });
+}
+
+/**
+ * Set/clear one internal cut's 景别占比锚点 in the preview: the
+ * segment prompt's injected first-frame constraint and warnings
+ * follow; clearing the percentage removes the whole anchor.
+ */
+function reviseStoryboardInternalCutScale(
+  segments: StoryboardSegmentPlan[],
+  segmentIndex: number,
+  cutIndex: number,
+  subject: string,
+  maxWidthPct: number | null,
+): StoryboardSegmentPlan[] {
+  const seg = segments[segmentIndex];
+  const cut = seg?.internalCuts[cutIndex];
+  if (!seg || !cut) return segments;
+  const internalCuts = seg.internalCuts.map((c, j) =>
+    j === cutIndex
+      ? maxWidthPct == null
+        ? {
+            ...c,
+            scaleSubject: undefined,
+            scaleMaxWidthPct: undefined,
+            scaleSource: undefined,
+            scaleReason: undefined,
+          }
+        : {
+            ...c,
+            scaleSubject: subject.trim().slice(0, 100) || "主体",
+            scaleMaxWidthPct:
+              Math.round(Math.min(100, Math.max(0.5, maxWidthPct)) * 10) /
+              10,
+            scaleSource: "user" as const,
+            scaleReason: "你在预览中改定的景别占比锚点。",
+          }
+      : c,
+  );
+  const next = segments.map((s, i) =>
+    i === segmentIndex ? { ...s, internalCuts } : s,
+  );
+  return next.map((s, i) => {
+    if (i !== segmentIndex) return s;
+    const prompt = applySegmentConstraints(s.prompt, {
+      incoming: descriptorFromSegment(next[i]),
+      outgoing: descriptorFromSegment(next[i + 1]),
+      internalCuts,
+      noCutIntervals: s.noCutIntervals,
+      hasPrevSegment: i > 0,
+    });
+    const withPrompt = { ...s, prompt };
+    const all = next.map((x, j) => (j === i ? withPrompt : x));
+    return {
+      ...withPrompt,
+      internalCutWarnings: storyboardWarningsFor(all, i, prompt, s.endingState),
+    };
+  });
+}
+
+/**
+ * 景别占比锚点 editor shared by the storyboard preview and the node
+ * detail: subject + width-ceiling % for the first frame after the
+ * cut. Commits on blur/Enter; 清空 removes the anchor (no injection).
+ * Parents key it by the saved values so external changes remount it.
+ */
+function ScaleAnchorFields({
+  cut,
+  ariaPrefix,
+  disabled,
+  onCommit,
+}: {
+  cut: InternalCut;
+  ariaPrefix: string;
+  disabled?: boolean;
+  onCommit: (subject: string, maxWidthPct: number | null) => void;
+}) {
+  const [subject, setSubject] = useState(cut.scaleSubject ?? "");
+  const [pctText, setPctText] = useState(
+    cut.scaleMaxWidthPct != null ? String(cut.scaleMaxWidthPct) : "",
+  );
+  const [error, setError] = useState<string | null>(null);
+  const commit = () => {
+    const trimmed = pctText.trim();
+    if (!trimmed) {
+      if (cut.scaleMaxWidthPct != null) onCommit(subject, null);
+      setError(null);
+      return;
+    }
+    const pct = Number(trimmed);
+    if (!Number.isFinite(pct) || pct < 0.5 || pct > 100) {
+      setError("占比上限要填 0.5–100 之间的百分比（如极远景填 12.5），或清空表示不设锚点。");
+      return;
+    }
+    setError(null);
+    if (
+      pct === cut.scaleMaxWidthPct &&
+      (subject.trim() || "主体") === (cut.scaleSubject?.trim() || "主体")
+    ) {
+      return;
+    }
+    onCommit(subject, pct);
+  };
+  return (
+    <div className="mt-1.5 rounded-lg border border-dashed border-[var(--border)] px-2.5 py-2">
+      <p className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-[var(--dim)]">
+        景别占比锚点（切镜后第一帧）
+        {cut.scaleMaxWidthPct != null ? (
+          <span className="rounded-full bg-[var(--cyan)]/12 px-1.5 py-0.5 font-medium text-[var(--cyan)]">
+            {scaleAnchorLabel(cut)} · {scaleAnchorSourceLabel(cut.scaleSource)}
+          </span>
+        ) : (
+          <span className="rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 font-medium">
+            未设 · 不注入
+          </span>
+        )}
+      </p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-[var(--dim)]">
+        <input
+          aria-label={`${ariaPrefix}景别锚点主体`}
+          value={subject}
+          disabled={disabled}
+          placeholder="主体，如远处凉亭"
+          maxLength={100}
+          onChange={(e) => setSubject(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+          className="min-w-0 flex-1 basis-20 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+        />
+        <span>宽度≤</span>
+        <input
+          aria-label={`${ariaPrefix}景别锚点占比上限百分比`}
+          value={pctText}
+          disabled={disabled}
+          inputMode="decimal"
+          placeholder="12.5"
+          onChange={(e) => setPctText(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+          className="w-14 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--cyan)] disabled:opacity-60"
+        />
+        <span>% 画面宽</span>
+        {cut.scaleMaxWidthPct != null && (
+          <button
+            type="button"
+            aria-label={`${ariaPrefix}清空景别锚点`}
+            disabled={disabled}
+            onClick={() => {
+              setSubject("");
+              setPctText("");
+              setError(null);
+              onCommit("", null);
+            }}
+            className="rounded-full border border-[var(--border)] px-2.5 py-1 font-semibold text-[var(--dim)] disabled:opacity-60"
+          >
+            清空锚点
+          </button>
+        )}
+      </div>
+      {error ? (
+        <p role="alert" className="mt-1 text-[11px] font-medium text-[var(--amber)]">
+          {error}
+        </p>
+      ) : (
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+          {cut.scaleReason
+            ? `${cut.scaleReason} `
+            : ""}
+          切后第一帧起主体宽度不突破上限、该镜头内不突破；留空=不设锚点、不注入。极远景常用≤12.5%（画面宽八分之一）。
+        </p>
+      )}
+    </div>
+  );
 }
 
 interface OneTakeState {
@@ -9405,7 +9684,12 @@ function NodeCard({
     if (cuts.length > 0) {
       const effective = isLegacyWholeOneTake(node.meta) ? 0 : effectiveInternalCuts(cuts, intervals).length;
       const violating = cuts.length - effective;
-      chips.push(violating > 0 ? `段内切镜${effective}次·${violating}次区间内不注入` : `段内切镜${effective}次`);
+      const anchors = effectiveInternalCuts(cuts, intervals)
+        .map((c) => scaleAnchorLabel(c))
+        .filter(Boolean);
+      chips.push(
+        `${violating > 0 ? `段内切镜${effective}次·${violating}次区间内不注入` : `段内切镜${effective}次`}${anchors.length > 0 && !isLegacyWholeOneTake(node.meta) ? `·景别锚点${anchors.join("、")}` : ""}`,
+      );
     }
     for (const interval of intervals) chips.push(noCutIntervalLabel(interval));
   }
@@ -10322,7 +10606,7 @@ function useNodeGeneration(
       setSmartError(null);
       onSelectNode(r.firstId);
       onNotice(
-        `拆段已建好${r.ids.length}段（${smartPlan?.segments.slice(1).map((seg) => seg.seamLabel).join("；") || "单段"}）：每段提示词已独立改写，逐接缝承接方式、段内切镜与无切镜区间已随段保存。原节点保留没动；整链排队按接缝走。`,
+        `拆段已建好${r.ids.length}段（${smartPlan?.segments.slice(1).map((seg) => seg.seamLabel).join("；") || "单段"}）：每段提示词已独立改写，逐接缝承接方式、段内切镜（含景别占比锚点）与无切镜区间已随段保存。原节点保留没动；整链排队按接缝走。`,
       );
     },
     onError: (e) => {
@@ -10567,7 +10851,7 @@ function useNodeGeneration(
               不能把超过30秒的内容装进一段。现在硬生成，后半段容易被压赶或截掉。承接方式按每个接缝单独定：可混排一镜到底尾帧承接与智能切镜。
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              智能分镜入口默认每个接缝智能切镜：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复；每个接缝单独定承接方式（一镜到底尾帧承接，或智能切镜带普通/硬切、相似、视觉、甩镜、遮挡）和每段的段内切镜/无切镜区间由模型按原稿选，原稿写明哪段一镜到底、哪处切镜或硬切则按原稿优先，预览里逐个接缝可改。先预览，确认后才建节点，不会直接生成视频。
+              智能分镜入口默认每个接缝智能切镜：切点落在动作停顿处，每段自动改写成独立提示词、骨架和锚点每段重复；每个接缝单独定承接方式（一镜到底尾帧承接，或智能切镜带普通/硬切、相似、视觉、甩镜、遮挡）和每段的段内切镜/无切镜区间由模型按原稿选，每处段内切镜还带景别占比锚点建议（切后第一帧主体宽度上限，如极远景≤12.5%），原稿写明哪段一镜到底、哪处切镜、硬切或景别则按原稿优先，预览里逐个接缝、逐处锚点可改可清。先预览，确认后才建节点，不会直接生成视频。
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
               一镜到底入口默认每个接缝一镜到底尾帧承接，但不是整链锁定：原稿写明某处智能切镜就按原稿，预览里也可把单个接缝改成智能切镜（反之亦然）。段可标无切镜区间（如20秒段后10秒无切镜接下一段），区间外段内多次切镜正常，区间内混入切镜会警告且不注入。
@@ -10886,6 +11170,29 @@ function useNodeGeneration(
                               {cut.label}：{cut.reason}
                               {cut.detail ? ` 落点：${cut.detail}。` : ""}
                             </p>
+                            <ScaleAnchorFields
+                              key={`${cut.scaleSubject ?? ""}-${cut.scaleMaxWidthPct ?? ""}-${cut.scaleSource ?? ""}`}
+                              cut={cut}
+                              ariaPrefix={`第${i + 1}段段内第${j + 1}次切镜`}
+                              disabled={applySmart.isPending}
+                              onCommit={(subject, maxWidthPct) =>
+                                setSmartPlan((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        segments:
+                                          reviseStoryboardInternalCutScale(
+                                            prev.segments,
+                                            i,
+                                            j,
+                                            subject,
+                                            maxWidthPct,
+                                          ),
+                                      }
+                                    : prev,
+                                )
+                              }
+                            />
                           </li>
                         ))}
                       </ul>
@@ -10904,7 +11211,7 @@ function useNodeGeneration(
                       </ul>
                     )}
                     <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
-                      无切镜区间外段内多次切镜正常；区间内切镜警告且不注入。改类型同步更新本段提示词；动作衔接只能按原稿标注或由你改定，模型不会自动选。
+                      无切镜区间外段内多次切镜正常；区间内切镜警告且不注入。改类型或景别占比锚点同步更新本段提示词（锚点注入切镜后第一帧约束，清空则不注入）；动作衔接只能按原稿标注或由你改定，模型不会自动选。
                     </p>
                   </div>
                   <dl className="mt-3 space-y-2 text-sm leading-relaxed">
@@ -13235,7 +13542,7 @@ function GenerationPreviewSection({
                       段内切镜：
                       {!data.internalCutsRecorded
                         ? "未记录（旧节点或机械拆段，段内切镜只靠提示词节拍描写）。"
-                        : `${internalCutsSummary(data.internalCuts, data.noCutIntervals)}${data.internalCuts.length > 0 ? `（${data.internalCuts.map((c) => `约${formatSec(c.atSec)}秒 ${c.beatLabel} · ${c.label}${c.source === "brief" ? "（按原稿）" : c.source === "user" ? "（预览中改定）" : "（模型按节拍提出）"}${c.detail ? ` · 落点：${c.detail}` : ""}${intervalContainingCut(c, data.noCutIntervals) ? " · 在无切镜区间内不注入" : ""}`).join("；")}）` : ""}。清单与无切镜区间已写进下面的最终提示词（区间内切镜除外）。`}
+                        : `${internalCutsSummary(data.internalCuts, data.noCutIntervals)}${data.internalCuts.length > 0 ? `（${data.internalCuts.map((c) => `约${formatSec(c.atSec)}秒 ${c.beatLabel} · ${c.label}${c.source === "brief" ? "（按原稿）" : c.source === "user" ? "（预览中改定）" : "（模型按节拍提出）"}${c.detail ? ` · 落点：${c.detail}` : ""}${scaleAnchorLabel(c) ? ` · 景别锚点${scaleAnchorLabel(c)}（${scaleAnchorSourceLabel(c.scaleSource)}，切镜后第一帧注入）` : ""}${intervalContainingCut(c, data.noCutIntervals) ? " · 在无切镜区间内不注入" : ""}`).join("；")}）` : ""}。清单、景别占比锚点与无切镜区间已写进下面的最终提示词（区间内切镜除外）。`}
                     </li>
                   )}
                 </ul>
@@ -14350,6 +14657,18 @@ function Inspector({
     onSuccess: (r) => { invalidate(); onNotice(r.message); setIntervalStart(""); setIntervalEnd(""); setIntervalError(null); },
     onError,
   });
+  const setScaleAnchor = useMutation({
+    mutationFn: async (args: {
+      cutIndex: number;
+      subject: string;
+      maxWidthPct: number | null;
+    }) => {
+      await flushDraft();
+      return api.setInternalCutScaleAnchor({ nodeId: node.id, ...args });
+    },
+    onSuccess: (r) => { invalidate(); onNotice(r.message); },
+    onError,
+  });
   // The brief is already split by hand (or the mention is historical):
   // scope this segment to the first 30 seconds so it stops reminding and
   // generation only plays that slice.
@@ -14703,7 +15022,7 @@ function Inspector({
               <AlertTriangle size={15} className="shrink-0" />
               超过30秒，建议拆段
               <Hint label="拆段方式">
-                一个视频节点一次最长生成约30秒。智能分镜/一镜到底两个入口只是默认倾向：产出逐接缝承接方式（一镜到底尾帧承接或智能切镜带类型），模型按原稿判断、原稿写明优先，预览逐接缝可改；每段列段内切镜与无切镜区间，区间内混切镜警告不注入。先预览确认才建节点。一键拆段是机械拆法，新接缝默认智能切镜·普通镜头切换，不生成段内清单。
+                一个视频节点一次最长生成约30秒。智能分镜/一镜到底两个入口只是默认倾向：产出逐接缝承接方式（一镜到底尾帧承接或智能切镜带类型），模型按原稿判断、原稿写明优先，预览逐接缝可改；每段列段内切镜（带景别占比锚点，预览可改可清、生成时注入切后第一帧）与无切镜区间，区间内混切镜警告不注入。先预览确认才建节点。一键拆段是机械拆法，新接缝默认智能切镜·普通镜头切换，不生成段内清单。
               </Hint>
             </p>
             <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
@@ -14961,7 +15280,7 @@ function Inspector({
                 ? "未记录"
                 : internalCutsSummary(meta.internalCuts ?? [], normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10))}
               <Hint label="段内切镜">
-                拆段时逐段列出的段内切镜清单与无切镜区间：区间外多次切镜正常，区间内不切镜（一镜到底区间，如20秒段10–20秒）。区间内混入切镜会警告且不注入；原稿写明的按原稿，动作衔接不自动选。清单与区间写进提示词（复制、预览、生成都带上）。旧节点/机械拆段无清单显示未记录，可在下面手动标无切镜区间。
+                拆段时逐段列出的段内切镜清单与无切镜区间：区间外多次切镜正常，区间内不切镜（一镜到底区间，如20秒段10–20秒）。区间内混入切镜会警告且不注入；原稿写明的按原稿，动作衔接不自动选。每处切镜可带景别占比锚点（切后第一帧主体宽度上限，如远处凉亭≤12.5%），下面可改可清，清空不注入。清单、锚点与区间写进提示词（复制、预览、生成都带上）。旧节点/机械拆段无清单显示未记录，可在下面手动标无切镜区间。
               </Hint>
             </p>
             {meta.internalCuts === undefined && !(meta.noCutIntervals?.length) ? (
@@ -14970,7 +15289,7 @@ function Inspector({
               </p>
             ) : (meta.internalCuts?.length ?? 0) > 0 ? (
               <>
-                <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[var(--dim)]">
+                <ul className="mt-1.5 space-y-2 text-xs leading-relaxed text-[var(--dim)]">
                   {(meta.internalCuts ?? []).map((cut, j) => (
                     <li key={`${cut.atSec}-${j}`}>
                       约{formatSec(cut.atSec)}秒 · {cut.beatLabel} · {cut.label}
@@ -14980,7 +15299,23 @@ function Inspector({
                           ? "（预览中改定）"
                           : "（模型按节拍提出）"}
                       {cut.detail ? ` · 落点：${cut.detail}` : ""}
+                      {scaleAnchorLabel(cut)
+                        ? ` · 景别锚点${scaleAnchorLabel(cut)}（${scaleAnchorSourceLabel(cut.scaleSource)}）`
+                        : " · 无景别锚点"}
                       {intervalContainingCut(cut, normalizeNoCutIntervals(meta.noCutIntervals ?? [], meta.durationSec ?? 10)) ? " · 在无切镜区间内，不注入" : ""}
+                      <ScaleAnchorFields
+                        key={`${cut.scaleSubject ?? ""}-${cut.scaleMaxWidthPct ?? ""}-${cut.scaleSource ?? ""}`}
+                        cut={cut}
+                        ariaPrefix={`段内第${j + 1}次切镜`}
+                        disabled={setScaleAnchor.isPending || generating}
+                        onCommit={(subject, maxWidthPct) =>
+                          setScaleAnchor.mutate({
+                            cutIndex: j,
+                            subject,
+                            maxWidthPct,
+                          })
+                        }
+                      />
                     </li>
                   ))}
                 </ul>
